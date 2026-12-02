@@ -1,0 +1,8 @@
+target/
+build/
+*.db
+*.db-wal
+node_modules/
+.env
+# Tài liệu khóa học tải về (bản quyền của nhà cung cấp)
+[0-9][0-9][0-9]-*.html

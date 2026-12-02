@@ -1,0 +1,565 @@
+//! Database: files, snapshots, the single writer, commit and checkpoint.
+//!
+//! Concurrency model (see docs/loopdb/04-transactions-and-snapshots.md):
+//!
+//! * Any number of read transactions run concurrently. Each one captures a
+//!   snapshot `(mx, db_size)`: it sees exactly the transactions whose commit
+//!   frame number is `<= mx`.
+//! * At most one write transaction runs at a time. It reads through its own
+//!   snapshot and modifies private copies of pages. Readers never see those
+//!   copies, so readers never wait for the writer and vice versa.
+//! * Commit appends the private pages to the WAL, fsyncs, then publishes the
+//!   new frames in the in-memory WAL index.
+//! * Checkpoint copies committed page images from the WAL into the main file,
+//!   fsyncs it, and resets the WAL once no reader needs the old frames.
+//!
+//! Lock order (always acquired in this order): writer slot → wal_gen → state
+//! → wal → cache.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::cache::{CacheStats, PageCache};
+use crate::error::{Error, Result};
+use crate::fileio::{read_exact_at, sync_parent_dir, write_all_at};
+use crate::page::{Page, PageId, PAGE_SIZE, PAGE_TYPE_META};
+use crate::store::{PageRead, PageRef, PageWrite};
+use crate::wal::Wal;
+
+const META_MAGIC: &[u8; 8] = b"LOOPDB\0\x01";
+const FORMAT_VERSION: u32 = 1;
+
+/// Page 0 holds the meta page; page 1 is the root of the catalog B+tree.
+pub const META_PAGE: PageId = 0;
+pub const CATALOG_ROOT: PageId = 1;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Number of 8 KiB pages kept in the shared cache.
+    pub cache_pages: usize,
+    /// Run a checkpoint after a commit once the WAL holds this many frames.
+    pub checkpoint_after_frames: u64,
+    /// How long `begin_write` waits for the single writer slot.
+    pub writer_wait: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            cache_pages: 4096, // 32 MiB
+            checkpoint_after_frames: 1000,
+            writer_wait: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Path of the WAL file that belongs to a database file.
+pub fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut s = db_path.as_os_str().to_owned();
+    s.push("-wal");
+    PathBuf::from(s)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Global number of the last frame this snapshot can see (0 = none).
+    pub mx: u64,
+    /// Database size in pages as of that frame.
+    pub db_size: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    pub db_size_pages: u32,
+    pub wal_frames: u64,
+    pub last_frame: u64,
+    pub backfilled_frame: u64,
+    pub active_readers: usize,
+    pub commits: u64,
+    pub checkpoints: u64,
+    pub wal_resets: u64,
+    pub cache: CacheStats,
+    /// Bytes cut from the end of the WAL by recovery at open (torn or
+    /// uncommitted tail). Non-zero means the last run did not shut down cleanly.
+    pub wal_bytes_discarded_at_open: u64,
+}
+
+struct State {
+    /// page id → global frame numbers holding versions of it (ascending).
+    index: HashMap<PageId, Vec<u64>>,
+    /// Global number of the frame just before WAL file index 0.
+    frame_base: u64,
+    /// Last committed global frame number.
+    mx: u64,
+    db_size: u32,
+    /// Every frame `<= backfilled` has been copied into the main file.
+    backfilled: u64,
+    /// Snapshot `mx` → number of live transactions holding it.
+    readers: BTreeMap<u64, usize>,
+}
+
+struct Inner {
+    path: PathBuf,
+    main: File,
+    wal: Mutex<Wal>,
+    wal_reader: File,
+    /// Held shared while a page is resolved and read; held exclusively while
+    /// the WAL is reset, so no reader ever reads a frame being discarded.
+    wal_gen: RwLock<()>,
+    state: Mutex<State>,
+    writer_busy: Mutex<bool>,
+    writer_cv: Condvar,
+    cache: PageCache,
+    poisoned: AtomicBool,
+    commits: AtomicU64,
+    checkpoints: AtomicU64,
+    wal_resets: AtomicU64,
+    opts: Options,
+    wal_bytes_discarded_at_open: u64,
+}
+
+/// A handle to an open database. Cheap to clone; all clones share state.
+#[derive(Clone)]
+pub struct Database {
+    inner: Arc<Inner>,
+}
+
+impl Database {
+    pub fn open(path: impl AsRef<Path>, opts: Options) -> Result<Database> {
+        let path = path.as_ref().to_path_buf();
+        let existed = path.exists();
+        let main = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        if !existed {
+            sync_parent_dir(&path)?;
+        }
+
+        let wal_path = wal_path_for(&path);
+        let (wal, recovered) = Wal::open(&wal_path)?;
+        let wal_reader = OpenOptions::new().read(true).open(&wal_path)?;
+
+        let main_pages = (main.metadata()?.len() / PAGE_SIZE as u64) as u32;
+        let mut index: HashMap<PageId, Vec<u64>> = HashMap::new();
+        for (i, page_id) in recovered.pages.iter().enumerate() {
+            index.entry(*page_id).or_default().push(i as u64 + 1);
+        }
+        let mx = recovered.pages.len() as u64;
+        let db_size = recovered.db_size.unwrap_or(main_pages);
+
+        let inner = Arc::new(Inner {
+            path,
+            main,
+            wal: Mutex::new(wal),
+            wal_reader,
+            wal_gen: RwLock::new(()),
+            state: Mutex::new(State {
+                index,
+                frame_base: 0,
+                mx,
+                db_size,
+                backfilled: 0,
+                readers: BTreeMap::new(),
+            }),
+            writer_busy: Mutex::new(false),
+            writer_cv: Condvar::new(),
+            cache: PageCache::new(opts.cache_pages),
+            poisoned: AtomicBool::new(false),
+            commits: AtomicU64::new(0),
+            checkpoints: AtomicU64::new(0),
+            wal_resets: AtomicU64::new(0),
+            opts,
+            wal_bytes_discarded_at_open: recovered.discarded_bytes,
+        });
+        let db = Database { inner };
+
+        if db_size == 0 {
+            db.initialize()?;
+        } else {
+            db.check_meta()?;
+            if mx > 0 {
+                // Fold the recovered WAL into the main file right away.
+                db.checkpoint()?;
+            }
+        }
+        Ok(db)
+    }
+
+    fn initialize(&self) -> Result<()> {
+        let mut tx = self.begin_write()?;
+        let meta = tx.allocate()?;
+        debug_assert_eq!(meta, META_PAGE);
+        {
+            let p = tx.page_mut(meta)?;
+            p.set_page_type(PAGE_TYPE_META);
+            p.as_bytes_mut()[16..24].copy_from_slice(META_MAGIC);
+            p.put_u32(24, FORMAT_VERSION);
+            p.put_u32(28, PAGE_SIZE as u32);
+        }
+        let catalog = crate::btree::BTree::create(&mut tx)?;
+        debug_assert_eq!(catalog.root(), CATALOG_ROOT);
+        tx.commit()
+    }
+
+    fn check_meta(&self) -> Result<()> {
+        let r = self.begin_read();
+        let p = r.page(META_PAGE)?;
+        if p.page_type() != PAGE_TYPE_META || &p.as_bytes()[16..24] != META_MAGIC {
+            return Err(Error::Corrupt(format!(
+                "{} is not a loopdb database",
+                self.inner.path.display()
+            )));
+        }
+        let version = p.u32_at(24);
+        if version != FORMAT_VERSION {
+            return Err(Error::Corrupt(format!(
+                "unsupported format version {version}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn begin_read(&self) -> ReadTxn {
+        let snap = self.inner.register_snapshot();
+        ReadTxn {
+            inner: self.inner.clone(),
+            snap,
+        }
+    }
+
+    pub fn begin_write(&self) -> Result<WriteTxn> {
+        if self.inner.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::Poisoned);
+        }
+        let deadline = Instant::now() + self.inner.opts.writer_wait;
+        let mut busy = self.inner.writer_busy.lock().unwrap();
+        while *busy {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Busy);
+            }
+            busy = self
+                .inner
+                .writer_cv
+                .wait_timeout(busy, deadline - now)
+                .unwrap()
+                .0;
+        }
+        *busy = true;
+        drop(busy);
+
+        let snap = self.inner.register_snapshot();
+        Ok(WriteTxn {
+            inner: self.inner.clone(),
+            snap,
+            db_size: snap.db_size,
+            dirty: HashMap::new(),
+            finished: false,
+        })
+    }
+
+    /// Copy committed WAL frames into the main file; reset the WAL when no
+    /// reader still needs them. Waits for the writer slot.
+    pub fn checkpoint(&self) -> Result<()> {
+        let mut tx = self.begin_write()?;
+        // The checkpoint itself must not count as a reader of old frames.
+        tx.finish_snapshot();
+        let result = tx.inner.checkpoint_locked();
+        drop(tx); // releases the writer slot
+        result
+    }
+
+    pub fn stats(&self) -> Stats {
+        let st = self.inner.state.lock().unwrap();
+        let wal_frames = self.inner.wal.lock().unwrap().frames();
+        Stats {
+            db_size_pages: st.db_size,
+            wal_frames,
+            last_frame: st.mx,
+            backfilled_frame: st.backfilled,
+            active_readers: st.readers.values().sum(),
+            commits: self.inner.commits.load(Ordering::Relaxed),
+            checkpoints: self.inner.checkpoints.load(Ordering::Relaxed),
+            wal_resets: self.inner.wal_resets.load(Ordering::Relaxed),
+            cache: self.inner.cache.stats(),
+            wal_bytes_discarded_at_open: self.inner.wal_bytes_discarded_at_open,
+        }
+    }
+}
+
+impl Inner {
+    fn register_snapshot(&self) -> Snapshot {
+        let mut st = self.state.lock().unwrap();
+        let snap = Snapshot {
+            mx: st.mx,
+            db_size: st.db_size,
+        };
+        *st.readers.entry(snap.mx).or_insert(0) += 1;
+        snap
+    }
+
+    fn unregister_snapshot(&self, snap: Snapshot) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(n) = st.readers.get_mut(&snap.mx) {
+            *n -= 1;
+            if *n == 0 {
+                st.readers.remove(&snap.mx);
+            }
+        }
+    }
+
+    fn release_writer(&self) {
+        *self.writer_busy.lock().unwrap() = false;
+        self.writer_cv.notify_one();
+    }
+
+    /// Read the version of `id` visible to `snap`.
+    fn read_page(&self, snap: &Snapshot, id: PageId) -> Result<Arc<Page>> {
+        if id >= snap.db_size {
+            return Err(Error::Corrupt(format!(
+                "page {id} is beyond the database size {} of this snapshot",
+                snap.db_size
+            )));
+        }
+        let _gen = self.wal_gen.read().unwrap();
+        let (key, wal_index) = {
+            let st = self.state.lock().unwrap();
+            match st
+                .index
+                .get(&id)
+                .and_then(|v| latest_at_or_before(v, snap.mx))
+            {
+                Some(g) => ((id, g), Some(g - st.frame_base - 1)),
+                None => ((id, 0), None),
+            }
+        };
+        if let Some(p) = self.cache.get(key) {
+            return Ok(p);
+        }
+        let page = match wal_index {
+            Some(i) => Wal::read_page(&self.wal_reader, i)?,
+            None => {
+                let mut p = Page::new();
+                read_exact_at(&self.main, p.as_bytes_mut(), id as u64 * PAGE_SIZE as u64)?;
+                p
+            }
+        };
+        page.verify(id)?;
+        let page = Arc::new(page);
+        self.cache.insert(key, page.clone());
+        Ok(page)
+    }
+
+    /// Must be called while holding the writer slot.
+    fn checkpoint_locked(&self) -> Result<()> {
+        let (limit, todo) = {
+            let st = self.state.lock().unwrap();
+            let oldest_reader = st.readers.keys().next().copied();
+            let limit = oldest_reader.map_or(st.mx, |r| r.min(st.mx));
+            let mut todo: Vec<(PageId, u64)> = st
+                .index
+                .iter()
+                .filter_map(|(pid, versions)| {
+                    let g = latest_at_or_before(versions, limit)?;
+                    (g > st.backfilled).then(|| (*pid, g - st.frame_base - 1))
+                })
+                .collect();
+            todo.sort_unstable();
+            (limit, todo)
+        };
+
+        // Copy page images into their home location in the main file.
+        for (pid, wal_index) in &todo {
+            let page = Wal::read_page(&self.wal_reader, *wal_index)?;
+            write_all_at(&self.main, page.as_bytes(), *pid as u64 * PAGE_SIZE as u64)?;
+        }
+        if !todo.is_empty() {
+            if let Err(e) = self.main.sync_all() {
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        }
+        for (pid, _) in &todo {
+            // The cached main-file image of this page is now stale.
+            self.cache.invalidate((*pid, 0));
+        }
+        self.checkpoints.fetch_add(1, Ordering::Relaxed);
+
+        // Reset the WAL if everything is backfilled and no reader can still
+        // resolve a page to a WAL frame.
+        let _gen = self.wal_gen.write().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.backfilled = st.backfilled.max(limit);
+        let no_old_readers = st.readers.keys().next().map_or(true, |&r| r >= st.mx);
+        if st.backfilled == st.mx && no_old_readers && st.mx > st.frame_base {
+            self.wal.lock().unwrap().reset()?;
+            st.index.clear();
+            st.frame_base = st.mx;
+            self.wal_resets.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+fn latest_at_or_before(versions: &[u64], mx: u64) -> Option<u64> {
+    let n = versions.partition_point(|&g| g <= mx);
+    (n > 0).then(|| versions[n - 1])
+}
+
+/// A read-only transaction over a consistent snapshot.
+pub struct ReadTxn {
+    inner: Arc<Inner>,
+    snap: Snapshot,
+}
+
+impl ReadTxn {
+    pub fn snapshot(&self) -> Snapshot {
+        self.snap
+    }
+}
+
+impl PageRead for ReadTxn {
+    fn page(&self, id: PageId) -> Result<PageRef<'_>> {
+        Ok(PageRef::Shared(self.inner.read_page(&self.snap, id)?))
+    }
+}
+
+impl Drop for ReadTxn {
+    fn drop(&mut self) {
+        self.inner.unregister_snapshot(self.snap);
+    }
+}
+
+/// The single read-write transaction. Dropping it without `commit` rolls
+/// it back (its private pages are simply discarded).
+pub struct WriteTxn {
+    inner: Arc<Inner>,
+    snap: Snapshot,
+    db_size: u32,
+    dirty: HashMap<PageId, Page>,
+    finished: bool,
+}
+
+impl WriteTxn {
+    pub fn snapshot(&self) -> Snapshot {
+        self.snap
+    }
+
+    pub fn dirty_pages(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// Make every change durable, then visible to new snapshots.
+    pub fn commit(mut self) -> Result<()> {
+        let inner = self.inner.clone();
+        if !self.dirty.is_empty() {
+            let mut pages: Vec<(PageId, Page)> = self.dirty.drain().collect();
+            pages.sort_unstable_by_key(|(id, _)| *id);
+            for (_, p) in pages.iter_mut() {
+                p.seal();
+            }
+            let refs: Vec<(PageId, &Page)> = pages.iter().map(|(id, p)| (*id, p)).collect();
+
+            let first = {
+                let mut wal = inner.wal.lock().unwrap();
+                match wal.append_commit(&refs, self.db_size) {
+                    Ok(first) => first,
+                    Err(e) => {
+                        // After a failed write or fsync we cannot know what
+                        // reached the disk; refuse further writes.
+                        inner.poisoned.store(true, Ordering::SeqCst);
+                        return Err(e);
+                    }
+                }
+            };
+
+            let mut frames = Vec::with_capacity(pages.len());
+            {
+                let mut st = inner.state.lock().unwrap();
+                for (i, (pid, _)) in pages.iter().enumerate() {
+                    let g = st.frame_base + first + i as u64 + 1;
+                    st.index.entry(*pid).or_default().push(g);
+                    frames.push(g);
+                }
+                st.mx = *frames.last().unwrap();
+                st.db_size = self.db_size;
+            }
+            for ((pid, page), g) in pages.into_iter().zip(frames) {
+                inner.cache.insert((pid, g), Arc::new(page));
+            }
+            inner.commits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.finish_snapshot();
+        let wal_frames = inner.wal.lock().unwrap().frames();
+        if wal_frames >= inner.opts.checkpoint_after_frames {
+            // The commit is already durable; a failed checkpoint is retried
+            // by the next one and does not change the commit's outcome.
+            let _ = inner.checkpoint_locked();
+        }
+        self.finished = true;
+        inner.release_writer();
+        Ok(())
+    }
+
+    /// Explicit rollback (same as dropping the transaction).
+    pub fn rollback(self) {}
+
+    fn finish_snapshot(&mut self) {
+        if !self.finished && self.snap.mx != u64::MAX {
+            self.inner.unregister_snapshot(self.snap);
+            self.snap.mx = u64::MAX; // mark as unregistered
+        }
+    }
+}
+
+impl Drop for WriteTxn {
+    fn drop(&mut self) {
+        if !self.finished {
+            if self.snap.mx != u64::MAX {
+                self.inner.unregister_snapshot(self.snap);
+            }
+            self.inner.release_writer();
+        }
+    }
+}
+
+impl PageRead for WriteTxn {
+    fn page(&self, id: PageId) -> Result<PageRef<'_>> {
+        if let Some(p) = self.dirty.get(&id) {
+            return Ok(PageRef::Local(p));
+        }
+        Ok(PageRef::Shared(self.inner.read_page(&self.snap, id)?))
+    }
+}
+
+impl PageWrite for WriteTxn {
+    fn page_mut(&mut self, id: PageId) -> Result<&mut Page> {
+        if !self.dirty.contains_key(&id) {
+            let base = self.inner.read_page(&self.snap, id)?;
+            self.dirty.insert(id, (*base).clone());
+        }
+        Ok(self.dirty.get_mut(&id).expect("just inserted"))
+    }
+
+    fn allocate(&mut self) -> Result<PageId> {
+        let id = self.db_size;
+        self.db_size = self
+            .db_size
+            .checked_add(1)
+            .ok_or_else(|| Error::Corrupt("database exceeds 2^32 pages".into()))?;
+        self.dirty.insert(id, Page::new());
+        Ok(id)
+    }
+}

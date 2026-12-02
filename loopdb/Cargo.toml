@@ -1,0 +1,14 @@
+[package]
+name = "loopdb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "A small relational database built from scratch: pages, B+tree, WAL, snapshot isolation, SQL, PostgreSQL wire protocol."
+
+# Deliberately zero dependencies: every layer, down to the checksum, is
+# written in this crate so it can be read and explained end to end.
+[dependencies]
+
+[profile.release]
+debug = 1

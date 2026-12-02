@@ -1,0 +1,42 @@
+# Build output
+build/
+cmake-build-*/
+out/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Data directories (created at runtime)
+mq_data/
+demo_data/
+test_data_*/
+data/
+
+# Compiled objects
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Tài liệu khóa học tải về (bản quyền của nhà cung cấp) — không commit
+[0-9][0-9][0-9]-*.html

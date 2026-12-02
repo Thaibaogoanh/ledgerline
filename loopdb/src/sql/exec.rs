@@ -1,0 +1,987 @@
+//! Executor: runs plans against a transaction.
+//!
+//! * Expressions use SQL three-valued logic (TRUE / FALSE / NULL).
+//! * SELECT is push-based: the scan calls a closure per row, joins nest
+//!   those closures (nested-loop join), and the closure returns `false` to
+//!   stop early once LIMIT is satisfied.
+//! * UPDATE and DELETE first collect the target rows, then modify them, so a
+//!   statement never sees its own writes while scanning (the "Halloween
+//!   problem").
+//!
+//! See docs/loopdb/07-sql-layer.md §6.
+
+use std::collections::HashMap;
+use std::ops::Bound;
+
+use super::ast::{BinOp, JoinKind};
+use super::catalog::{self, IndexDef, TableDef};
+use super::plan::*;
+use super::value::{
+    decode_row, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
+};
+use crate::btree::BTree;
+use crate::error::{Error, Result};
+use crate::store::{PageRead, PageWrite};
+
+pub type Sink<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
+
+// ---------------------------------------------------------------- expressions
+
+pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    Ok(match e {
+        BExpr::Const(v) => v.clone(),
+        BExpr::Col(i) => row[*i].clone(),
+        BExpr::Param(i) => params.get(*i).cloned().ok_or_else(|| {
+            Error::sql(
+                "08P01",
+                format!("no value supplied for parameter ${}", i + 1),
+            )
+        })?,
+        BExpr::Neg(x) => match eval(x, row, params)? {
+            Value::Null => Value::Null,
+            v => Value::Int(as_int(v)?.checked_neg().ok_or_else(overflow)?),
+        },
+        BExpr::Not(x) => match truth(eval(x, row, params)?)? {
+            None => Value::Null,
+            Some(b) => Value::Bool(!b),
+        },
+        BExpr::Bin(BinOp::And, l, r) => {
+            // FALSE AND anything = FALSE, even NULL; short-circuit on FALSE.
+            let a = truth(eval(l, row, params)?)?;
+            if a == Some(false) {
+                return Ok(Value::Bool(false));
+            }
+            match (a, truth(eval(r, row, params)?)?) {
+                (_, Some(false)) => Value::Bool(false),
+                (Some(true), Some(true)) => Value::Bool(true),
+                _ => Value::Null,
+            }
+        }
+        BExpr::Bin(BinOp::Or, l, r) => {
+            let a = truth(eval(l, row, params)?)?;
+            if a == Some(true) {
+                return Ok(Value::Bool(true));
+            }
+            match (a, truth(eval(r, row, params)?)?) {
+                (_, Some(true)) => Value::Bool(true),
+                (Some(false), Some(false)) => Value::Bool(false),
+                _ => Value::Null,
+            }
+        }
+        BExpr::Bin(op, l, r) => binary(*op, eval(l, row, params)?, eval(r, row, params)?)?,
+        BExpr::IsNull(x, negated) => Value::Bool(eval(x, row, params)?.is_null() != *negated),
+        BExpr::InList(x, list, negated) => {
+            let v = eval(x, row, params)?;
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            let mut found = false;
+            for item in list {
+                match compare(&v, &eval(item, row, params)?)? {
+                    None => saw_null = true,
+                    Some(std::cmp::Ordering::Equal) => {
+                        found = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            match (found, saw_null) {
+                (true, _) => Value::Bool(!negated),
+                (false, true) => Value::Null,
+                (false, false) => Value::Bool(*negated),
+            }
+        }
+        BExpr::Like(x, p, negated) => match (eval(x, row, params)?, eval(p, row, params)?) {
+            (Value::Null, _) | (_, Value::Null) => Value::Null,
+            (s, p) => {
+                let s = as_text(s);
+                let p = as_text(p);
+                Value::Bool(like(s.as_bytes(), p.as_bytes()) != *negated)
+            }
+        },
+        BExpr::Cast(x, ty) => eval(x, row, params)?.coerce(*ty)?,
+        BExpr::Func(f, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, row, params)?);
+            }
+            match f {
+                Scalar::Coalesce => vals
+                    .into_iter()
+                    .find(|v| !v.is_null())
+                    .unwrap_or(Value::Null),
+                _ => match vals.pop().unwrap() {
+                    Value::Null => Value::Null,
+                    v => match f {
+                        Scalar::Lower => Value::Text(as_text(v).to_lowercase()),
+                        Scalar::Upper => Value::Text(as_text(v).to_uppercase()),
+                        Scalar::Length => Value::Int(as_text(v).chars().count() as i64),
+                        Scalar::Abs => Value::Int(as_int(v)?.checked_abs().ok_or_else(overflow)?),
+                        Scalar::Coalesce => unreachable!(),
+                    },
+                },
+            }
+        }
+    })
+}
+
+fn overflow() -> Error {
+    Error::sql("22003", "bigint out of range")
+}
+
+fn as_int(v: Value) -> Result<i64> {
+    match v.coerce(DataType::Int)? {
+        Value::Int(i) => Ok(i),
+        _ => unreachable!(),
+    }
+}
+
+fn as_text(v: Value) -> String {
+    match v {
+        Value::Text(s) => s,
+        other => other.to_pg_text().unwrap_or_default(),
+    }
+}
+
+/// SQL truth value of a boolean expression result.
+pub fn truth(v: Value) -> Result<Option<bool>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        other => match other.coerce(DataType::Bool) {
+            Ok(Value::Bool(b)) => Ok(Some(b)),
+            _ => Err(Error::sql(
+                "42804",
+                "argument of WHERE/ON/HAVING must be type boolean",
+            )),
+        },
+    }
+}
+
+fn all_true(conds: &[BExpr], row: &[Value], params: &[Value]) -> Result<bool> {
+    for c in conds {
+        if truth(eval(c, row, params)?)? != Some(true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compare two values; `None` if either is NULL. A text value compared with
+/// a typed value is converted first (PostgreSQL's "unknown literal" rule).
+fn compare(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>> {
+    Ok(match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Text(x), Value::Text(y)) => Some(x.cmp(y)),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        (Value::Text(_), other) => {
+            let t = other.data_type().unwrap();
+            return compare(&a.clone().coerce(t)?, other);
+        }
+        (other, Value::Text(_)) => {
+            let t = other.data_type().unwrap();
+            return compare(other, &b.clone().coerce(t)?);
+        }
+        (x, y) => {
+            return Err(Error::sql(
+                "42883",
+                format!(
+                    "operator does not exist: {} = {}",
+                    x.data_type().unwrap().name(),
+                    y.data_type().unwrap().name()
+                ),
+            ))
+        }
+    })
+}
+
+fn binary(op: BinOp, a: Value, b: Value) -> Result<Value> {
+    use std::cmp::Ordering::*;
+    if op.is_comparison() {
+        let Some(ord) = compare(&a, &b)? else {
+            return Ok(Value::Null);
+        };
+        return Ok(Value::Bool(match op {
+            BinOp::Eq => ord == Equal,
+            BinOp::NotEq => ord != Equal,
+            BinOp::Lt => ord == Less,
+            BinOp::LtEq => ord != Greater,
+            BinOp::Gt => ord == Greater,
+            BinOp::GtEq => ord != Less,
+            _ => unreachable!(),
+        }));
+    }
+    if a.is_null() || b.is_null() {
+        return Ok(Value::Null);
+    }
+    if op == BinOp::Concat {
+        return Ok(Value::Text(as_text(a) + &as_text(b)));
+    }
+    let (x, y) = (as_int(a)?, as_int(b)?);
+    let r = match op {
+        BinOp::Add => x.checked_add(y),
+        BinOp::Sub => x.checked_sub(y),
+        BinOp::Mul => x.checked_mul(y),
+        BinOp::Div | BinOp::Mod => {
+            if y == 0 {
+                return Err(Error::sql("22012", "division by zero"));
+            }
+            // Integer division truncates toward zero, like PostgreSQL.
+            if op == BinOp::Div {
+                x.checked_div(y)
+            } else {
+                x.checked_rem(y)
+            }
+        }
+        _ => unreachable!(),
+    };
+    r.map(Value::Int).ok_or_else(overflow)
+}
+
+/// SQL LIKE: `%` matches any run, `_` one character, `\` escapes.
+/// Iterative two-pointer matcher with backtracking to the last `%`.
+pub fn like(s: &[u8], p: &[u8]) -> bool {
+    let s: Vec<char> = String::from_utf8_lossy(s).chars().collect();
+    let p: Vec<char> = String::from_utf8_lossy(p).chars().collect();
+    let (mut si, mut pi) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '%' {
+            star = Some((pi, si));
+            pi += 1;
+            continue;
+        }
+        if pi < p.len() {
+            let (lit, len) = if p[pi] == '\\' && pi + 1 < p.len() {
+                (Some(p[pi + 1]), 2)
+            } else if p[pi] == '_' {
+                (None, 1)
+            } else {
+                (Some(p[pi]), 1)
+            };
+            if lit.is_none_or(|c| c == s[si]) {
+                si += 1;
+                pi += len;
+                continue;
+            }
+        }
+        match star {
+            Some((sp, ss)) => {
+                pi = sp + 1;
+                si = ss + 1;
+                star = Some((sp, ss + 1));
+            }
+            None => return false,
+        }
+    }
+    p[pi..].iter().all(|&c| c == '%')
+}
+
+// ---------------------------------------------------------------- key ranges
+
+enum Bounds {
+    /// A predicate compared a key column with NULL: no row can match.
+    Empty,
+    Range(Bound<Vec<u8>>, Bound<Vec<u8>>),
+}
+
+fn key_columns<'a>(table: &'a TableDef, access_index: Option<usize>) -> &'a [usize] {
+    match access_index {
+        None => &table.pk,
+        Some(i) => &table.indexes[i].columns,
+    }
+}
+
+fn bounds(table: &TableDef, access: &Access, row: &[Value], params: &[Value]) -> Result<Bounds> {
+    let Access::Key {
+        index,
+        eq,
+        lower,
+        upper,
+    } = access
+    else {
+        return Ok(Bounds::Range(Bound::Unbounded, Bound::Unbounded));
+    };
+    let cols = key_columns(table, *index);
+    let typed = |e: &BExpr, col: usize| -> Result<Value> {
+        eval(e, row, params)?.coerce(table.columns[col].ty)
+    };
+    let mut prefix = Vec::new();
+    for (e, &c) in eq.iter().zip(cols) {
+        let v = typed(e, c)?;
+        if v.is_null() {
+            return Ok(Bounds::Empty);
+        }
+        encode_key_value(&v, &mut prefix);
+    }
+    let next_col = cols.get(eq.len()).copied();
+    let with = |e: &BExpr| -> Result<Option<Vec<u8>>> {
+        let v = typed(e, next_col.unwrap())?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let mut k = prefix.clone();
+        encode_key_value(&v, &mut k);
+        Ok(Some(k))
+    };
+    let lo = match lower {
+        Some((inclusive, e)) => match with(e)? {
+            None => return Ok(Bounds::Empty),
+            Some(k) if *inclusive => Bound::Included(k),
+            Some(k) => match prefix_successor(&k) {
+                Some(s) => Bound::Included(s),
+                None => return Ok(Bounds::Empty),
+            },
+        },
+        None if prefix.is_empty() => Bound::Unbounded,
+        None => Bound::Included(prefix.clone()),
+    };
+    let hi = match upper {
+        Some((inclusive, e)) => match with(e)? {
+            None => return Ok(Bounds::Empty),
+            Some(k) if *inclusive => prefix_successor(&k).map_or(Bound::Unbounded, Bound::Excluded),
+            Some(k) => Bound::Excluded(k),
+        },
+        None => prefix_successor(&prefix).map_or(Bound::Unbounded, Bound::Excluded),
+    };
+    Ok(Bounds::Range(lo, hi))
+}
+
+fn as_ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// Call `f(primary_key_bytes, row)` for every row in the access range.
+/// `f` returns `false` to stop.
+fn iterate<T: PageRead>(
+    tx: &T,
+    table: &TableDef,
+    access: &Access,
+    b: &Bounds,
+    f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool>,
+) -> Result<()> {
+    let Bounds::Range(lo, hi) = b else {
+        return Ok(());
+    };
+    let types = table.types();
+    let data = BTree::open(table.root);
+    match access {
+        Access::Key { index: Some(i), .. } => {
+            let ix = BTree::open(table.indexes[*i].root);
+            for item in ix.range(tx, as_ref_bound(lo), as_ref_bound(hi))? {
+                let (_, pk) = item?;
+                let bytes = data.get(tx, &pk)?.ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "index {} points at a missing row",
+                        table.indexes[*i].name
+                    ))
+                })?;
+                if !f(pk, decode_row(&bytes, &types)?)? {
+                    return Ok(());
+                }
+            }
+        }
+        _ => {
+            for item in data.range(tx, as_ref_bound(lo), as_ref_bound(hi))? {
+                let (k, v) = item?;
+                if !f(k, decode_row(&v, &types)?)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------- SELECT
+
+fn count_arg(e: &Option<BExpr>, params: &[Value], what: &str) -> Result<Option<u64>> {
+    let Some(e) = e else { return Ok(None) };
+    match eval(e, &[], params)?.coerce(DataType::Int)? {
+        Value::Null => Ok(None),
+        Value::Int(n) if n >= 0 => Ok(Some(n as u64)),
+        _ => Err(Error::sql(
+            if what == "LIMIT" { "2201W" } else { "2201X" },
+            format!("{what} must not be negative"),
+        )),
+    }
+}
+
+fn join_level<T: PageRead>(
+    tx: &T,
+    p: &SelectPlan,
+    level: usize,
+    row: &mut Vec<Value>,
+    params: &[Value],
+    f: &mut dyn FnMut(&[Value]) -> Result<bool>,
+) -> Result<bool> {
+    let Some(src) = p.sources.get(level) else {
+        return f(row);
+    };
+    let b = bounds(&src.table, &src.access, row, params)?;
+    let mut matched = false;
+    let mut keep_going = true;
+    iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+        row.truncate(src.offset);
+        row.extend(r);
+        if !all_true(&src.on, row, params)? {
+            return Ok(true);
+        }
+        matched = true;
+        if !all_true(&src.filters, row, params)? {
+            return Ok(true);
+        }
+        keep_going = join_level(tx, p, level + 1, row, params, f)?;
+        Ok(keep_going)
+    })?;
+    if keep_going && !matched && src.kind == JoinKind::Left {
+        row.truncate(src.offset);
+        row.extend(std::iter::repeat_n(Value::Null, src.table.columns.len()));
+        if all_true(&src.filters, row, params)? {
+            keep_going = join_level(tx, p, level + 1, row, params, f)?;
+        }
+    }
+    Ok(keep_going)
+}
+
+fn for_each_input<T: PageRead>(
+    tx: &T,
+    p: &SelectPlan,
+    params: &[Value],
+    f: &mut dyn FnMut(&[Value]) -> Result<bool>,
+) -> Result<()> {
+    if let Some(c) = &p.const_filter {
+        if truth(eval(c, &[], params)?)? != Some(true) {
+            return Ok(());
+        }
+    }
+    let mut row = Vec::with_capacity(p.width);
+    join_level(tx, p, 0, &mut row, params, f)?;
+    Ok(())
+}
+
+enum AggState {
+    Count(i64),
+    Sum(Option<i64>),
+    Min(Option<Value>),
+    Max(Option<Value>),
+}
+
+impl AggState {
+    fn new(f: AggFunc) -> AggState {
+        match f {
+            AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
+            AggFunc::Sum => AggState::Sum(None),
+            AggFunc::Min => AggState::Min(None),
+            AggFunc::Max => AggState::Max(None),
+        }
+    }
+
+    fn update(&mut self, agg: &Agg, row: &[Value], params: &[Value]) -> Result<()> {
+        let v = match &agg.arg {
+            Some(e) => eval(e, row, params)?,
+            None => Value::Bool(true), // count(*)
+        };
+        if v.is_null() {
+            return Ok(()); // aggregates skip NULLs
+        }
+        match self {
+            AggState::Count(n) => *n += 1,
+            AggState::Sum(s) => {
+                let x = as_int(v)?;
+                *s = Some(s.unwrap_or(0).checked_add(x).ok_or_else(overflow)?);
+            }
+            AggState::Min(m) => {
+                if m.as_ref().is_none_or(|cur| v.sort_cmp(cur).is_lt()) {
+                    *m = Some(v);
+                }
+            }
+            AggState::Max(m) => {
+                if m.as_ref().is_none_or(|cur| v.sort_cmp(cur).is_gt()) {
+                    *m = Some(v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            AggState::Count(n) => Value::Int(n),
+            AggState::Sum(s) => s.map_or(Value::Null, Value::Int),
+            AggState::Min(m) | AggState::Max(m) => m.unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Run a SELECT, sending each output row to `sink`. Returns the row count.
+pub fn execute_select<T: PageRead>(
+    tx: &T,
+    p: &SelectPlan,
+    params: &[Value],
+    sink: Sink,
+) -> Result<u64> {
+    let limit = count_arg(&p.limit, params, "LIMIT")?;
+    let offset = count_arg(&p.offset, params, "OFFSET")?.unwrap_or(0);
+    if limit == Some(0) {
+        return Ok(0);
+    }
+
+    let project = |row: &[Value]| -> Result<Vec<Value>> {
+        p.outputs.iter().map(|e| eval(e, row, params)).collect()
+    };
+    let sort_keys = |row: &[Value], out: &[Value]| -> Result<Vec<Value>> {
+        p.order
+            .iter()
+            .map(|(k, _)| match k {
+                SortKey::Output(i) => Ok(out[*i].clone()),
+                SortKey::Expr(e) => eval(e, row, params),
+            })
+            .collect()
+    };
+
+    // Fast path: no aggregation, no sort → stream rows straight to the sink.
+    if p.agg.is_none() && !p.sort_needed {
+        let mut skipped = 0u64;
+        let mut sent = 0u64;
+        let mut err = None;
+        for_each_input(tx, p, params, &mut |row| {
+            if let Some(h) = &p.having {
+                if truth(eval(h, row, params)?)? != Some(true) {
+                    return Ok(true);
+                }
+            }
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            if let Err(e) = sink(project(row)?) {
+                err = Some(e);
+                return Ok(false);
+            }
+            sent += 1;
+            Ok(limit.is_none_or(|l| sent < l))
+        })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        return Ok(sent);
+    }
+
+    // Materialize the rows that feed the sort (post-aggregation if grouped).
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    match &p.agg {
+        None => for_each_input(tx, p, params, &mut |row| {
+            rows.push(row.to_vec());
+            Ok(true)
+        })?,
+        Some(agg) => {
+            let mut index: HashMap<Vec<Value>, usize> = HashMap::new();
+            let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+            for_each_input(tx, p, params, &mut |row| {
+                let key = agg
+                    .group_by
+                    .iter()
+                    .map(|g| eval(g, row, params))
+                    .collect::<Result<Vec<_>>>()?;
+                let gi = match index.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        groups.push((
+                            key.clone(),
+                            agg.aggs.iter().map(|a| AggState::new(a.func)).collect(),
+                        ));
+                        index.insert(key, groups.len() - 1);
+                        groups.len() - 1
+                    }
+                };
+                for (st, a) in groups[gi].1.iter_mut().zip(&agg.aggs) {
+                    st.update(a, row, params)?;
+                }
+                Ok(true)
+            })?;
+            // An aggregate without GROUP BY always yields one row.
+            if groups.is_empty() && agg.group_by.is_empty() {
+                groups.push((
+                    Vec::new(),
+                    agg.aggs.iter().map(|a| AggState::new(a.func)).collect(),
+                ));
+            }
+            for (mut key, states) in groups {
+                key.extend(states.into_iter().map(AggState::finish));
+                rows.push(key);
+            }
+        }
+    }
+
+    let mut out: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(h) = &p.having {
+            if truth(eval(h, row, params)?)? != Some(true) {
+                continue;
+            }
+        }
+        let o = project(row)?;
+        let k = sort_keys(row, &o)?;
+        out.push((k, o));
+    }
+    if p.sort_needed {
+        // Stable sort: rows with equal keys keep scan order.
+        out.sort_by(|(a, _), (b, _)| {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                let ord = x.sort_cmp(y);
+                let ord = if p.order[i].1 { ord.reverse() } else { ord };
+                if ord.is_ne() {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    let mut sent = 0;
+    for (_, o) in out.into_iter().skip(offset as usize) {
+        if limit.is_some_and(|l| sent >= l) {
+            break;
+        }
+        sink(o)?;
+        sent += 1;
+    }
+    Ok(sent)
+}
+
+// --------------------------------------------------------------------- writes
+
+fn pkey_name(t: &TableDef) -> String {
+    format!("{}_pkey", t.name)
+}
+
+fn unique_violation(constraint: &str, detail: String) -> Error {
+    Error::sql(
+        "23505",
+        format!(
+            "duplicate key value violates unique constraint \"{constraint}\"\nDETAIL: {detail}"
+        ),
+    )
+}
+
+fn check_not_null(t: &TableDef, row: &[Value]) -> Result<()> {
+    for (c, v) in t.columns.iter().zip(row) {
+        if c.not_null && v.is_null() {
+            return Err(Error::sql(
+                "23502",
+                format!(
+                    "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                    c.name, t.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn index_prefix(ix: &IndexDef, row: &[Value]) -> Vec<u8> {
+    encode_key(ix.columns.iter().map(|&c| &row[c]))
+}
+
+fn index_entry(ix: &IndexDef, row: &[Value], pk: &[u8]) -> Vec<u8> {
+    let mut k = index_prefix(ix, row);
+    k.extend_from_slice(pk);
+    k
+}
+
+/// Does a unique index already hold these column values (for another row)?
+fn unique_conflict<T: PageRead>(tx: &T, ix: &IndexDef, row: &[Value]) -> Result<bool> {
+    // SQL: NULLs are never equal, so a NULL never conflicts.
+    if !ix.unique || ix.columns.iter().any(|&c| row[c].is_null()) {
+        return Ok(false);
+    }
+    let prefix = index_prefix(ix, row);
+    let hi = prefix_successor(&prefix);
+    let mut it = BTree::open(ix.root).range(
+        tx,
+        Bound::Included(&prefix),
+        hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+    )?;
+    Ok(it.next().transpose()?.is_some())
+}
+
+fn describe_key(t: &TableDef, cols: &[usize], row: &[Value]) -> String {
+    let names: Vec<&str> = cols.iter().map(|&c| t.columns[c].name.as_str()).collect();
+    let vals: Vec<String> = cols
+        .iter()
+        .map(|&c| row[c].to_pg_text().unwrap_or_else(|| "null".into()))
+        .collect();
+    format!(
+        "Key ({})=({}) already exists.",
+        names.join(", "),
+        vals.join(", ")
+    )
+}
+
+fn primary_key(t: &mut TableDef, row: &[Value]) -> Vec<u8> {
+    if t.pk.is_empty() {
+        let id = t.next_rowid;
+        t.next_rowid += 1;
+        encode_key([&Value::Int(id as i64)])
+    } else {
+        encode_key(t.pk.iter().map(|&c| &row[c]))
+    }
+}
+
+fn returning(exprs: &[BExpr], row: &[Value], params: &[Value], sink: &mut Sink) -> Result<()> {
+    if !exprs.is_empty() {
+        let out = exprs
+            .iter()
+            .map(|e| eval(e, row, params))
+            .collect::<Result<Vec<_>>>()?;
+        sink(out)?;
+    }
+    Ok(())
+}
+
+pub fn execute_insert<T: PageWrite>(
+    tx: &mut T,
+    p: &InsertPlan,
+    params: &[Value],
+    mut sink: Sink,
+) -> Result<u64> {
+    let mut t = p.table.clone();
+    let data = BTree::open(t.root);
+    let mut count = 0;
+    'rows: for exprs in &p.rows {
+        let mut row = Vec::with_capacity(exprs.len());
+        for (e, col) in exprs.iter().zip(&t.columns) {
+            let v = match e {
+                Some(e) => eval(e, &[], params)?,
+                None => Value::Null,
+            };
+            row.push(v.coerce(col.ty)?);
+        }
+        check_not_null(&t, &row)?;
+        let key = primary_key(&mut t, &row);
+        if data.get(tx, &key)?.is_some() {
+            if p.on_conflict_do_nothing {
+                continue;
+            }
+            return Err(unique_violation(
+                &pkey_name(&t),
+                describe_key(&t, &t.pk, &row),
+            ));
+        }
+        for ix in &t.indexes {
+            if unique_conflict(tx, ix, &row)? {
+                if p.on_conflict_do_nothing {
+                    continue 'rows;
+                }
+                return Err(unique_violation(
+                    &ix.name,
+                    describe_key(&t, &ix.columns, &row),
+                ));
+            }
+        }
+        data.insert(tx, &key, &encode_row(&row))?;
+        for ix in &t.indexes {
+            BTree::open(ix.root).insert(tx, &index_entry(ix, &row, &key), &key)?;
+        }
+        returning(&p.returning, &row, params, &mut sink)?;
+        count += 1;
+    }
+    if t.pk.is_empty() && t.next_rowid != p.table.next_rowid {
+        catalog::put_table(tx, &t)?;
+    }
+    Ok(count)
+}
+
+/// Collect `(primary key, row)` for every row matching the filter.
+fn collect_targets<T: PageRead>(
+    tx: &T,
+    t: &TableDef,
+    access: &Access,
+    filter: &Option<BExpr>,
+    params: &[Value],
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let b = bounds(t, access, &[], params)?;
+    let mut out = Vec::new();
+    iterate(tx, t, access, &b, &mut |k, row| {
+        let keep = match filter {
+            Some(f) => truth(eval(f, &row, params)?)? == Some(true),
+            None => true,
+        };
+        if keep {
+            out.push((k, row));
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+pub fn execute_update<T: PageWrite>(
+    tx: &mut T,
+    p: &UpdatePlan,
+    params: &[Value],
+    mut sink: Sink,
+) -> Result<u64> {
+    let t = &p.table;
+    let data = BTree::open(t.root);
+    let targets = collect_targets(tx, t, &p.access, &p.filter, params)?;
+    let count = targets.len() as u64;
+    for (old_key, old) in targets {
+        let mut new = old.clone();
+        for (i, e) in &p.assignments {
+            new[*i] = eval(e, &old, params)?.coerce(t.columns[*i].ty)?;
+        }
+        check_not_null(t, &new)?;
+        let new_key = if t.pk.is_empty() {
+            old_key.clone()
+        } else {
+            encode_key(t.pk.iter().map(|&c| &new[c]))
+        };
+        if new_key != old_key {
+            if data.get(tx, &new_key)?.is_some() {
+                return Err(unique_violation(
+                    &pkey_name(t),
+                    describe_key(t, &t.pk, &new),
+                ));
+            }
+            data.delete(tx, &old_key)?;
+        }
+        for ix in &t.indexes {
+            let old_entry = index_entry(ix, &old, &old_key);
+            let new_entry = index_entry(ix, &new, &new_key);
+            if old_entry != new_entry {
+                let tree = BTree::open(ix.root);
+                tree.delete(tx, &old_entry)?;
+                if unique_conflict(tx, ix, &new)? {
+                    return Err(unique_violation(
+                        &ix.name,
+                        describe_key(t, &ix.columns, &new),
+                    ));
+                }
+                tree.insert(tx, &new_entry, &new_key)?;
+            }
+        }
+        data.insert(tx, &new_key, &encode_row(&new))?;
+        returning(&p.returning, &new, params, &mut sink)?;
+    }
+    Ok(count)
+}
+
+pub fn execute_delete<T: PageWrite>(
+    tx: &mut T,
+    p: &DeletePlan,
+    params: &[Value],
+    mut sink: Sink,
+) -> Result<u64> {
+    let t = &p.table;
+    let data = BTree::open(t.root);
+    let targets = collect_targets(tx, t, &p.access, &p.filter, params)?;
+    let count = targets.len() as u64;
+    for (key, row) in targets {
+        data.delete(tx, &key)?;
+        for ix in &t.indexes {
+            BTree::open(ix.root).delete(tx, &index_entry(ix, &row, &key))?;
+        }
+        returning(&p.returning, &row, params, &mut sink)?;
+    }
+    Ok(count)
+}
+
+// ------------------------------------------------------------------------ DDL
+
+pub fn create_table<T: PageWrite>(tx: &mut T, def: &TableDef, if_not_exists: bool) -> Result<()> {
+    if catalog::get_table(tx, &def.name)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{}\" already exists", def.name),
+        ));
+    }
+    let mut def = def.clone();
+    def.root = BTree::create(tx)?.root();
+    catalog::put_table(tx, &def)
+}
+
+pub fn create_index<T: PageWrite>(
+    tx: &mut T,
+    table: &str,
+    name: &str,
+    columns: &[usize],
+    unique: bool,
+    if_not_exists: bool,
+) -> Result<()> {
+    if catalog::index_exists(tx, name)? || catalog::get_table(tx, name)?.is_some() {
+        if if_not_exists {
+            return Ok(());
+        }
+        return Err(Error::sql(
+            "42P07",
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    let mut t = catalog::require_table(tx, table)?;
+    let ix = IndexDef {
+        name: name.to_string(),
+        columns: columns.to_vec(),
+        unique,
+        root: BTree::create(tx)?.root(),
+    };
+    // Backfill from existing rows (collected first: we cannot write to the
+    // transaction while iterating over it).
+    let rows = collect_targets(tx, &t, &Access::FullScan, &None, &[])?;
+    let tree = BTree::open(ix.root);
+    for (pk, row) in rows {
+        if unique_conflict(tx, &ix, &row)? {
+            return Err(Error::sql(
+                "23505",
+                format!(
+                    "could not create unique index \"{name}\"\nDETAIL: {}",
+                    describe_key(&t, &ix.columns, &row).replace("already exists", "is duplicated")
+                ),
+            ));
+        }
+        tree.insert(tx, &index_entry(&ix, &row, &pk), &pk)?;
+    }
+    t.indexes.push(ix);
+    catalog::put_table(tx, &t)?;
+    catalog::register_index(tx, name, table)
+}
+
+pub fn drop_table<T: PageWrite>(tx: &mut T, name: &str, if_exists: bool) -> Result<()> {
+    match catalog::get_table(tx, name)? {
+        Some(t) => catalog::drop_table(tx, &t),
+        None if if_exists => Ok(()),
+        None => Err(Error::sql(
+            "42P01",
+            format!("table \"{name}\" does not exist"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like;
+
+    #[test]
+    fn like_patterns() {
+        let m = |s: &str, p: &str| like(s.as_bytes(), p.as_bytes());
+        assert!(m("hello", "h%o"));
+        assert!(m("hello", "%"));
+        assert!(m("", "%"));
+        assert!(m("hello", "_ello"));
+        assert!(!m("hello", "_llo"));
+        assert!(m("a%b", "a\\%b"));
+        assert!(!m("axb", "a\\%b"));
+        assert!(m("mississippi", "%iss%ppi"));
+        assert!(!m("abc", "abcd"));
+        assert!(m("tiền", "ti_n"));
+    }
+}

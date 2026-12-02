@@ -1,0 +1,26 @@
+//! SQL layer: text → tokens → AST → bound plan → rows.
+//!
+//! | Module    | Responsibility |
+//! |-----------|----------------|
+//! | `lexer`   | characters → tokens |
+//! | `parser`  | tokens → AST (recursive descent + Pratt) |
+//! | `catalog` | table/index definitions in the catalog B+tree |
+//! | `plan`    | name resolution, parameter types, access paths |
+//! | `exec`    | expression evaluation, scans, joins, aggregates, DML |
+//! | `explain` | plan → text |
+//! | `session` | transaction state machine (what a connection sees) |
+//! | `value`   | values, row encoding, memcomparable key encoding |
+
+pub mod ast;
+pub mod catalog;
+pub mod exec;
+mod explain;
+pub mod lexer;
+pub mod parser;
+pub mod plan;
+pub mod session;
+pub mod value;
+
+pub use plan::ColumnInfo;
+pub use session::{Description, Outcome, QueryResult, Session};
+pub use value::{DataType, Value};

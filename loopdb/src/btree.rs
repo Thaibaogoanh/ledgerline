@@ -25,9 +25,10 @@
 //! to a new page and the root becomes an internal node above it. Tables can
 //! therefore store their root page id once in the catalog.
 //!
-//! Simplifications, documented in docs/loopdb/05-btree.md: nodes are decoded
-//! into memory, modified and re-encoded (instead of editing slots in place),
-//! and deletes never merge nodes (empty leaves stay in the chain, like
+//! Reads (lookup, descent) work on the page bytes through `View` without
+//! allocating; adding a key to a leaf with room is done in place. Splits,
+//! replacements and deletes decode the node, modify it and re-encode it
+//! (which also compacts the cell area). Deletes never merge nodes (empty leaves stay in the chain, like
 //! PostgreSQL before VACUUM). Concurrency is handled by the transaction
 //! layer (copy-on-write pages), so no latches are needed here.
 
@@ -35,7 +36,7 @@ use std::ops::Bound;
 
 use crate::error::{Error, Result};
 use crate::page::{Page, PageId, PAGE_SIZE, PAGE_TYPE_INTERNAL, PAGE_TYPE_LEAF};
-use crate::store::{PageRead, PageWrite};
+use crate::store::{PageRead, PageRef, PageWrite};
 
 const HEADER: usize = 16;
 const SLOT: usize = 2;
@@ -132,6 +133,118 @@ fn decode(id: PageId, page: &Page) -> Result<Node> {
         }
         t => Err(corrupt(id, &format!("unexpected page type {t}"))),
     }
+}
+
+/// Zero-copy, bounds-checked view of a node: reads keys, values and child
+/// pointers straight from the page bytes. Lookups and tree descent use it, so
+/// they allocate nothing; only modifications decode a node into `Node`.
+struct View<'a> {
+    id: PageId,
+    b: &'a [u8],
+    n: usize,
+    leaf: bool,
+}
+
+impl<'a> View<'a> {
+    fn new(id: PageId, page: &'a Page) -> Result<View<'a>> {
+        let leaf = match page.page_type() {
+            PAGE_TYPE_LEAF => true,
+            PAGE_TYPE_INTERNAL => false,
+            t => return Err(corrupt(id, &format!("unexpected page type {t}"))),
+        };
+        let n = page.u16_at(6) as usize;
+        if HEADER + n * SLOT > PAGE_SIZE {
+            return Err(corrupt(id, "slot array overflows the page"));
+        }
+        Ok(View {
+            id,
+            b: page.as_bytes(),
+            n,
+            leaf,
+        })
+    }
+
+    fn u16(&self, off: usize) -> usize {
+        u16::from_le_bytes([self.b[off], self.b[off + 1]]) as usize
+    }
+
+    fn slice(&self, off: usize, len: usize) -> Result<&'a [u8]> {
+        self.b
+            .get(off..off + len)
+            .ok_or_else(|| corrupt(self.id, "cell out of bounds"))
+    }
+
+    fn cell(&self, i: usize) -> Result<usize> {
+        let off = self.u16(HEADER + i * SLOT);
+        if off < HEADER + self.n * SLOT || off + 4 > PAGE_SIZE {
+            return Err(corrupt(self.id, "slot points outside the cell area"));
+        }
+        Ok(off)
+    }
+
+    fn key(&self, i: usize) -> Result<&'a [u8]> {
+        let off = self.cell(i)?;
+        let klen = self.u16(off);
+        self.slice(off + if self.leaf { 4 } else { 6 }, klen)
+    }
+
+    fn value(&self, i: usize) -> Result<&'a [u8]> {
+        let off = self.cell(i)?;
+        let (klen, vlen) = (self.u16(off), self.u16(off + 2));
+        self.slice(off + 4 + klen, vlen)
+    }
+
+    /// Child `i` of an internal node; `i == n` is the rightmost child.
+    fn child(&self, i: usize) -> Result<PageId> {
+        let at = if i == self.n { 10 } else { self.cell(i)? + 2 };
+        Ok(u32::from_le_bytes(self.slice(at, 4)?.try_into().unwrap()))
+    }
+
+    /// Binary search: `Ok(i)` if key i equals `key`, else `Err(insert pos)`.
+    fn search(&self, key: &[u8]) -> Result<std::result::Result<usize, usize>> {
+        let (mut lo, mut hi) = (0, self.n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.key(mid)?.cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Ok(mid)),
+            }
+        }
+        Ok(Err(lo))
+    }
+
+    /// Internal node: the child that may contain `key` (first key > `key`).
+    fn child_for(&self, key: &[u8]) -> Result<PageId> {
+        let i = match self.search(key)? {
+            Ok(i) => i + 1, // keys equal to a separator live on its right
+            Err(i) => i,
+        };
+        self.child(i)
+    }
+
+    /// Contiguous free bytes between the slot array and the cell area.
+    fn free(&self) -> usize {
+        self.u16(8).saturating_sub(HEADER + self.n * SLOT)
+    }
+}
+
+/// Insert a new leaf cell at slot `i` in place (no decode/encode): write the
+/// cell just below the cell area, shift the slot array right by one.
+/// The caller checked that `free() >= SLOT + cell size`.
+fn leaf_insert_in_place(page: &mut Page, i: usize, key: &[u8], val: &[u8]) {
+    let n = page.u16_at(6) as usize;
+    let start = page.u16_at(8) as usize - leaf_cell_size(key, val);
+    let buf = page.as_bytes_mut();
+    buf[start..start + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    buf[start + 2..start + 4].copy_from_slice(&(val.len() as u16).to_le_bytes());
+    buf[start + 4..start + 4 + key.len()].copy_from_slice(key);
+    buf[start + 4 + key.len()..start + 4 + key.len() + val.len()].copy_from_slice(val);
+    let slots = HEADER + i * SLOT;
+    buf.copy_within(slots..HEADER + n * SLOT, slots + SLOT);
+    page.put_u16(slots, start as u16);
+    page.put_u16(6, (n + 1) as u16);
+    page.put_u16(8, start as u16);
 }
 
 fn encode(node: &Node, page: &mut Page) {
@@ -236,15 +349,16 @@ impl BTree {
     pub fn get(&self, tx: &impl PageRead, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut pid = self.root;
         loop {
-            match decode(pid, &*tx.page(pid)?)? {
-                Node::Internal { keys, children } => pid = children[child_index(&keys, key)],
-                Node::Leaf { entries, .. } => {
-                    return Ok(entries
-                        .binary_search_by(|(k, _)| k.as_slice().cmp(key))
-                        .ok()
-                        .map(|i| entries[i].1.clone()));
-                }
+            let page = tx.page(pid)?;
+            let v = View::new(pid, &page)?;
+            if !v.leaf {
+                pid = v.child_for(key)?;
+                continue;
             }
+            return match v.search(key)? {
+                Ok(i) => Ok(Some(v.value(i)?.to_vec())),
+                Err(_) => Ok(None),
+            };
         }
     }
 
@@ -279,6 +393,32 @@ impl BTree {
         key: &[u8],
         val: &[u8],
     ) -> Result<(Option<Vec<u8>>, Split)> {
+        // Fast paths that need no decode: descend through an internal node,
+        // or add a new key to a leaf with enough contiguous free space.
+        let (leaf, child, slot) = {
+            let page = tx.page(pid)?;
+            let v = View::new(pid, &page)?;
+            if v.leaf {
+                let slot = match v.search(key)? {
+                    Err(i) if v.free() >= SLOT + leaf_cell_size(key, val) => Some(i),
+                    _ => None,
+                };
+                (true, 0, slot)
+            } else {
+                (false, v.child_for(key)?, None)
+            }
+        };
+        if let Some(i) = slot {
+            leaf_insert_in_place(tx.page_mut(pid)?, i, key, val);
+            return Ok((None, None));
+        }
+        if !leaf {
+            let (old, split) = self.insert_rec(tx, child, key, val)?;
+            let Some((sep, right)) = split else {
+                return Ok((old, None));
+            };
+            return self.absorb_split(tx, pid, sep, right).map(|s| (old, s));
+        }
         match decode(pid, &*tx.page(pid)?)? {
             Node::Leaf { mut entries, next } => {
                 let old = match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
@@ -320,21 +460,32 @@ impl BTree {
                 );
                 Ok((old, Some((sep, right))))
             }
+            Node::Internal { .. } => unreachable!("internal nodes take the fast path"),
+        }
+    }
+
+    /// A child of internal node `pid` split: insert the separator and the
+    /// new right sibling; split `pid` itself if it overflows.
+    fn absorb_split(
+        &self,
+        tx: &mut impl PageWrite,
+        pid: PageId,
+        sep: Vec<u8>,
+        right: PageId,
+    ) -> Result<Split> {
+        match decode(pid, &*tx.page(pid)?)? {
+            Node::Leaf { .. } => Err(corrupt(pid, "split reported by a leaf's parent leaf")),
             Node::Internal {
                 mut keys,
                 mut children,
             } => {
-                let i = child_index(&keys, key);
-                let (old, split) = self.insert_rec(tx, children[i], key, val)?;
-                let Some((sep, right)) = split else {
-                    return Ok((old, None));
-                };
+                let i = child_index(&keys, &sep);
                 keys.insert(i, sep);
                 children.insert(i + 1, right);
                 let node = Node::Internal { keys, children };
                 if node.fits() {
                     encode(&node, tx.page_mut(pid)?);
-                    return Ok((old, None));
+                    return Ok(None);
                 }
                 let Node::Internal {
                     mut keys,
@@ -360,7 +511,7 @@ impl BTree {
                     tx.page_mut(rid)?,
                 );
                 encode(&Node::Internal { keys, children }, tx.page_mut(pid)?);
-                Ok((old, Some((promoted, rid))))
+                Ok(Some((promoted, rid)))
             }
         }
     }
@@ -369,8 +520,19 @@ impl BTree {
     pub fn delete(&self, tx: &mut impl PageWrite, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut pid = self.root;
         loop {
+            {
+                let page = tx.page(pid)?;
+                let v = View::new(pid, &page)?;
+                if !v.leaf {
+                    pid = v.child_for(key)?;
+                    continue;
+                }
+                if v.search(key)?.is_err() {
+                    return Ok(None); // absent: no copy-on-write of the leaf
+                }
+            }
             match decode(pid, &*tx.page(pid)?)? {
-                Node::Internal { keys, children } => pid = children[child_index(&keys, key)],
+                Node::Internal { .. } => unreachable!("checked above"),
                 Node::Leaf { mut entries, next } => {
                     let Ok(i) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) else {
                         return Ok(None);
@@ -390,36 +552,41 @@ impl BTree {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<RangeIter<'t, T>> {
+        // Descend to the leaf that may hold the lower bound.
         let mut pid = self.root;
-        let (entries, next) = loop {
-            match decode(pid, &*tx.page(pid)?)? {
-                Node::Internal { keys, children } => {
-                    pid = match lower {
-                        Bound::Unbounded => children[0],
-                        Bound::Included(k) | Bound::Excluded(k) => children[child_index(&keys, k)],
-                    }
-                }
-                Node::Leaf { entries, next } => break (entries, next),
+        let (page, pos) = loop {
+            let page = tx.page(pid)?;
+            let v = View::new(pid, &page)?;
+            if v.leaf {
+                // First slot >= / > the lower bound.
+                let pos = match lower {
+                    Bound::Unbounded => 0,
+                    Bound::Included(k) => match v.search(k)? {
+                        Ok(i) | Err(i) => i,
+                    },
+                    Bound::Excluded(k) => match v.search(k)? {
+                        Ok(i) => i + 1,
+                        Err(i) => i,
+                    },
+                };
+                drop(v);
+                break (page, pos);
             }
+            pid = match lower {
+                Bound::Unbounded => v.child(0)?,
+                Bound::Included(k) | Bound::Excluded(k) => v.child_for(k)?,
+            };
         };
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|(k, _)| match lower {
-                Bound::Unbounded => true,
-                Bound::Included(l) => k.as_slice() >= l,
-                Bound::Excluded(l) => k.as_slice() > l,
-            })
-            .collect();
         Ok(RangeIter {
             tx,
-            entries: entries.into_iter(),
-            next,
+            pid,
+            page: Some(page),
+            pos,
             upper: match upper {
                 Bound::Unbounded => Bound::Unbounded,
                 Bound::Included(u) => Bound::Included(u.to_vec()),
                 Bound::Excluded(u) => Bound::Excluded(u.to_vec()),
             },
-            done: false,
         })
     }
 
@@ -435,59 +602,65 @@ impl BTree {
     }
 }
 
+/// Iterator over a key range. It holds the current leaf page (a cheap
+/// `Arc` clone of the cached page, or a borrow of a private page) and a slot
+/// position; only the entries actually returned are copied out.
 pub struct RangeIter<'t, T: PageRead> {
     tx: &'t T,
-    entries: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
-    next: PageId,
+    pid: PageId,
+    /// `None` once the iterator is exhausted or failed.
+    page: Option<PageRef<'t>>,
+    pos: usize,
     upper: Bound<Vec<u8>>,
-    done: bool,
+}
+
+impl<T: PageRead> RangeIter<'_, T> {
+    fn step(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            let Some(page) = &self.page else {
+                return Ok(None);
+            };
+            let v = View::new(self.pid, page)?;
+            if !v.leaf {
+                return Err(corrupt(self.pid, "leaf chain points at an internal node"));
+            }
+            if self.pos < v.n {
+                let k = v.key(self.pos)?;
+                let past_end = match &self.upper {
+                    Bound::Unbounded => false,
+                    Bound::Included(u) => k > u.as_slice(),
+                    Bound::Excluded(u) => k >= u.as_slice(),
+                };
+                if past_end {
+                    self.page = None;
+                    return Ok(None);
+                }
+                let item = (k.to_vec(), v.value(self.pos)?.to_vec());
+                self.pos += 1;
+                return Ok(Some(item));
+            }
+            // Leaf exhausted: follow the sibling link.
+            let next = page.u32_at(10);
+            self.page = None;
+            if next == 0 {
+                return Ok(None);
+            }
+            self.page = Some(self.tx.page(next)?);
+            self.pid = next;
+            self.pos = 0;
+        }
+    }
 }
 
 impl<T: PageRead> Iterator for RangeIter<'_, T> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.done {
-                return None;
-            }
-            if let Some((k, v)) = self.entries.next() {
-                let past_end = match &self.upper {
-                    Bound::Unbounded => false,
-                    Bound::Included(u) => k > *u,
-                    Bound::Excluded(u) => k >= *u,
-                };
-                if past_end {
-                    self.done = true;
-                    return None;
-                }
-                return Some(Ok((k, v)));
-            }
-            if self.next == 0 {
-                self.done = true;
-                return None;
-            }
-            let pid = self.next;
-            let page = match self.tx.page(pid) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-            };
-            match decode(pid, &page) {
-                Ok(Node::Leaf { entries, next }) => {
-                    self.entries = entries.into_iter();
-                    self.next = next;
-                }
-                Ok(Node::Internal { .. }) => {
-                    self.done = true;
-                    return Some(Err(corrupt(pid, "leaf chain points at an internal node")));
-                }
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
+        match self.step() {
+            Ok(item) => item.map(Ok),
+            Err(e) => {
+                self.page = None; // stop after the first error
+                Some(Err(e))
             }
         }
     }

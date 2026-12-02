@@ -34,6 +34,40 @@ jobs:
       - name: Crash injection (50 hard kills)
         run: cargo run --release --bin loopdb-crashtest -- crash-data 50
 
+  loopdb-compat:
+    # The SQL layer against outside references: SQLite (differential) and
+    # the real PostgreSQL JDBC driver.
+    name: loopdb / sqlite diff + jdbc
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: loopdb
+    env:
+      PGJDBC_VERSION: 42.7.7
+      # sha256 of postgresql-42.7.7.jar from Maven Central (verified against
+      # the .sha1 Maven recorded when it was first downloaded).
+      PGJDBC_SHA256: 157963d60ae66d607e09466e8c0cdf8087e9cb20d0159899ffca96bca2528460
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build server
+        run: cargo build --release --bin loopdb-server
+      - name: Differential test vs SQLite (20 seeds)
+        run: python3 tests/diff/sqlite_diff.py --server target/release/loopdb-server --seeds 20
+      - name: Fetch pgjdbc (checksum-pinned)
+        run: |
+          curl -fsSL -o pgjdbc.jar \
+            "https://repo1.maven.org/maven2/org/postgresql/postgresql/${PGJDBC_VERSION}/postgresql-${PGJDBC_VERSION}.jar"
+          echo "${PGJDBC_SHA256}  pgjdbc.jar" | sha256sum --check
+      - name: JDBC smoke test
+        run: |
+          ./target/release/loopdb-server --data "$RUNNER_TEMP/jdbc.db" --listen 127.0.0.1:5433 &
+          for i in $(seq 50); do (echo > /dev/tcp/127.0.0.1/5433) 2>/dev/null && break; sleep 0.1; done
+          java -cp pgjdbc.jar tests/jdbc/JdbcSmoke.java 5433
+
   loopmq:
     name: loopmq / ${{ matrix.os }} / ${{ matrix.sanitize }}
     runs-on: ${{ matrix.os }}

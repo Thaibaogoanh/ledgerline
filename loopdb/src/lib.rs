@@ -11,6 +11,8 @@
 //! | `db`     | snapshots, single writer, commit, checkpoint |
 //! | `store`  | the page interface transactions offer to data structures |
 //! | `btree`  | ordered key/value B+tree |
+//! | `sql`    | SQL: parser, planner, executor, sessions |
+//! | `pgwire` | PostgreSQL wire protocol server |
 
 pub mod btree;
 mod cache;
@@ -19,6 +21,8 @@ pub mod db;
 pub mod error;
 mod fileio;
 pub mod page;
+pub mod pgwire;
+pub mod sql;
 pub mod store;
 mod wal;
 

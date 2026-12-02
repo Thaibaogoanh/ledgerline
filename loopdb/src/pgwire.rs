@@ -1,0 +1,711 @@
+//! PostgreSQL frontend/backend protocol v3, server side.
+//!
+//! One OS thread per connection (see docs/loopdb/08-pg-wire-protocol.md §5
+//! for why, and for the epoll alternative). Every message after startup is
+//!
+//! ```text
+//! ┌──────┬──────────────────┬───────────────────────┐
+//! │ type │ int32 length     │ body (length - 4)     │
+//! │ 1 B  │ (includes itself)│                       │
+//! └──────┴──────────────────┴───────────────────────┘
+//! ```
+//!
+//! Supported: startup (SSL/GSS refused with 'N', trust authentication),
+//! simple query, extended query (Parse/Bind/Describe/Execute/Close/Sync/
+//! Flush), text and binary formats for bigint/boolean/text, ErrorResponse
+//! with SQLSTATE, transaction status in ReadyForQuery.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::db::Database;
+use crate::error::Error;
+use crate::sql::ast::Statement;
+use crate::sql::session::{Outcome, Session, SERVER_VERSION};
+use crate::sql::value::parse_bool;
+use crate::sql::{ColumnInfo, DataType, Value};
+
+/// Largest message we accept. A length field is attacker-controlled; without
+/// a cap, one bogus header makes us allocate gigabytes.
+const MAX_MESSAGE: usize = 64 << 20;
+
+const SSL_REQUEST: i32 = 80877103;
+const GSSENC_REQUEST: i32 = 80877104;
+const CANCEL_REQUEST: i32 = 80877102;
+const PROTOCOL_3: i32 = 196608;
+
+/// Default for `Server::idle_in_transaction_timeout`.
+pub const DEFAULT_IDLE_IN_TRANSACTION: Duration = Duration::from_secs(30);
+
+pub struct Server {
+    db: Database,
+    max_connections: usize,
+    idle_in_transaction: Duration,
+    active: Arc<AtomicUsize>,
+    next_pid: AtomicU32,
+}
+
+impl Server {
+    pub fn new(db: Database, max_connections: usize) -> Server {
+        Server {
+            db,
+            max_connections,
+            idle_in_transaction: DEFAULT_IDLE_IN_TRANSACTION,
+            active: Arc::new(AtomicUsize::new(0)),
+            next_pid: AtomicU32::new(1),
+        }
+    }
+
+    /// A session that holds the single writer slot and sends nothing for
+    /// this long is disconnected (its transaction rolls back), so one stuck
+    /// client cannot block every other writer. PostgreSQL's equivalent is
+    /// `idle_in_transaction_session_timeout`.
+    pub fn idle_in_transaction_timeout(mut self, d: Duration) -> Server {
+        self.idle_in_transaction = d;
+        self
+    }
+
+    /// Accept connections forever, one thread each.
+    pub fn serve(&self, listener: TcpListener) -> io::Result<()> {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                // EMFILE/ENFILE (out of file descriptors) or a connection
+                // reset before accept: keep serving the others.
+                Err(e) => {
+                    eprintln!("accept failed: {e}");
+                    continue;
+                }
+            };
+            let db = self.db.clone();
+            let active = self.active.clone();
+            let over = active.fetch_add(1, Ordering::SeqCst) >= self.max_connections;
+            let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+            let idle = self.idle_in_transaction;
+            std::thread::Builder::new()
+                .name(format!("conn-{pid}"))
+                .spawn(move || {
+                    let peer = stream.peer_addr().ok();
+                    if let Err(e) = Connection::run(db, stream, pid, over, idle) {
+                        if e.kind() != io::ErrorKind::UnexpectedEof {
+                            eprintln!("connection {pid} ({peer:?}): {e}");
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })?;
+        }
+        Ok(())
+    }
+}
+
+struct Prepared {
+    stmt: Statement,
+    param_types: Vec<DataType>,
+    /// OIDs reported in ParameterDescription: what the client declared in
+    /// Parse, else our inferred type. Drivers check that these match.
+    param_oids: Vec<u32>,
+}
+
+struct Portal {
+    stmt: Statement,
+    params: Vec<Value>,
+    result_formats: Vec<i16>,
+}
+
+struct Connection {
+    rd: BufReader<TcpStream>,
+    wr: BufWriter<TcpStream>,
+    session: Session,
+    statements: HashMap<String, Prepared>,
+    portals: HashMap<String, Portal>,
+    /// After an error in the extended protocol, skip messages until Sync.
+    skip_until_sync: bool,
+    idle_in_transaction: Duration,
+    /// Whether the socket currently has a read timeout set.
+    timeout_armed: bool,
+}
+
+impl Connection {
+    fn run(
+        db: Database,
+        stream: TcpStream,
+        pid: u32,
+        over_limit: bool,
+        idle_in_transaction: Duration,
+    ) -> io::Result<()> {
+        // Small request/response messages: disable Nagle so a reply is not
+        // held back waiting for the client's delayed ACK (the 40 ms stall).
+        stream.set_nodelay(true)?;
+        let mut c = Connection {
+            rd: BufReader::with_capacity(64 << 10, stream.try_clone()?),
+            wr: BufWriter::with_capacity(64 << 10, stream),
+            session: Session::new(db),
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            skip_until_sync: false,
+            idle_in_transaction,
+            timeout_armed: false,
+        };
+        if !c.startup()? {
+            return Ok(());
+        }
+        if over_limit {
+            c.error(&Error::sql("53300", "sorry, too many clients already"))?;
+            return c.wr.flush();
+        }
+        c.send(b'R', &0i32.to_be_bytes())?; // AuthenticationOk (trust)
+        for (k, v) in [
+            ("server_version", SERVER_VERSION),
+            ("server_encoding", "UTF8"),
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO, MDY"),
+            ("TimeZone", "UTC"),
+            ("integer_datetimes", "on"),
+            ("standard_conforming_strings", "on"),
+            ("is_superuser", "off"),
+        ] {
+            let mut b = Vec::new();
+            cstr(&mut b, k);
+            cstr(&mut b, v);
+            c.send(b'S', &b)?;
+        }
+        let mut key = Vec::new();
+        key.extend_from_slice(&(pid as i32).to_be_bytes());
+        key.extend_from_slice(&(pid.wrapping_mul(2654435761) as i32).to_be_bytes());
+        c.send(b'K', &key)?;
+        c.ready()?;
+        c.message_loop()
+    }
+
+    /// Handle SSLRequest/GSSENCRequest and the StartupMessage.
+    /// Returns false if the client only wanted to cancel.
+    fn startup(&mut self) -> io::Result<bool> {
+        loop {
+            let len = read_i32(&mut self.rd)? as usize;
+            if !(8..=10_000).contains(&len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad startup length",
+                ));
+            }
+            let mut body = vec![0; len - 4];
+            self.rd.read_exact(&mut body)?;
+            let code = i32::from_be_bytes(body[0..4].try_into().unwrap());
+            match code {
+                SSL_REQUEST | GSSENC_REQUEST => {
+                    // "N": no TLS. The client may continue in plain text.
+                    // Production would terminate TLS here (or at a proxy).
+                    self.wr.write_all(b"N")?;
+                    self.wr.flush()?;
+                }
+                CANCEL_REQUEST => return Ok(false), // not supported; just close
+                PROTOCOL_3 => return Ok(true),      // user/database params ignored
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported protocol {}.{}", other >> 16, other & 0xFFFF),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn message_loop(&mut self) -> io::Result<()> {
+        loop {
+            // Arm a read timeout only while we hold the writer slot; a
+            // blocked recv() then fails with EAGAIN (Linux) or WSAETIMEDOUT
+            // (Windows) instead of sleeping forever.
+            let want = self.session.holds_writer();
+            if want != self.timeout_armed {
+                let t = want.then_some(self.idle_in_transaction);
+                self.rd.get_ref().set_read_timeout(t)?;
+                self.timeout_armed = want;
+            }
+            let mut tag = [0u8; 1];
+            match self.rd.read_exact(&mut tag) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    self.session.abort(); // releases the writer slot now
+                    self.fatal(&Error::sql(
+                        "25P03",
+                        "terminating connection due to idle-in-transaction timeout",
+                    ))?;
+                    return self.wr.flush();
+                }
+                Err(e) => return Err(e),
+            }
+            let len = read_i32(&mut self.rd)?;
+            if len < 4 || len as usize - 4 > MAX_MESSAGE {
+                self.error(&Error::sql("08P01", "invalid message length"))?;
+                return self.wr.flush();
+            }
+            let mut body = vec![0; len as usize - 4];
+            self.rd.read_exact(&mut body)?;
+            let mut m = Msg { b: &body, pos: 0 };
+
+            if self.skip_until_sync && !matches!(tag[0], b'S' | b'X') {
+                continue;
+            }
+            let result = match tag[0] {
+                b'Q' => self.simple_query(&mut m),
+                b'P' => self.parse(&mut m),
+                b'B' => self.bind(&mut m),
+                b'D' => self.describe(&mut m),
+                b'E' => self.execute(&mut m),
+                b'C' => self.close(&mut m),
+                b'H' => {
+                    self.wr.flush()?;
+                    Ok(())
+                }
+                b'S' => {
+                    self.skip_until_sync = false;
+                    self.ready()?;
+                    Ok(())
+                }
+                b'X' => return Ok(()),
+                other => Err(Error::sql(
+                    "08P01",
+                    format!("unsupported message type '{}'", other as char),
+                )),
+            };
+            if let Err(e) = result {
+                if let Error::Io(io) = e {
+                    return Err(io); // the socket itself failed
+                }
+                self.error(&e)?;
+                if tag[0] == b'Q' {
+                    self.ready()?;
+                } else {
+                    self.skip_until_sync = true;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ simple query
+
+    fn simple_query(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let sql = m.cstr()?;
+        let stmts = crate::sql::parser::parse_sql(&sql);
+        let stmts = match stmts {
+            Ok(s) => s,
+            Err(e) => {
+                self.error(&e)?;
+                return Ok(self.ready()?);
+            }
+        };
+        for stmt in &stmts {
+            if let Err(e) = self.run_statement(stmt, &[], None) {
+                if let Error::Io(io) = e {
+                    return Err(Error::Io(io));
+                }
+                self.error(&e)?;
+                break;
+            }
+        }
+        self.ready()?;
+        Ok(())
+    }
+
+    /// Execute a statement, streaming DataRows. `formats` = None means the
+    /// simple protocol: send RowDescription first, everything in text.
+    fn run_statement(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        formats: Option<&[i16]>,
+    ) -> Result<(), Error> {
+        let simple = formats.is_none();
+        let formats = formats.unwrap_or(&[]).to_vec();
+        // Both callbacks write to the socket buffer and share the column
+        // types, so they borrow them through RefCells.
+        let types: RefCell<Vec<Option<DataType>>> = RefCell::new(Vec::new());
+        let wr = RefCell::new(&mut self.wr);
+        let outcome = self.session.execute(
+            stmt,
+            params,
+            &mut |cols| {
+                *types.borrow_mut() = cols.iter().map(|c| c.ty).collect();
+                if simple && !cols.is_empty() {
+                    send(&mut wr.borrow_mut(), b'T', &row_description(cols, &[]))?;
+                }
+                Ok(())
+            },
+            &mut |row| {
+                let types = types.borrow();
+                let mut b = Vec::with_capacity(64);
+                b.extend_from_slice(&(row.len() as i16).to_be_bytes());
+                for (i, v) in row.iter().enumerate() {
+                    let binary = format_for(&formats, i) == 1;
+                    match encode_value(v, types.get(i).copied().flatten(), binary) {
+                        None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                        Some(bytes) => {
+                            b.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                            b.extend_from_slice(&bytes);
+                        }
+                    }
+                }
+                send(&mut wr.borrow_mut(), b'D', &b)?;
+                Ok(())
+            },
+        )?;
+        match outcome {
+            Outcome::Command(tag) => {
+                let mut b = Vec::new();
+                cstr(&mut b, &tag);
+                self.send(b'C', &b)?;
+            }
+            Outcome::Empty => self.send(b'I', &[])?,
+        }
+        Ok(())
+    }
+
+    // --------------------------------------------------------- extended query
+
+    fn parse(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let name = m.cstr()?;
+        let sql = m.cstr()?;
+        let n = m.i16()? as usize;
+        let mut declared = Vec::with_capacity(n);
+        for _ in 0..n {
+            declared.push(m.i32()? as u32);
+        }
+        let stmt = Session::parse_one(&sql)?;
+        let desc = self.session.describe(&stmt)?;
+        let count = desc.params.len().max(declared.len());
+        let mut param_types = Vec::with_capacity(count);
+        let mut param_oids = Vec::with_capacity(count);
+        for i in 0..count {
+            let declared = declared
+                .get(i)
+                .copied()
+                .filter(|&o| type_from_oid(o).is_some());
+            let ty = match declared.and_then(type_from_oid) {
+                Some(t) => t,
+                None => desc
+                    .params
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(DataType::Text),
+            };
+            param_types.push(ty);
+            param_oids.push(declared.unwrap_or(ty.pg_oid()));
+        }
+        self.statements.insert(
+            name,
+            Prepared {
+                stmt,
+                param_types,
+                param_oids,
+            },
+        );
+        self.send(b'1', &[])?; // ParseComplete
+        Ok(())
+    }
+
+    fn bind(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let portal = m.cstr()?;
+        let name = m.cstr()?;
+        let prepared = self.statements.get(&name).ok_or_else(|| {
+            Error::sql(
+                "26000",
+                format!("prepared statement \"{name}\" does not exist"),
+            )
+        })?;
+        let nf = m.i16()? as usize;
+        let mut pformats = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            pformats.push(m.i16()?);
+        }
+        let np = m.i16()? as usize;
+        if np != prepared.param_types.len() {
+            return Err(Error::sql(
+                "08P01",
+                format!(
+                    "bind message supplies {np} parameters, but prepared statement \"{name}\" requires {}",
+                    prepared.param_types.len()
+                ),
+            ));
+        }
+        let mut params = Vec::with_capacity(np);
+        for i in 0..np {
+            let len = m.i32()?;
+            if len < 0 {
+                params.push(Value::Null);
+                continue;
+            }
+            let raw = m.bytes(len as usize)?;
+            params.push(decode_param(
+                raw,
+                prepared.param_types[i],
+                format_for(&pformats, i) == 1,
+            )?);
+        }
+        let nr = m.i16()? as usize;
+        let mut result_formats = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            result_formats.push(m.i16()?);
+        }
+        let stmt = prepared.stmt.clone();
+        self.portals.insert(
+            portal,
+            Portal {
+                stmt,
+                params,
+                result_formats,
+            },
+        );
+        self.send(b'2', &[])?; // BindComplete
+        Ok(())
+    }
+
+    fn describe(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let kind = m.u8()?;
+        let name = m.cstr()?;
+        match kind {
+            b'S' => {
+                let p = self.statements.get(&name).ok_or_else(|| {
+                    Error::sql(
+                        "26000",
+                        format!("prepared statement \"{name}\" does not exist"),
+                    )
+                })?;
+                let mut b = Vec::new();
+                b.extend_from_slice(&(p.param_oids.len() as i16).to_be_bytes());
+                for oid in &p.param_oids {
+                    b.extend_from_slice(&(*oid as i32).to_be_bytes());
+                }
+                let stmt = p.stmt.clone();
+                self.send(b't', &b)?; // ParameterDescription
+                let d = self.session.describe(&stmt)?;
+                self.send_columns(&d.columns, &[])?;
+            }
+            b'P' => {
+                let p = self.portals.get(&name).ok_or_else(|| {
+                    Error::sql("34000", format!("portal \"{name}\" does not exist"))
+                })?;
+                let (stmt, formats) = (p.stmt.clone(), p.result_formats.clone());
+                let d = self.session.describe(&stmt)?;
+                self.send_columns(&d.columns, &formats)?;
+            }
+            _ => return Err(Error::sql("08P01", "invalid DESCRIBE message subtype")),
+        }
+        Ok(())
+    }
+
+    fn send_columns(&mut self, cols: &[ColumnInfo], formats: &[i16]) -> io::Result<()> {
+        if cols.is_empty() {
+            self.send(b'n', &[]) // NoData
+        } else {
+            self.send(b'T', &row_description(cols, formats))
+        }
+    }
+
+    fn execute(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let name = m.cstr()?;
+        let _max_rows = m.i32()?; // 0 = all; row limits (PortalSuspended) not implemented
+        let p = self
+            .portals
+            .get(&name)
+            .ok_or_else(|| Error::sql("34000", format!("portal \"{name}\" does not exist")))?;
+        let (stmt, params, formats) = (p.stmt.clone(), p.params.clone(), p.result_formats.clone());
+        self.run_statement(&stmt, &params, Some(&formats))
+    }
+
+    fn close(&mut self, m: &mut Msg) -> Result<(), Error> {
+        let kind = m.u8()?;
+        let name = m.cstr()?;
+        match kind {
+            b'S' => {
+                self.statements.remove(&name);
+            }
+            b'P' => {
+                self.portals.remove(&name);
+            }
+            _ => return Err(Error::sql("08P01", "invalid CLOSE message subtype")),
+        }
+        self.send(b'3', &[])?; // CloseComplete
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ output
+
+    fn send(&mut self, tag: u8, body: &[u8]) -> io::Result<()> {
+        send(&mut self.wr, tag, body)
+    }
+
+    fn ready(&mut self) -> io::Result<()> {
+        let status = [self.session.status()];
+        self.send(b'Z', &status)?;
+        // The only place we flush in the normal flow: one write(2) per
+        // round trip instead of one per message.
+        self.wr.flush()
+    }
+
+    fn error(&mut self, e: &Error) -> io::Result<()> {
+        self.report("ERROR", e)
+    }
+
+    fn fatal(&mut self, e: &Error) -> io::Result<()> {
+        self.report("FATAL", e)
+    }
+
+    fn report(&mut self, severity: &str, e: &Error) -> io::Result<()> {
+        let text = e.to_string();
+        let (message, detail) = match text.split_once("\nDETAIL: ") {
+            Some((m, d)) => (m.to_string(), Some(d.to_string())),
+            None => (text, None),
+        };
+        let mut b = Vec::new();
+        for (field, value) in [(b'S', severity), (b'V', severity), (b'C', e.sqlstate())] {
+            b.push(field);
+            cstr(&mut b, value);
+        }
+        b.push(b'M');
+        cstr(&mut b, &message);
+        if let Some(d) = detail {
+            b.push(b'D');
+            cstr(&mut b, &d);
+        }
+        b.push(0);
+        self.send(b'E', &b)
+    }
+}
+
+fn send(wr: &mut BufWriter<TcpStream>, tag: u8, body: &[u8]) -> io::Result<()> {
+    wr.write_all(&[tag])?;
+    wr.write_all(&((body.len() + 4) as i32).to_be_bytes())?;
+    wr.write_all(body)
+}
+
+fn row_description(cols: &[ColumnInfo], formats: &[i16]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+    for (i, c) in cols.iter().enumerate() {
+        let ty = c.ty.unwrap_or(DataType::Text);
+        cstr(&mut b, &c.name);
+        b.extend_from_slice(&0i32.to_be_bytes()); // table OID
+        b.extend_from_slice(&0i16.to_be_bytes()); // column number
+        b.extend_from_slice(&(ty.pg_oid() as i32).to_be_bytes());
+        b.extend_from_slice(&ty.pg_len().to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
+        b.extend_from_slice(&format_for(formats, i).to_be_bytes());
+    }
+    b
+}
+
+/// Format code for column/parameter `i`: none given = text, one = all.
+fn format_for(formats: &[i16], i: usize) -> i16 {
+    match formats.len() {
+        0 => 0,
+        1 => formats[0],
+        _ => formats.get(i).copied().unwrap_or(0),
+    }
+}
+
+fn type_from_oid(oid: u32) -> Option<DataType> {
+    Some(match oid {
+        20 | 21 | 23 => DataType::Int,      // int8, int2, int4
+        25 | 1043 | 1042 => DataType::Text, // text, varchar, bpchar
+        16 => DataType::Bool,
+        _ => return None, // 0 = unspecified, others: use the inferred type
+    })
+}
+
+fn decode_param(raw: &[u8], ty: DataType, binary: bool) -> Result<Value, Error> {
+    let bad = |what: &str| Error::sql("22P02", format!("invalid {what} parameter"));
+    if binary {
+        return Ok(match ty {
+            DataType::Int => match raw.len() {
+                8 => Value::Int(i64::from_be_bytes(raw.try_into().unwrap())),
+                4 => Value::Int(i32::from_be_bytes(raw.try_into().unwrap()) as i64),
+                2 => Value::Int(i16::from_be_bytes(raw.try_into().unwrap()) as i64),
+                _ => return Err(bad("binary integer")),
+            },
+            DataType::Bool => match raw {
+                [b] => Value::Bool(*b != 0),
+                _ => return Err(bad("binary boolean")),
+            },
+            DataType::Text => {
+                Value::Text(String::from_utf8(raw.to_vec()).map_err(|_| bad("UTF-8 text"))?)
+            }
+        });
+    }
+    let s = std::str::from_utf8(raw).map_err(|_| bad("UTF-8 text"))?;
+    match ty {
+        DataType::Text => Ok(Value::Text(s.to_string())),
+        DataType::Int => Value::Text(s.to_string()).coerce(DataType::Int),
+        DataType::Bool => Ok(Value::Bool(parse_bool(s)?)),
+    }
+}
+
+fn encode_value(v: &Value, ty: Option<DataType>, binary: bool) -> Option<Vec<u8>> {
+    if !binary {
+        return v.to_pg_text().map(String::into_bytes);
+    }
+    Some(match (v, ty) {
+        (Value::Null, _) => return None,
+        (Value::Int(i), _) => i.to_be_bytes().to_vec(),
+        (Value::Bool(b), _) => vec![*b as u8],
+        (Value::Text(s), _) => s.as_bytes().to_vec(),
+    })
+}
+
+fn cstr(b: &mut Vec<u8>, s: &str) {
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+fn read_i32(r: &mut impl Read) -> io::Result<i32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(i32::from_be_bytes(b))
+}
+
+/// Cursor over a message body; every read is bounds-checked.
+struct Msg<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl Msg<'_> {
+    fn bytes(&mut self, n: usize) -> Result<&[u8], Error> {
+        let s = self
+            .b
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| Error::sql("08P01", "message too short"))?;
+        self.pos += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn i16(&mut self) -> Result<i16, Error> {
+        Ok(i16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, Error> {
+        Ok(i32::from_be_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn cstr(&mut self) -> Result<String, Error> {
+        let rest = &self.b[self.pos..];
+        let end = rest
+            .iter()
+            .position(|&c| c == 0)
+            .ok_or_else(|| Error::sql("08P01", "unterminated string in message"))?;
+        let s = String::from_utf8(rest[..end].to_vec())
+            .map_err(|_| Error::sql("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+        self.pos += end + 1;
+        Ok(s)
+    }
+}

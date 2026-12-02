@@ -1,0 +1,15 @@
+package dev.stockexchange.contracts;
+
+public enum RejectReason {
+    NONE,
+    DUPLICATE_CLIENT_ORDER_ID,
+    INVALID_SYMBOL,
+    INVALID_PRICE,
+    INVALID_QUANTITY,
+    UNKNOWN_ORDER,
+    ORDER_ALREADY_TERMINAL,
+    RISK_LIMIT_EXCEEDED,
+    INSUFFICIENT_FUNDS,
+    OUT_OF_SEQUENCE,
+    INTERNAL_ERROR
+}

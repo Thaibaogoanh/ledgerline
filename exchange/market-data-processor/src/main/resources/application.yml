@@ -1,0 +1,19 @@
+spring:
+  application:
+    name: stock-exchange-market-data
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    streams:
+      application-id: stock-exchange-market-data-v1
+      properties:
+        processing.guarantee: exactly_once_v2
+        commit.interval.ms: 100
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+
+server:
+  port: 8083

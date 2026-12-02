@@ -1,0 +1,67 @@
+spring:
+  application:
+    name: stock-exchange-backoffice
+  datasource:
+    url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/exchange}
+    username: ${POSTGRES_USER:exchange}
+    password: ${POSTGRES_PASSWORD:exchange}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+  flyway:
+    enabled: true
+  # Redis configuration
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+  cache:
+    type: redis
+
+# Server
+server:
+  port: 8082
+
+# Actuator
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+
+# Exchange configuration
+exchange:
+  # Risk management
+  risk:
+    daily-share-limit: ${RISK_DAILY_SHARE_LIMIT:1000000}
+  # Rate limiting
+  rate-limit:
+    orders-per-second: ${RATE_LIMIT_ORDERS_PER_SECOND:1000}
+  # Outbox polling
+  outbox:
+    poll-delay: 250ms
+  # JWT / Security
+  security:
+    jwt:
+      # RSA keys (Base64-encoded PKCS8 private key and X509 public key)
+      # Generate with:
+      #   openssl genrsa -out private.pem 2048
+      #   openssl rsa -in private.pem -pubout -out public.pem
+      #   openssl pkcs8 -topk8 -nocrypt -in private.pem -out private-pkcs8.pem
+      # Then base64-encode the key content (without PEM headers)
+      private-key: ${JWT_PRIVATE_KEY:}
+      public-key: ${JWT_PUBLIC_KEY:}
+      access-token-expiry: ${JWT_ACCESS_EXPIRY:15m}
+      refresh-token-expiry: ${JWT_REFRESH_EXPIRY:7d}

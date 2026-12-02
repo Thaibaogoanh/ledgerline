@@ -1,0 +1,119 @@
+# 03 — WAL và khôi phục sau sự cố
+
+[← 02 Storage và OS](02-storage-and-os.md) · [Mục lục](../README.md) · Tiếp: [04 — Giao dịch và snapshot](04-transactions-and-snapshots.md)
+
+## 1. Bài toán
+
+Một giao dịch sửa nhiều trang (một lá B+tree, có khi thêm node cha và một lá mới do split). Ta cần hai lời hứa:
+
+- **Atomicity:** sau sự cố, hoặc **mọi** trang của giao dịch được áp dụng, hoặc **không trang nào**;
+- **Durability:** `commit()` đã trả `Ok` thì không bao giờ mất.
+
+Ghi thẳng từng trang vào `ledger.db` thì không giữ được lời hứa nào: chết giữa chừng sẽ để lại cây nửa cũ nửa mới, con trỏ trỏ vào trang chưa kịp ghi.
+
+## 2. Định dạng WAL
+
+```
+ledger.db-wal
+┌──────────────── header 32 byte ────────────────┐
+│ "LOOPWAL1" │ version │ page size │ salt1 │ salt2 │ - │ CRC(0..28) │
+└────────────────────────────────────────────────┘
+┌── frame 0 ─────────────────────────────────────┐
+│ page id │ commit │ salt1 │ salt2 │ CRC │ - │  ảnh trang 8192 byte  │
+└────────────────────────────────────────────────┘
+┌── frame 1 ... frame cuối của giao dịch: commit = số trang của DB ──┐
+```
+
+- **commit = 0** ở frame thường; frame cuối của giao dịch ghi **kích thước DB (số trang)**. Frame này chính là "dấu commit".
+- **CRC của frame** tính trên 16 byte đầu của header cộng toàn bộ ảnh trang. Frame rách (ghi dở) gần như chắc chắn sai CRC.
+- **Salt** là giá trị ngẫu nhiên mới cho mỗi *thế hệ* WAL (mỗi lần reset). Sau khi reset, file bị cắt và ghi lại từ đầu, nhưng nếu việc cắt chưa kịp bền thì có thể còn sót frame của thế hệ cũ phía sau. Các frame đó mang salt cũ nên không bao giờ bị nhầm là hợp lệ.
+
+## 3. Giao thức commit (`wal.rs::append_commit`, `db.rs::commit`)
+
+```
+1. seal mọi trang bẩn (CRC trong trang)
+2. dựng buffer: frame_1 … frame_n (frame_n mang dấu commit)
+3. pwrite(buffer, offset = header + số_frame × FRAME_SIZE)   ← 1 syscall
+4. fdatasync(wal)                                             ← điểm bền
+5. công bố: WAL index += các frame mới, mx = frame cuối
+6. trả Ok cho người gọi
+```
+
+**Vì sao đúng:**
+
+- Trước bước 4, chết ở đâu cũng không sao: frame commit chưa chắc nằm bền trên đĩa, nên khôi phục sẽ bỏ cả giao dịch → atomicity.
+- Sau bước 4, mọi frame của giao dịch đã bền → khôi phục sẽ nhận → durability.
+- Bước 5 sau bước 4, nên **không ai đọc thấy dữ liệu chưa bền**. Nếu đảo thứ tự, một reader có thể thấy giao dịch rồi giao dịch đó lại mất sau sự cố (lỗi kiểu "dirty read qua crash").
+
+**Vì sao không cần UNDO.** Trang chưa commit chỉ sống trong `WriteTxn.dirty` (RAM) và không bao giờ được ghi vào WAL trước bước commit, cũng không vào file chính. Đây là chính sách **no-steal**: buffer pool không được "đánh cắp" trang của giao dịch chưa commit để ghi xuống đĩa. Không có gì chưa commit trên đĩa thì không có gì phải hoàn tác. Cái giá là giao dịch ghi phải vừa RAM.
+
+## 4. Thuật toán khôi phục (`Wal::open`)
+
+```
+đọc header → sai magic/CRC/version? → WAL rỗng mới (không có gì đã commit)
+pending = [], committed = []
+for i = 0, 1, 2, ...:
+    frame i đọc đủ 8216 byte?             không → dừng (đuôi bị cắt)
+    salt khớp và CRC đúng?                 không → dừng (đuôi rách/rác)
+    pending += frame i
+    frame i là frame commit?               có → committed += pending; pending = []
+cắt file về: header + |committed| × FRAME_SIZE   (bỏ pending và phần rác)
+fsync
+```
+
+Sau đó `Database::open` dựng WAL index (trang → các số frame), đặt `mx` = frame cuối, `db_size` = giá trị trong frame commit cuối, rồi **checkpoint ngay** để file chính bắt kịp và WAL trở lại rỗng.
+
+**Vì sao "dừng ở frame hỏng đầu tiên" là đúng.** Frame được append tuần tự. Một frame hỏng nghĩa là lần ghi cuối chưa hoàn tất; mọi thứ phía sau nó thuộc cùng lần ghi dở, hoặc là rác của thế hệ cũ. Commit nào đã fsync xong thì nằm trọn phía trước.
+
+**Vì sao cắt đuôi.** Nếu để nguyên, lần commit sau sẽ ghi frame mới chồng lên phần rác; phần rác *nằm sau* frame mới có thể vô tình hợp lệ (cùng salt) và bị đọc nhầm ở lần khôi phục sau. MessageQueueCplusplus đã có đúng lỗi này (record mới ghi nối sau phần rác) và đã được sửa ở commit `fix(storage)`.
+
+## 5. Checkpoint và reset WAL
+
+WAL không thể dài mãi: khôi phục chậm dần, và đọc một trang phải tra WAL index. Checkpoint (`db.rs::checkpoint_locked`):
+
+1. `limit = min(snapshot của reader cũ nhất, mx)`. Không chép phiên bản mà một reader cũ hơn không được thấy;
+2. với mỗi trang, lấy phiên bản mới nhất có frame ≤ `limit` mà chưa chép, đọc từ WAL rồi `pwrite` vào `ledger.db` tại `id × 8192`;
+3. **fsync `ledger.db`**;
+4. xóa bản cũ `(id, 0)` của các trang đó khỏi cache;
+5. nếu mọi frame đã chép **và** không reader nào giữ snapshot cũ hơn `mx` → reset WAL (salt mới, cắt về chỉ còn header, fsync), xóa WAL index.
+
+**Thứ tự 3 trước 5 là bắt buộc.** Reset WAL trước khi file chính bền thì mất điện sẽ làm mất dữ liệu: WAL đã xóa mà trang trong file chính chưa nằm trên đĩa.
+
+**Chết giữa checkpoint thì sao.** File chính có thể chứa vài trang mới, có thể có trang rách. WAL vẫn còn nguyên, vì reset chỉ chạy sau fsync. Lần mở sau khôi phục từ WAL và checkpoint lại, ghi đè mọi trang liên quan bằng ảnh đầy đủ. Việc này idempotent: chép cùng một ảnh trang hai lần cho cùng kết quả.
+
+## 6. Kiểm chứng
+
+| Test | Kiểm tra gì | Kết quả |
+|---|---|---|
+| `torn_wal_recovers_last_full_commit` | Xây 40 commit chỉ nằm trong WAL, ghi lại độ dài WAL và nội dung mong đợi sau mỗi commit. Cắt WAL ở 60 vị trí ngẫu nhiên → mở → nội dung phải bằng commit cuối cùng có `độ dài ≤ vị trí cắt` | Xanh |
+| `corrupted_frame_drops_that_commit_and_everything_after` | Lật 1 byte giữa commit thứ 20 → còn đúng 19 commit, và `wal_bytes_discarded_at_open > 0` | Xanh |
+| Mutation | Sửa recovery để nhận cả frame chưa commit → test cắt WAL chuyển đỏ | Đỏ đúng như mong đợi, rồi hoàn lại |
+| `loopdb-crashtest` | 200 lần kill cứng tiến trình đang commit liên tục: mọi giao dịch đã ACK đều còn, không giao dịch nào dở dang | 35.334 giao dịch, 0 vi phạm |
+
+### Kiểm chứng mất điện thật
+
+Kill tiến trình không làm mất page cache của OS. Muốn kiểm tra đúng đường fsync:
+
+- chạy loopdb trong một VM, cho nó commit liên tục và ghi ACK ra ngoài VM (qua mạng); tắt nguồn VM đột ngột (Hyper-V "Turn Off", `virsh destroy`); khởi động lại và đối chiếu ACK;
+- trên Linux, dùng `dm-flakey` hoặc `dm-log-writes` để mô phỏng thiết bị đánh rơi các lần ghi chưa flush.
+
+Đây là việc của giai đoạn "Chứng minh" trong [roadmap](../../ROADMAP.md).
+
+## 7. So sánh với các database thật
+
+| | loopdb | SQLite (WAL mode) | PostgreSQL | InnoDB (MySQL) |
+|---|---|---|---|---|
+| Nội dung WAL | Ảnh trang đầy đủ | Ảnh trang đầy đủ | Bản ghi thay đổi (+ ảnh trang đầy đủ lần đầu sau checkpoint) | Redo log vật lý–logic; undo riêng |
+| UNDO | Không cần (no-steal) | Không cần | Không cần cho heap (MVCC giữ phiên bản cũ) | Có (undo log) |
+| Ai ghi file chính | Checkpoint | Checkpoint | Background writer + checkpointer | Page cleaner |
+| Chống torn page | WAL có ảnh đầy đủ | Như loopdb | `full_page_writes` | Doublewrite buffer |
+| Nhiều writer | Không | Không | Có | Có |
+
+ARIES (Mohan et al., 1992) là thuật toán tổng quát mà PostgreSQL và InnoDB dựa vào: cho phép "steal" (trang chưa commit xuống đĩa) và "no-force" (commit không ép ghi trang), nên cần cả REDO lẫn UNDO, có Compensation Log Record. loopdb chọn mô hình hẹp hơn nhưng chứng minh được đầy đủ. ARIES là hướng nâng cấp khi cần giao dịch lớn hơn RAM.
+
+## 8. Câu hỏi tự kiểm tra
+
+1. Vì sao công bố frame vào WAL index **sau** fsync? Đảo lại thì lỗi gì xuất hiện?
+2. Salt bảo vệ khỏi kịch bản nào cụ thể?
+3. Vì sao reset WAL phải chờ tới khi không reader nào giữ snapshot cũ?
+4. Group commit (một fsync cho nhiều giao dịch) thay đổi bước nào trong giao thức commit, và ảnh hưởng tới latency của từng giao dịch thế nào?

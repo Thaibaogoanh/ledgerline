@@ -1,0 +1,33 @@
+# Tài liệu Ledgerline
+
+[README dự án](../README.md) · [Lộ trình và trạng thái](../ROADMAP.md)
+
+Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì gọi cái gì, theo thứ tự nào) và **kiến thức nền** (vì sao thiết kế như vậy, bên dưới hệ điều hành làm gì). Cuối mỗi file có câu hỏi tự kiểm tra để luyện phỏng vấn.
+
+## Thứ tự đọc đề xuất
+
+1. [loopdb 01 — Tổng quan và luồng chạy](loopdb/01-overview.md)
+2. [OS 01 — Syscall và đường đi của I/O](os/01-syscalls-and-io.md)
+3. [OS 02 — Page cache và fsync](os/02-page-cache-and-fsync.md)
+4. [loopdb 02 — Storage và hệ điều hành](loopdb/02-storage-and-os.md)
+5. [loopdb 03 — WAL và khôi phục](loopdb/03-wal-and-recovery.md)
+6. [loopdb 04 — Giao dịch, snapshot, cache](loopdb/04-transactions-and-snapshots.md)
+7. [loopdb 05 — B+tree](loopdb/05-btree.md)
+8. [loopdb 06 — Kiểm thử](loopdb/06-testing.md)
+9. [OS 03 — epoll, io_uring, IOCP](os/03-epoll-and-io-models.md) (nền cho loopmq ở giai đoạn 4)
+10. [OS 04 — Process, thread, bộ nhớ ảo, kill](os/04-processes-threads-memory.md)
+
+## Theo thành phần
+
+| Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
+|---|---|---|---|
+| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine xong; SQL + giao thức PostgreSQL: giai đoạn 2 |
+| loopmq — message queue | C++ | [../loopmq/docs/00-overview.md](../loopmq/docs/00-overview.md) (tài liệu gốc của dự án) | Đã sửa 3 lỗi độ bền; nâng cấp epoll: giai đoạn 4 |
+| exchange — sàn giao dịch | Java | [../exchange/docs/architecture.md](../exchange/docs/architecture.md) (tài liệu gốc) | Tích hợp loopdb/loopmq: giai đoạn 3 |
+| Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 4 bài |
+
+## Quy ước
+
+- Số đo luôn ghi kèm ngày, máy và cách chạy lại. Chưa đo thì ghi "chưa đo".
+- So sánh với hệ thống thật (PostgreSQL, SQLite, InnoDB, Kafka) chỉ nêu những gì có trong tài liệu chính thức hoặc mã nguồn của chúng.
+- Mỗi giới hạn cố ý đều ghi rõ, kèm hướng nâng cấp.

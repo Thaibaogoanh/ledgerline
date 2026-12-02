@@ -35,10 +35,20 @@ Key bằng đúng separator thì đi sang phải, khớp với việc separator 
 ```
 pid = root
 loop:
-  node = decode(trang pid)
-  trong → pid = children[child_index(keys, key)]
-  lá    → tìm nhị phân trong entries
+  v = View::new(trang pid)          // không cấp phát: chỉ là con trỏ vào 8 KiB
+  trong → pid = v.child_for(key)    // tìm nhị phân trực tiếp trên mảng slot
+  lá    → v.search(key) → sao chép đúng 1 value ra ngoài
 ```
+
+**Vì sao `View` (zero-copy).** Bản đầu giải mã cả node thành `Vec<(Vec<u8>, Vec<u8>)>` cho mỗi lần đọc: một lá ~200 dòng nghĩa là ~400 lần cấp phát để lấy 1 dòng. Đo bằng `cargo run --release --example bench_session` (Windows, 2026-12-02):
+
+| Thao tác | Giải mã cả node | `View` + chèn tại chỗ |
+|---|---|---|
+| INSERT trong một giao dịch | 165 µs/dòng | 17,6 µs/dòng |
+| SELECT theo khóa chính (qua `range`) | 79 µs | 27 µs |
+| Test `btree_model` | 35 s | 10 s |
+
+Đây là ví dụ "đo trước, tối ưu sau": nghi phạm (cấp phát khi giải mã) được xác nhận bằng số, sửa đúng chỗ đó, và toàn bộ test + differential test với SQLite chạy lại xanh.
 
 Chi phí: (chiều cao) lần đọc trang, và mỗi tầng một lần tìm nhị phân. Test `tree_stays_shallow` chèn 200.000 key và kiểm tra cây không quá 3 tầng.
 
@@ -93,7 +103,8 @@ Cây "đang split" không bao giờ hiện ra với ai. Đây là lợi ích l�
 
 | Lựa chọn | Lợi | Hại | Nâng cấp |
 |---|---|---|---|
-| Giải mã cả node, sửa, mã hóa lại | Code ngắn, dễ chứng minh đúng | Tốn CPU: mỗi lần chèn sao chép cả node | Sửa slot tại chỗ, chỉ dời con trỏ |
+| Đọc qua `View`; chèn key mới vào lá còn chỗ thì làm tại chỗ (ghi cell, dời mảng slot bằng `copy_within`) | Nhanh, không cấp phát | Hai đường code cho cùng một node | — |
+| Split, ghi đè, xóa vẫn giải mã cả node rồi mã hóa lại | Code ngắn; mã hóa lại cũng là nén cell area (không có lỗ) | Tốn CPU ở các thao tác này | Xóa slot tại chỗ + nén lười khi hết chỗ liền mạch |
 | Không gộp node | Ít trường hợp biên | Lãng phí chỗ khi xóa nhiều | Gộp khi < 1/4 đầy |
 | Cell ≤ ~2 KiB | Split luôn vừa | Không lưu được value lớn | Trang tràn (overflow) |
 | Không nén tiền tố key | Đơn giản | Key dài tốn chỗ ở node trong | Suffix truncation (PostgreSQL 12+ làm) |

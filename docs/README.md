@@ -14,14 +14,16 @@ Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì g�
 6. [loopdb 04 — Giao dịch, snapshot, cache](loopdb/04-transactions-and-snapshots.md)
 7. [loopdb 05 — B+tree](loopdb/05-btree.md)
 8. [loopdb 06 — Kiểm thử](loopdb/06-testing.md)
-9. [OS 03 — epoll, io_uring, IOCP](os/03-epoll-and-io-models.md) (nền cho loopmq ở giai đoạn 4)
-10. [OS 04 — Process, thread, bộ nhớ ảo, kill](os/04-processes-threads-memory.md)
+9. [loopdb 07 — Tầng SQL: parser, planner, executor, giao dịch](loopdb/07-sql-layer.md)
+10. [OS 03 — epoll, io_uring, IOCP](os/03-epoll-and-io-models.md)
+11. [loopdb 08 — Giao thức PostgreSQL, server, socket trong kernel](loopdb/08-pg-wire-protocol.md)
+12. [OS 04 — Process, thread, bộ nhớ ảo, kill](os/04-processes-threads-memory.md)
 
 ## Theo thành phần
 
 | Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
 |---|---|---|---|
-| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine xong; SQL + giao thức PostgreSQL: giai đoạn 2 |
+| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được) |
 | loopmq — message queue | C++ | [../loopmq/docs/00-overview.md](../loopmq/docs/00-overview.md) (tài liệu gốc của dự án) | Đã sửa 3 lỗi độ bền; nâng cấp epoll: giai đoạn 4 |
 | exchange — sàn giao dịch | Java | [../exchange/docs/architecture.md](../exchange/docs/architecture.md) (tài liệu gốc) | Tích hợp loopdb/loopmq: giai đoạn 3 |
 | Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 4 bài |

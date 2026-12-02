@@ -8,9 +8,14 @@ Database sai thì sai âm thầm: không crash, chỉ trả dữ liệu sai ho�
 
 ```bash
 cd loopdb
-cargo test --release                                     # 15 test, ~30 giây
+cargo test --release                                     # 45 test, ~20 giây
 cargo run --release --bin loopdb-crashtest -- ./crash 200 # 200 lần kill cứng, ~1 phút
+cargo build --release
+py -3 tests/diff/sqlite_diff.py --server target/release/loopdb-server --seeds 20   # so với SQLite
+java -cp postgresql-42.7.7.jar tests/jdbc/JdbcSmoke.java 5433                      # cần server đang chạy
 ```
+
+Kiểm thử tầng SQL và giao thức (differential với SQLite, JDBC thật, client tự viết ở mức byte) được mô tả ở [07 §8](07-sql-layer.md#8-kiểm-chứng) và [08 §4.2](08-pg-wire-protocol.md#42-kết-quả-jdbc).
 
 Trên Windows dùng PowerShell với cùng lệnh; file thực thi là `target\release\loopdb-crashtest.exe`.
 

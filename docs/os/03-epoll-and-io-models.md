@@ -112,7 +112,7 @@ Windows dùng mô hình completion từ lâu: mở socket/file với cờ overla
 
 ## 7. Thực hành sẽ làm trong dự án
 
-- **Giai đoạn 2 (loopdb server):** thread-per-connection, đo bộ nhớ và độ trễ theo số kết nối đồng thời (10, 100, 1.000).
+- **Giai đoạn 2 (loopdb server):** thread-per-connection, đã làm; luồng và lý do ở [loopdb 08](../loopdb/08-pg-wire-protocol.md). Đo bộ nhớ và độ trễ theo số kết nối đồng thời (10, 100, 1.000): giai đoạn 5.
 - **Giai đoạn 4 (loopmq):** chuyển broker sang epoll edge-triggered + thread ghi log; so sánh trước/sau bằng cùng một bộ benchmark: số kết nối chịu được, p99, CPU.
 - Quan sát: `strace -c` để đếm `epoll_wait` và `read`; `perf top` để xem thời gian nằm ở kernel hay user.
 

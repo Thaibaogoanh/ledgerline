@@ -7,7 +7,15 @@ loopdb là database quan hệ nhỏ viết từ đầu bằng Rust, **không ph�
 ## 1. Các tầng
 
 ```
-        SQL / PostgreSQL wire protocol      (giai đoạn 2, chưa có)
+   psql / JDBC / pgclient.py  ── TCP, giao thức PostgreSQL v3
+                    │
+   ┌────────────────▼─────────────────┐
+   │ pgwire.rs  mỗi kết nối 1 thread   │  docs 08
+   └────────────────┬─────────────────┘
+   ┌────────────────▼─────────────────┐
+   │ sql/       lexer → parser → plan  │  docs 07
+   │            → exec ; session       │  catalog trong B+tree trang 1
+   └────────────────┬─────────────────┘
                     │
    ┌────────────────▼─────────────────┐
    │ btree.rs   B+tree: key → value    │  không biết gì về file, WAL, cache
@@ -40,7 +48,10 @@ loopdb là database quan hệ nhỏ viết từ đầu bằng Rust, **không ph�
 | `cache.rs` | 164 | Cache trang dùng chung, thay trang CLOCK | [04](04-transactions-and-snapshots.md#5-cache-trang-và-clock) |
 | `db.rs` | 565 | Mở DB, snapshot, giao dịch, commit, checkpoint | [03](03-wal-and-recovery.md), [04](04-transactions-and-snapshots.md) |
 | `store.rs` | 43 | Giao diện trang giữa giao dịch và cấu trúc dữ liệu | [04](04-transactions-and-snapshots.md) |
-| `btree.rs` | 494 | B+tree | [05](05-btree.md) |
+| `btree.rs` | 667 | B+tree; đọc zero-copy qua `View`, chèn tại chỗ | [05](05-btree.md) |
+| `sql/` | ~5.000 | Lexer, parser, catalog, planner, executor, session | [07](07-sql-layer.md) |
+| `pgwire.rs` | 711 | Giao thức PostgreSQL v3, mỗi kết nối một thread | [08](08-pg-wire-protocol.md) |
+| `bin/loopdb-server.rs` | 94 | Chương trình server | [08](08-pg-wire-protocol.md) |
 
 ## 2. File trên đĩa
 
@@ -160,4 +171,4 @@ Máy đo: laptop Windows, NTFS, ngày 2026-12-02. Trên Linux số liệu khác;
 | Ô (cell) ≤ ~2 KiB | Bảo đảm split luôn vừa trang | Trang tràn (overflow) như TOAST của PostgreSQL |
 | Xóa không gộp node | Đúng nhưng tốn chỗ | Gộp/mượn khi node vơi, hoặc dọn kiểu VACUUM |
 | Không tái dùng trang trống | File chỉ lớn lên | Free list trong trang meta |
-| Node được giải mã toàn bộ rồi mã hóa lại khi sửa | Code ngắn, dễ kiểm chứng | Sửa slot tại chỗ |
+| Split, xóa, ghi đè vẫn giải mã cả node rồi mã hóa lại (đọc và chèn thường đã làm tại chỗ) | Code ngắn, dễ kiểm chứng | Xóa slot tại chỗ, nén cell area lười |

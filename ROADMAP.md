@@ -10,7 +10,7 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 |---|---|---|---|
 | 0 | Dựng monorepo, nhập `exchange/` và `loopmq/` giữ lịch sử | ✅ 2026-12-02 | `git log -- exchange/ loopmq/` |
 | 1 | loopdb storage engine: trang, WAL, khôi phục, snapshot, B+tree | ✅ 2026-12-02 | 15 test xanh; crash harness 200 lần kill, 0 vi phạm |
-| 2 | loopdb SQL: catalog, kiểu dữ liệu, parser, executor, giao thức PostgreSQL (psql + JDBC) | ⬜ | `psql` và JDBC chạy được; differential test với SQLite |
+| 2 | loopdb SQL: catalog, kiểu dữ liệu, parser, executor, giao thức PostgreSQL (psql + JDBC) | ✅ 2026-12-02 | 45 test Rust xanh; JDBC 23/23 check; 4.803 truy vấn khớp SQLite |
 | 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ⬜ | Cùng bộ test chạy xanh trên hai profile |
 | 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ⬜ | Benchmark trước/sau; so với Redpanda |
 | 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | ⬜ | Bảng số liệu + sổ cái cân sau mọi lần kill |
@@ -33,13 +33,23 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 - [x] Crash harness: 200 lần kill cứng, 35.334 giao dịch đã ACK, 0 mất, 0 dở dang
 - [ ] Mất điện thật trong VM (giai đoạn 5)
 
-### loopdb — giai đoạn 2 ⬜
+### loopdb — giai đoạn 2 ✅
 
-- [ ] Catalog: CREATE TABLE / INDEX bền qua restart, ROLLBACK DDL không để lại bảng
-- [ ] Mã hóa key giữ thứ tự (memcomparable) cho số nguyên âm/dương, text, NULL
-- [ ] Parser: bảng ưu tiên toán tử, logic ba giá trị của NULL, fuzz không panic
-- [ ] Executor: differential test với SQLite trên truy vấn sinh ngẫu nhiên
-- [ ] Giao thức: `psql` chạy DDL/DML/transaction; JDBC `PreparedStatement`; ngắt client không để giao dịch treo
+- [x] Catalog: CREATE TABLE / INDEX bền qua restart (`data_survives_reopen`), ROLLBACK DDL không để lại bảng
+- [x] Mã hóa key giữ thứ tự (memcomparable) cho số nguyên âm/dương, text có byte 0, NULL, key nhiều cột
+- [x] Parser: bảng ưu tiên toán tử, kết hợp trái, NOT IN/BETWEEN/LIKE, mã lỗi `42601`
+- [x] Logic ba giá trị: `NULL AND false`, `NOT IN (.., NULL)`, aggregate trên tập rỗng
+- [x] Ràng buộc: `23505` (PK, UNIQUE index, khi UPDATE đổi khóa), `23502`; câu lệnh nhiều dòng lỗi không để lại gì
+- [x] Index phụ: backfill khi tạo, được chọn bởi planner (EXPLAIN), bảo trì đúng qua 2.400 thao tác ngẫu nhiên so với mô hình
+- [x] Giao dịch: ROLLBACK, trạng thái hỏng `25P02`, ghi trên snapshot cũ → `40001`, snapshot isolation giữa hai session
+- [x] Executor: differential test với SQLite, 20 seed, **4.803 truy vấn + 3.277 câu lệnh khớp**; mutation (biên `>=`) bị bắt ở seed 1
+- [x] Giao thức (client tự viết, mức byte): thứ tự message simple/extended, bỏ qua tới Sync sau lỗi, chặn độ dài 2 GiB, giới hạn kết nối `53300`
+- [x] Client treo khi giữ writer → `FATAL 25P03` sau timeout, rollback, writer khác chạy tiếp
+- [x] JDBC thật (pgjdbc 42.7.7): batch, tham số có kiểu, kết quả binary, giao dịch, mã lỗi, NULL → 23/23
+- [x] Tối ưu có đo: B+tree đọc zero-copy + chèn tại chỗ → INSERT 165 → 17,6 µs, SELECT theo khóa 79 → 27 µs
+- [ ] `psql` thật (máy hiện chưa cài; đã dùng `tools/pgclient.py`): kiểm thử ở CI hoặc giai đoạn 5
+- [ ] Fuzz parser (input ngẫu nhiên không được panic): giai đoạn 5
+- [ ] Group commit, xác thực SCRAM-SHA-256, TLS: trước khi chạy ngoài localhost
 
 ### loopmq — đã làm trước giai đoạn 0 ✅
 
@@ -54,3 +64,4 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 |---|---|
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
+| 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |

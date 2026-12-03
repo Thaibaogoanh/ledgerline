@@ -20,7 +20,8 @@ class Broker {
     ~Broker();
 
     /// Start the broker: open TCP server and begin accepting clients.
-    void Start();
+    /// Returns false if the port cannot be bound.
+    bool Start();
 
     /// Stop the broker: close TCP server and cleanup.
     void Stop();
@@ -49,6 +50,7 @@ class Broker {
     std::vector<uint8_t> HandleFetch(const uint8_t* data, std::size_t len);
     std::vector<uint8_t> HandleMetadata(const uint8_t* data, std::size_t len);
     std::vector<uint8_t> HandleCommitOffset(const uint8_t* data, std::size_t len);
+    std::vector<uint8_t> HandleOffsetFetch(const uint8_t* data, std::size_t len);
 
     BrokerConfig config_;
     TcpServer server_;

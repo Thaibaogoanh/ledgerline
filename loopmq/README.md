@@ -56,6 +56,17 @@ Or run the components separately in different terminals:
 .\build\mq_demo.exe producer
 ```
 
+## Standalone Broker
+
+`loopmq-broker` runs the broker as a server process (used by the Ledgerline `ledger/` module and its tests):
+
+```bash
+cmake --build build --target loopmq-broker
+./build/loopmq-broker --data ./mq-data --port 9092 --fsync every
+```
+
+It prints `loopmq-broker listening on HOST:PORT` once bound and runs until SIGINT/SIGTERM. Every acknowledged Produce is fsynced and every acknowledged CommitOffset is fsynced and atomically renamed, so `kill -9` loses nothing that was acknowledged. Consumers read their group's position back with the `OffsetFetch` request (api key 9). Protocol reference and design notes: [../docs/loopmq/01-integration-changes.md](../docs/loopmq/01-integration-changes.md).
+
 ## Running Tests
 
 The project includes a comprehensive suite of 12 unit tests (testing serialization, batching, WAL segments, etc.) with no external dependencies.

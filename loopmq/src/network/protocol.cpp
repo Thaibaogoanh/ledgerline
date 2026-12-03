@@ -160,9 +160,35 @@ std::vector<uint8_t> SerializeCommitOffsetRequest(const CommitOffsetRequest& req
     return FrameMessage(payload);
 }
 
+std::vector<uint8_t> SerializeOffsetFetchRequest(const OffsetFetchRequest& req) {
+    std::vector<uint8_t> payload;
+    payload.reserve(64);
+    WriteHeader(payload, req.header);
+    BufPutStr(payload, req.group_id);
+    BufPutStr(payload, req.topic);
+    BufPutI32(payload, req.partition);
+    return FrameMessage(payload);
+}
+
 // ============================================================
 //  Response Serialization
 // ============================================================
+
+std::vector<uint8_t> SerializeErrorResponse(int32_t correlation_id, ErrorCode error) {
+    std::vector<uint8_t> payload;
+    ResponseHeader h;
+    h.correlation_id = correlation_id;
+    h.error = error;
+    WriteRespHeader(payload, h);
+    return FrameMessage(payload);
+}
+
+std::vector<uint8_t> SerializeOffsetFetchResponse(const OffsetFetchResponse& resp) {
+    std::vector<uint8_t> payload;
+    WriteRespHeader(payload, resp.header);
+    BufPutI64(payload, resp.offset);
+    return FrameMessage(payload);
+}
 
 std::vector<uint8_t> SerializeProduceResponse(const ProduceResponse& resp) {
     std::vector<uint8_t> payload;
@@ -265,6 +291,17 @@ bool DeserializeMetadataRequest(const uint8_t* data, std::size_t len,
     return true;
 }
 
+bool DeserializeOffsetFetchRequest(const uint8_t* data, std::size_t len,
+                                    OffsetFetchRequest& out) {
+    std::size_t pos = 0;
+    if (!DeserializeRequestHeader(data, len, out.header, pos)) return false;
+    out.group_id = BufGetStr(data, pos, len);
+    out.topic = BufGetStr(data, pos, len);
+    if (pos + 4 > len) return false;
+    out.partition = BufGetI32(data + pos); pos += 4;
+    return true;
+}
+
 bool DeserializeCommitOffsetRequest(const uint8_t* data, std::size_t len,
                                      CommitOffsetRequest& out) {
     std::size_t pos = 0;
@@ -348,6 +385,15 @@ bool DeserializeCommitOffsetResponse(const uint8_t* data, std::size_t len,
                                       CommitOffsetResponse& out) {
     std::size_t pos = 0;
     return ReadRespHeader(data, len, out.header, pos);
+}
+
+bool DeserializeOffsetFetchResponse(const uint8_t* data, std::size_t len,
+                                     OffsetFetchResponse& out) {
+    std::size_t pos = 0;
+    if (!ReadRespHeader(data, len, out.header, pos)) return false;
+    if (pos + 8 > len) return false;
+    out.offset = BufGetI64(data + pos);
+    return true;
 }
 
 }  // namespace mq

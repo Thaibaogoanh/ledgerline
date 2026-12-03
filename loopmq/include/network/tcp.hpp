@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -84,6 +85,11 @@ class TcpServer {
     std::thread accept_thread_;
     RequestHandler handler_;
     std::vector<std::thread> client_threads_;
+
+    // Open client sockets, so Stop() can shutdown() them and wake threads
+    // blocked in recv(). Without this Stop() joins a thread that never ends.
+    std::mutex clients_mu_;
+    std::vector<SocketHandle> client_socks_;
 };
 
 }  // namespace mq

@@ -1,5 +1,6 @@
 #include "network/tcp.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 #include "common/logger.hpp"
@@ -200,11 +201,38 @@ bool TcpServer::Start(const std::string& host, int port, RequestHandler handler)
     return true;
 }
 
+namespace {
+// Waking a thread that is blocked in recv()/accept() on a socket we want to
+// drop differs per OS:
+//   Linux:   shutdown(SHUT_RDWR) wakes it (recv returns 0). close() does NOT,
+//            and closing an fd another thread still uses risks fd reuse.
+//   Windows: shutdown() does not cancel a pending blocking recv; closesocket()
+//            does (recv fails with WSAEINTR / WSAENOTSOCK).
+void ShutdownBoth(SocketHandle s) {
+#ifdef _WIN32
+    ::shutdown(static_cast<SOCKET>(s), SD_BOTH);
+#else
+    ::shutdown(static_cast<int>(s), SHUT_RDWR);
+#endif
+}
+}  // namespace
+
 void TcpServer::Stop() {
     running_ = false;
     if (listen_sock_ != kInvalidSocket) {
+        ShutdownBoth(listen_sock_);
         NetClose(listen_sock_);
         listen_sock_ = kInvalidSocket;
+    }
+    {
+        std::lock_guard<std::mutex> lock(clients_mu_);
+        for (auto s : client_socks_) ShutdownBoth(s);
+#ifdef _WIN32
+        // Close here and forget the handle so HandleClient does not close it
+        // a second time (the number could already belong to a new socket).
+        for (auto s : client_socks_) NetClose(s);
+        client_socks_.clear();
+#endif
     }
     if (accept_thread_.joinable()) {
         accept_thread_.join();
@@ -240,6 +268,10 @@ void TcpServer::AcceptLoop() {
 
         MQ_LOG_INFO("New client connection accepted");
         auto client_sock = static_cast<SocketHandle>(client);
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            client_socks_.push_back(client_sock);
+        }
         client_threads_.emplace_back(&TcpServer::HandleClient, this, client_sock);
     }
 }
@@ -294,7 +326,16 @@ void TcpServer::HandleClient(SocketHandle client_sock) {
         }
     }
 
-    NetClose(client_sock);
+    bool still_ours = false;
+    {
+        std::lock_guard<std::mutex> lock(clients_mu_);
+        auto it = std::find(client_socks_.begin(), client_socks_.end(), client_sock);
+        if (it != client_socks_.end()) {
+            client_socks_.erase(it);
+            still_ours = true;
+        }
+    }
+    if (still_ours) NetClose(client_sock);  // else Stop() already closed it
     MQ_LOG_DEBUG("Client disconnected");
 }
 

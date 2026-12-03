@@ -1,9 +1,25 @@
 #include "storage/state_store.hpp"
 
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
 #include "common/logger.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace mq {
 
@@ -15,15 +31,25 @@ bool StateStore::Key::operator<(const Key& o) const {
 
 StateStore::StateStore(std::string filepath)
     : filepath_(std::move(filepath)) {
+    // A commit can arrive before any partition created the data directory.
+    auto dir = std::filesystem::path(filepath_).parent_path();
+    if (!dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+    }
     LoadFromDisk();
 }
 
-void StateStore::SaveOffset(const ConsumerGroupId& group, const TopicName& topic,
+bool StateStore::SaveOffset(const ConsumerGroupId& group, const TopicName& topic,
                             PartitionId partition, Offset offset) {
     std::lock_guard<std::mutex> lock(mu_);
     offsets_[{group, topic, partition}] = offset;
-    // Flush immediately for durability (simple approach)
-    FlushToDisk();
+    // Durable before the broker answers OK: a consumer that saw "committed"
+    // must never be sent those messages again after a broker crash.
+    // Cost: one fsync + rename per commit, and the file is rewritten whole
+    // (O(groups x partitions)); fine at this scale, Kafka instead appends to
+    // the internal __consumer_offsets topic and compacts it.
+    return FlushToDisk();
 }
 
 Offset StateStore::LoadOffset(const ConsumerGroupId& group, const TopicName& topic,
@@ -36,19 +62,60 @@ Offset StateStore::LoadOffset(const ConsumerGroupId& group, const TopicName& top
     return -1;
 }
 
-void StateStore::FlushToDisk() const {
-    // Simple text format: group|topic|partition|offset per line
-    std::ofstream out(filepath_, std::ios::trunc);
-    if (!out.is_open()) {
-        MQ_LOG_WARN("Cannot write offset file: %s", filepath_.c_str());
-        return;
+// Durable, atomic replace of the whole offsets file:
+//   1. write everything to <file>.tmp
+//   2. fsync(<file>.tmp)          data blocks reach the disk
+//   3. rename(<file>.tmp, <file>) atomic: readers see old or new, never half
+//   4. fsync(parent dir)          (POSIX) the rename itself survives power loss
+// The old code opened <file> with O_TRUNC and wrote in place: a crash between
+// truncate and write left an EMPTY file, i.e. every group forgot its position
+// and re-consumed the topic from offset 0.
+bool StateStore::FlushToDisk() const {
+    const std::string tmp = filepath_ + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        MQ_LOG_WARN("Cannot write offset file: %s", tmp.c_str());
+        return false;
     }
     for (const auto& [key, offset] : offsets_) {
-        out << key.group << "|" << key.topic << "|"
-            << key.partition << "|" << offset << "\n";
+        std::fprintf(f, "%s|%s|%d|%lld\n", key.group.c_str(), key.topic.c_str(),
+                     key.partition, static_cast<long long>(offset));
     }
-    out.close();
+    bool ok = std::fflush(f) == 0;  // stdio buffer -> kernel page cache
+#ifdef _WIN32
+    ok = ok && ::_commit(::_fileno(f)) == 0;  // FlushFileBuffers
+#else
+    ok = ok && ::fsync(::fileno(f)) == 0;     // page cache -> device
+#endif
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) {
+        MQ_LOG_ERROR("Writing %s failed", tmp.c_str());
+        std::remove(tmp.c_str());
+        return false;
+    }
+#ifdef _WIN32
+    // MoveFileEx with REPLACE_EXISTING is the atomic-replace primitive on NTFS;
+    // WRITE_THROUGH returns only after the rename is flushed.
+    if (!::MoveFileExA(tmp.c_str(), filepath_.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        MQ_LOG_ERROR("MoveFileEx(%s) failed: %lu", tmp.c_str(), ::GetLastError());
+        return false;
+    }
+#else
+    if (std::rename(tmp.c_str(), filepath_.c_str()) != 0) {
+        MQ_LOG_ERROR("rename(%s) failed", tmp.c_str());
+        return false;
+    }
+    auto dir = std::filesystem::path(filepath_).parent_path();
+    if (dir.empty()) dir = ".";
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+#endif
     MQ_LOG_DEBUG("Flushed %zu offsets to %s", offsets_.size(), filepath_.c_str());
+    return true;
 }
 
 void StateStore::LoadFromDisk() {

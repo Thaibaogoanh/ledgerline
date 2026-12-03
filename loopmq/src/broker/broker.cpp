@@ -13,7 +13,7 @@ Broker::~Broker() {
     Stop();
 }
 
-void Broker::Start() {
+bool Broker::Start() {
     MQ_LOG_INFO("Broker %d starting on %s:%d",
                 config_.broker_id, config_.host.c_str(), config_.port);
 
@@ -28,6 +28,7 @@ void Broker::Start() {
     if (!ok) {
         MQ_LOG_ERROR("Failed to start TCP server");
     }
+    return ok;
 }
 
 void Broker::Stop() {
@@ -139,7 +140,7 @@ MetadataResponse Broker::GetMetadata(const TopicName& topic) const {
 std::vector<uint8_t> Broker::HandleRequest(const uint8_t* data, std::size_t len) {
     if (len < 8) {
         MQ_LOG_ERROR("Request too short: %zu bytes", len);
-        return {};
+        return SerializeErrorResponse(0, ErrorCode::InvalidRequest);
     }
 
     // Peek at api_key (first 2 bytes)
@@ -154,9 +155,13 @@ std::vector<uint8_t> Broker::HandleRequest(const uint8_t* data, std::size_t len)
             return HandleMetadata(data, len);
         case ApiKey::CommitOffset:
             return HandleCommitOffset(data, len);
+        case ApiKey::OffsetFetch:
+            return HandleOffsetFetch(data, len);
         default:
+            // Answer instead of staying silent: a client blocked in recv()
+            // waiting for this correlation id would otherwise hang forever.
             MQ_LOG_ERROR("Unknown api_key: %d", static_cast<int>(api_key));
-            return {};
+            return SerializeErrorResponse(BufGetI32(data + 4), ErrorCode::InvalidRequest);
     }
 }
 
@@ -170,14 +175,10 @@ std::vector<uint8_t> Broker::HandleProduce(const uint8_t* data, std::size_t len)
     }
 
     auto* partition = GetOrCreatePartition(req.topic, req.partition);
-    Offset base = -1;
-    int count = 0;
-
-    for (auto& msg : req.messages) {
-        Offset off = partition->Append(std::move(msg));
-        if (base < 0) base = off;
-        ++count;
-    }
+    const int count = static_cast<int>(req.messages.size());
+    // One lock for the whole batch: offsets base..base+count-1 are contiguous
+    // even when other connections produce to the same partition.
+    Offset base = partition->AppendBatch(req.messages);
 
     MQ_LOG_DEBUG("Produced %d messages to %s-%d, base_offset=%lld",
                  count, req.topic.c_str(), req.partition,
@@ -193,9 +194,10 @@ std::vector<uint8_t> Broker::HandleProduce(const uint8_t* data, std::size_t len)
 
 std::vector<uint8_t> Broker::HandleFetch(const uint8_t* data, std::size_t len) {
     FetchRequest req;
-    if (!DeserializeFetchRequest(data, len, req)) {
+    if (!DeserializeFetchRequest(data, len, req) || req.offset < 0 || req.max_records < 0) {
         MQ_LOG_ERROR("Failed to deserialize FetchRequest");
         FetchResponse resp;
+        resp.header.correlation_id = req.header.correlation_id;
         resp.header.error = ErrorCode::InvalidRequest;
         return SerializeFetchResponse(resp);
     }
@@ -235,7 +237,8 @@ std::vector<uint8_t> Broker::HandleCommitOffset(const uint8_t* data, std::size_t
         return SerializeCommitOffsetResponse(resp);
     }
 
-    state_store_.SaveOffset(req.group_id, req.topic, req.partition, req.offset);
+    const bool durable =
+        state_store_.SaveOffset(req.group_id, req.topic, req.partition, req.offset);
 
     MQ_LOG_DEBUG("Committed offset %lld for group=%s topic=%s partition=%d",
                  static_cast<long long>(req.offset),
@@ -243,8 +246,25 @@ std::vector<uint8_t> Broker::HandleCommitOffset(const uint8_t* data, std::size_t
 
     CommitOffsetResponse resp;
     resp.header.correlation_id = req.header.correlation_id;
-    resp.header.error = ErrorCode::Ok;
+    // Never report OK for a commit that is not on disk.
+    resp.header.error = durable ? ErrorCode::Ok : ErrorCode::InternalError;
     return SerializeCommitOffsetResponse(resp);
+}
+
+std::vector<uint8_t> Broker::HandleOffsetFetch(const uint8_t* data, std::size_t len) {
+    OffsetFetchRequest req;
+    if (!DeserializeOffsetFetchRequest(data, len, req)) {
+        OffsetFetchResponse resp;
+        resp.header.correlation_id = req.header.correlation_id;
+        resp.header.error = ErrorCode::InvalidRequest;
+        return SerializeOffsetFetchResponse(resp);
+    }
+
+    OffsetFetchResponse resp;
+    resp.header.correlation_id = req.header.correlation_id;
+    resp.header.error = ErrorCode::Ok;
+    resp.offset = state_store_.LoadOffset(req.group_id, req.topic, req.partition);
+    return SerializeOffsetFetchResponse(resp);
 }
 
 }  // namespace mq

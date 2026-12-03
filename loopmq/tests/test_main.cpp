@@ -8,8 +8,15 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include "broker/broker.hpp"
+#include "network/protocol.hpp"
+#include "network/tcp.hpp"
+#include "storage/state_store.hpp"
 
 #include "common/crc.hpp"
 #include "common/logger.hpp"
@@ -26,18 +33,20 @@ namespace fs = std::filesystem;
 static int tests_run = 0;
 static int tests_passed = 0;
 
-#define TEST(name)                                         \
-    static void test_##name();                             \
-    struct Register_##name {                               \
-        Register_##name() {                                \
-            std::printf("  [RUN ] %s\n", #name);           \
-            ++tests_run;                                   \
-            test_##name();                                 \
-            ++tests_passed;                                \
-            std::printf("  [PASS] %s\n", #name);           \
-        }                                                  \
-    } register_##name;                                     \
-    static void test_##name()
+// Tests register themselves in a list; main() runs them in order.
+// (They used to RUN inside the static constructors. That breaks as soon as a
+// test starts a thread: with MinGW the new thread blocks in the CRT startup
+// lock until static initialization is over, i.e. forever.)
+struct TestCase {
+    const char* name;
+    void (*fn)();
+};
+static std::vector<TestCase>& Registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+
+#define TEST(name)                                             static void test_##name();                                 struct Register_##name {                                       Register_##name() {                                            Registry().push_back({#name, &test_##name});           }                                                      } register_##name;                                         static void test_##name()
 
 #define ASSERT_EQ(a, b)                                    \
     do {                                                   \
@@ -463,14 +472,233 @@ TEST(segment_fsync_policy) {
     CleanTestDir(dir);
 }
 
+// ================================================================
+// Phase 3: offsets survive restarts, OffsetFetch, concurrent producers
+// ================================================================
+
+TEST(state_store_atomic_replace_survives_reopen) {
+    const std::string dir = "test_data_state";
+    CleanTestDir(dir);
+    {
+        mq::StateStore st(dir + "/offsets.dat");  // creates the directory itself
+        ASSERT_TRUE(st.SaveOffset("g1", "t", 0, 10));
+        ASSERT_TRUE(st.SaveOffset("g1", "t", 0, 42));  // overwrite
+        ASSERT_TRUE(st.SaveOffset("g2", "t", 3, 7));
+    }
+    // A crash between "write tmp" and "rename" leaves a stray .tmp file:
+    // it must be ignored, the last renamed file wins.
+    {
+        std::ofstream junk(dir + "/offsets.dat.tmp", std::ios::trunc);
+        junk << "g1|t|0|999999\n";
+    }
+    mq::StateStore again(dir + "/offsets.dat");
+    ASSERT_EQ(again.LoadOffset("g1", "t", 0), 42);
+    ASSERT_EQ(again.LoadOffset("g2", "t", 3), 7);
+    ASSERT_EQ(again.LoadOffset("nobody", "t", 0), -1);
+    CleanTestDir(dir);
+}
+
+TEST(protocol_offset_fetch_roundtrip) {
+    mq::OffsetFetchRequest req;
+    req.header.api_key = mq::ApiKey::OffsetFetch;
+    req.header.correlation_id = 77;
+    req.group_id = "ledger";
+    req.topic = "trading-executions";
+    req.partition = 2;
+    auto framed = mq::SerializeOffsetFetchRequest(req);
+    mq::OffsetFetchRequest got;
+    ASSERT_TRUE(mq::DeserializeOffsetFetchRequest(framed.data() + 4, framed.size() - 4, got));
+    ASSERT_EQ(got.header.correlation_id, 77);
+    ASSERT_EQ(got.group_id, std::string("ledger"));
+    ASSERT_EQ(got.topic, std::string("trading-executions"));
+    ASSERT_EQ(got.partition, 2);
+
+    mq::OffsetFetchResponse resp;
+    resp.header.correlation_id = 77;
+    resp.offset = 123456789012LL;
+    auto rf = mq::SerializeOffsetFetchResponse(resp);
+    mq::OffsetFetchResponse back;
+    ASSERT_TRUE(mq::DeserializeOffsetFetchResponse(rf.data() + 4, rf.size() - 4, back));
+    ASSERT_EQ(back.offset, 123456789012LL);
+}
+
+namespace {
+
+std::vector<uint8_t> RoundTrip(mq::TcpClient& c, const std::vector<uint8_t>& frame) {
+    std::vector<uint8_t> out;
+    ASSERT_TRUE(c.SendFrame(frame));
+    ASSERT_TRUE(c.RecvFrame(out));
+    return out;
+}
+
+}  // namespace
+
+TEST(broker_over_tcp_concurrent_producers_and_offsets) {
+    const std::string dir = "test_data_broker";
+    CleanTestDir(dir);
+    const int port = 19392;
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = port;
+        cfg.fsync_policy = mq::FsyncPolicy::Never;  // speed; durability is tested elsewhere
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+
+        // 4 connections x 25 requests x 2 messages each, all to one partition.
+        // Before the per-partition mutex this was a data race on the segment.
+        const int kThreads = 4, kReqs = 25, kBatch = 2;
+        std::vector<std::vector<int64_t>> bases(kThreads);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                mq::TcpClient c;
+                ASSERT_TRUE(c.Connect("127.0.0.1", port));
+                for (int r = 0; r < kReqs; ++r) {
+                    mq::ProduceRequest req;
+                    req.header.api_key = mq::ApiKey::Produce;
+                    req.header.correlation_id = t * 1000 + r;
+                    req.topic = "exec";
+                    req.partition = 0;
+                    for (int b = 0; b < kBatch; ++b) {
+                        req.messages.push_back(MakeMsg("k", std::to_string(t) + ":" +
+                                                                std::to_string(r) + ":" +
+                                                                std::to_string(b), "exec"));
+                    }
+                    auto raw = RoundTrip(c, mq::SerializeProduceRequest(req));
+                    mq::ProduceResponse resp;
+                    ASSERT_TRUE(mq::DeserializeProduceResponse(raw.data(), raw.size(), resp));
+                    ASSERT_EQ(resp.header.correlation_id, t * 1000 + r);
+                    ASSERT_EQ(resp.count, kBatch);
+                    bases[t].push_back(resp.base_offset);
+                }
+                c.Close();
+            });
+        }
+        for (auto& th : threads) th.join();
+
+        // Every batch got a distinct, contiguous range: the bases are a
+        // permutation of 0, 2, 4, ..., 198.
+        std::set<int64_t> all;
+        for (auto& v : bases) all.insert(v.begin(), v.end());
+        ASSERT_EQ(all.size(), static_cast<std::size_t>(kThreads * kReqs));
+        int64_t expect = 0;
+        for (auto b : all) {
+            ASSERT_EQ(b, expect);
+            expect += kBatch;
+        }
+
+        mq::TcpClient c;
+        ASSERT_TRUE(c.Connect("127.0.0.1", port));
+
+        // Each fetched message's value matches the batch it was produced in.
+        mq::FetchRequest f;
+        f.header.api_key = mq::ApiKey::Fetch;
+        f.header.correlation_id = 5;
+        f.topic = "exec";
+        f.offset = 0;
+        f.max_records = 1000;
+        auto raw = RoundTrip(c, mq::SerializeFetchRequest(f));
+        mq::FetchResponse fr;
+        ASSERT_TRUE(mq::DeserializeFetchResponse(raw.data(), raw.size(), fr));
+        ASSERT_EQ(fr.messages.size(), static_cast<std::size_t>(kThreads * kReqs * kBatch));
+        for (std::size_t i = 0; i + 1 < fr.messages.size(); i += 2) {
+            std::string a(fr.messages[i].value.begin(), fr.messages[i].value.end());
+            std::string b(fr.messages[i + 1].value.begin(), fr.messages[i + 1].value.end());
+            ASSERT_EQ(a.substr(0, a.size() - 1), b.substr(0, b.size() - 1));  // same "t:r:"
+            ASSERT_EQ(fr.messages[i].offset, static_cast<int64_t>(i));
+        }
+
+        // Never-committed group -> -1; after a commit -> that offset.
+        mq::OffsetFetchRequest of;
+        of.header.api_key = mq::ApiKey::OffsetFetch;
+        of.header.correlation_id = 6;
+        of.group_id = "ledger";
+        of.topic = "exec";
+        raw = RoundTrip(c, mq::SerializeOffsetFetchRequest(of));
+        mq::OffsetFetchResponse ofr;
+        ASSERT_TRUE(mq::DeserializeOffsetFetchResponse(raw.data(), raw.size(), ofr));
+        ASSERT_EQ(ofr.header.correlation_id, 6);
+        ASSERT_EQ(ofr.offset, -1);
+
+        mq::CommitOffsetRequest co;
+        co.header.api_key = mq::ApiKey::CommitOffset;
+        co.header.correlation_id = 7;
+        co.group_id = "ledger";
+        co.topic = "exec";
+        co.offset = 120;
+        raw = RoundTrip(c, mq::SerializeCommitOffsetRequest(co));
+        mq::CommitOffsetResponse cr;
+        ASSERT_TRUE(mq::DeserializeCommitOffsetResponse(raw.data(), raw.size(), cr));
+        ASSERT_TRUE(cr.header.error == mq::ErrorCode::Ok);
+
+        raw = RoundTrip(c, mq::SerializeOffsetFetchRequest(of));
+        ASSERT_TRUE(mq::DeserializeOffsetFetchResponse(raw.data(), raw.size(), ofr));
+        ASSERT_EQ(ofr.offset, 120);
+
+        // Unknown api key: an error response with our correlation id, not silence.
+        std::vector<uint8_t> bogus;
+        mq::BufPutI16(bogus, 42);  // api key
+        mq::BufPutI16(bogus, 1);   // version
+        mq::BufPutI32(bogus, 99);  // correlation id
+        raw = RoundTrip(c, mq::FrameMessage(bogus));
+        ASSERT_EQ(mq::BufGetI32(raw.data()), 99);
+        ASSERT_EQ(mq::BufGetI16(raw.data() + 4),
+                  static_cast<int16_t>(mq::ErrorCode::InvalidRequest));
+
+        // Stop() with a client still connected must return (shutdown wakes recv).
+        broker.Stop();
+        c.Close();
+    }
+    {
+        // Restart on the same directory: log and committed offset are both back.
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = port + 1;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        mq::TcpClient c;
+        ASSERT_TRUE(c.Connect("127.0.0.1", port + 1));
+        mq::OffsetFetchRequest of;
+        of.header.api_key = mq::ApiKey::OffsetFetch;
+        of.group_id = "ledger";
+        of.topic = "exec";
+        auto raw = RoundTrip(c, mq::SerializeOffsetFetchRequest(of));
+        mq::OffsetFetchResponse ofr;
+        ASSERT_TRUE(mq::DeserializeOffsetFetchResponse(raw.data(), raw.size(), ofr));
+        ASSERT_EQ(ofr.offset, 120);
+
+        mq::FetchRequest f;
+        f.header.api_key = mq::ApiKey::Fetch;
+        f.topic = "exec";
+        f.offset = 120;
+        f.max_records = 1000;
+        raw = RoundTrip(c, mq::SerializeFetchRequest(f));
+        mq::FetchResponse fr;
+        ASSERT_TRUE(mq::DeserializeFetchResponse(raw.data(), raw.size(), fr));
+        ASSERT_EQ(fr.messages.size(), static_cast<std::size_t>(80));
+        ASSERT_EQ(fr.messages.front().offset, 120);
+        c.Close();
+        broker.Stop();
+    }
+    CleanTestDir(dir);
+}
+
 int main() {
     mq::Logger::Instance().SetLevel(mq::LogLevel::Warn);  // quiet during tests
     std::printf("\n========================================\n");
     std::printf("  MQ Unit Tests\n");
     std::printf("========================================\n\n");
 
-    // Tests are auto-registered by static constructors above
-
+    for (const auto& t : Registry()) {
+        std::printf("  [RUN ] %s\n", t.name);
+        std::fflush(stdout);
+        ++tests_run;
+        t.fn();
+        ++tests_passed;
+        std::printf("  [PASS] %s\n", t.name);
+    }
     std::printf("\n========================================\n");
     std::printf("  Results: %d / %d passed\n", tests_passed, tests_run);
     std::printf("========================================\n");

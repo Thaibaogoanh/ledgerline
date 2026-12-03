@@ -15,15 +15,16 @@ class StateStore {
     explicit StateStore(std::string filepath = "data/offsets.dat");
 
     /// Save the committed offset for a consumer group/topic/partition.
-    void SaveOffset(const ConsumerGroupId& group, const TopicName& topic,
+    /// Returns false if the offset could not be made durable.
+    bool SaveOffset(const ConsumerGroupId& group, const TopicName& topic,
                     PartitionId partition, Offset offset);
 
     /// Load the last committed offset. Returns -1 if not found.
     Offset LoadOffset(const ConsumerGroupId& group, const TopicName& topic,
                       PartitionId partition) const;
 
-    /// Persist all offsets to disk.
-    void FlushToDisk() const;
+    /// Persist all offsets to disk (atomic replace + fsync). Caller holds mu_.
+    bool FlushToDisk() const;
 
     /// Load offsets from disk.
     void LoadFromDisk();

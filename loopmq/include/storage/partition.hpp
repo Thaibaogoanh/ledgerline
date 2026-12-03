@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,14 @@ class PartitionLog {
     /// Append a message. Rolls segment if needed. Returns assigned offset.
     Offset Append(Message msg);
 
+    /// Append every message under one lock so the batch gets contiguous
+    /// offsets [base, base + n). Returns base, or -1 for an empty batch.
+    /// Two producers on two connections can no longer interleave a batch.
+    Offset AppendBatch(std::vector<Message>& msgs);
+
+    /// Offset the next appended message will get (= high watermark).
+    Offset NextOffset() const;
+
     /// Fetch messages starting from `start`, up to `max_records`.
     /// Reads across segment boundaries if needed.
     std::vector<Message> Fetch(Offset start, std::size_t max_records) const;
@@ -44,9 +53,13 @@ class PartitionLog {
     const std::string& DirPath() const { return dir_path_; }
 
     /// Total number of segments.
-    std::size_t SegmentCount() const { return segments_.size(); }
+    std::size_t SegmentCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return segments_.size();
+    }
 
   private:
+    Offset AppendLocked(Message msg);
     void EnsureDir();
     void RollSegment();
     std::string SegmentFilePath(Offset base_offset) const;
@@ -58,6 +71,11 @@ class PartitionLog {
     std::size_t segment_max_bytes_;
     FsyncPolicy fsync_policy_;
     std::vector<std::unique_ptr<Segment>> segments_;
+
+    // The broker serves each connection on its own thread, so Append (writer)
+    // and Fetch (readers) of one partition run concurrently. One mutex per
+    // partition: partitions stay independent, a partition is serialized.
+    mutable std::mutex mu_;
 };
 
 }  // namespace mq

@@ -114,6 +114,26 @@ void PartitionLog::LoadExistingSegments() {
 }
 
 Offset PartitionLog::Append(Message msg) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return AppendLocked(std::move(msg));
+}
+
+Offset PartitionLog::AppendBatch(std::vector<Message>& msgs) {
+    std::lock_guard<std::mutex> lock(mu_);
+    Offset base = -1;
+    for (auto& m : msgs) {
+        Offset off = AppendLocked(std::move(m));
+        if (base < 0) base = off;
+    }
+    return base;
+}
+
+Offset PartitionLog::NextOffset() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return segments_.empty() ? 0 : segments_.back()->NextOffset();
+}
+
+Offset PartitionLog::AppendLocked(Message msg) {
     msg.topic = topic_;
     msg.partition = partition_;
 
@@ -143,6 +163,7 @@ void PartitionLog::RollSegment() {
 
 std::vector<Message> PartitionLog::Fetch(Offset start,
                                           std::size_t max_records) const {
+    std::lock_guard<std::mutex> lock(mu_);
     std::vector<Message> result;
     if (segments_.empty()) return result;
 
@@ -173,6 +194,7 @@ std::vector<Message> PartitionLog::Fetch(Offset start,
 }
 
 int PartitionLog::CleanExpiredSegments(TimestampMs retention_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
     if (segments_.size() <= 1) return 0;  // Keep at least the active segment
 
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

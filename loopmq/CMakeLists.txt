@@ -31,6 +31,10 @@ endif()
 add_executable(mq_demo src/main.cpp)
 target_link_libraries(mq_demo PRIVATE mqcore)
 
+# ---- Standalone broker server ----
+add_executable(loopmq-broker src/broker_main.cpp)
+target_link_libraries(loopmq-broker PRIVATE mqcore)
+
 # ---- Unit Tests ----
 add_executable(mq_tests tests/test_main.cpp)
 target_link_libraries(mq_tests PRIVATE mqcore)

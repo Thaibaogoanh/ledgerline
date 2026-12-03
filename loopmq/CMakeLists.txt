@@ -15,12 +15,17 @@ add_library(mqcore
     src/storage/state_store.cpp
     src/network/protocol.cpp
     src/network/tcp.cpp
+    src/network/tcp_server.cpp
+    src/network/poller.cpp
     src/broker/broker.cpp
     src/producer/producer.cpp
     src/consumer/consumer.cpp
 )
 
 target_include_directories(mqcore PUBLIC include)
+
+find_package(Threads REQUIRED)
+target_link_libraries(mqcore PUBLIC Threads::Threads)
 
 # Link Winsock2 on Windows
 if(WIN32)
@@ -34,6 +39,10 @@ target_link_libraries(mq_demo PRIVATE mqcore)
 # ---- Standalone broker server ----
 add_executable(loopmq-broker src/broker_main.cpp)
 target_link_libraries(loopmq-broker PRIVATE mqcore)
+
+# ---- Load generator (benchmarks) ----
+add_executable(loopmq-bench src/bench_main.cpp)
+target_link_libraries(loopmq-bench PRIVATE mqcore)
 
 # ---- Unit Tests ----
 add_executable(mq_tests tests/test_main.cpp)

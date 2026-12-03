@@ -113,7 +113,7 @@ Windows dùng mô hình completion từ lâu: mở socket/file với cờ overla
 ## 7. Thực hành sẽ làm trong dự án
 
 - **Giai đoạn 2 (loopdb server):** thread-per-connection, đã làm; luồng và lý do ở [loopdb 08](../loopdb/08-pg-wire-protocol.md). Đo bộ nhớ và độ trễ theo số kết nối đồng thời (10, 100, 1.000): giai đoạn 5.
-- **Giai đoạn 4 (loopmq):** chuyển broker sang epoll edge-triggered + thread ghi log; so sánh trước/sau bằng cùng một bộ benchmark: số kết nối chịu được, p99, CPU.
+- **Giai đoạn 4 (loopmq), đã làm:** broker chuyển sang event loop **level-triggered** (epoll trên Linux, WSAPoll trên Windows) + một thread lưu trữ làm group commit. Chọn level-triggered thay vì edge-triggered như dự định ban đầu: loop "mute" kết nối bằng `EPOLL_CTL_MOD`, và level-triggered khó sai hơn. Số đo trước/sau và lý do ở [loopmq 02](../loopmq/02-event-loop-group-commit.md); bên trong kernel ở [OS 06](06-event-loop-internals.md).
 - Quan sát: `strace -c` để đếm `epoll_wait` và `read`; `perf top` để xem thời gian nằm ở kernel hay user.
 
 ## 8. Câu hỏi tự kiểm tra

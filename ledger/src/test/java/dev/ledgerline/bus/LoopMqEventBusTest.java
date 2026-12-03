@@ -2,6 +2,7 @@ package dev.ledgerline.bus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.ledgerline.bus.loopmq.LoopMqClient;
 import dev.ledgerline.bus.loopmq.LoopMqEventBus;
@@ -11,7 +12,10 @@ import java.io.InputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -62,6 +66,45 @@ class LoopMqEventBusTest extends EventBusContract {
             List<BusRecord> rest = drain(c, 5);
             assertEquals(List.of(15L, 16L, 17L, 18L, 19L), rest.stream().map(BusRecord::offset).toList());
             assertEquals(20, bus.publish(topic, "k", "after".getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    @Test
+    void long_poll_hands_over_a_record_within_milliseconds_of_its_ack() throws Exception {
+        String topic = freshTopic();
+        try (EventBus bus = connect(); BusConsumer c = bus.subscribe("lp", topic)) {
+            CompletableFuture<Long> received = CompletableFuture.supplyAsync(() -> {
+                List<BusRecord> got = c.poll(Duration.ofSeconds(8), 10);
+                assertEquals(1, got.size());
+                return System.nanoTime();
+            });
+            Thread.sleep(300);  // the consumer is parked on the broker by now
+            bus.publish(topic, "k", "v".getBytes(StandardCharsets.UTF_8));
+            long acked = System.nanoTime();
+            long lagMs = TimeUnit.NANOSECONDS.toMillis(received.get(5, TimeUnit.SECONDS) - acked);
+            // The broker answers the parked Fetch in the same loop iteration
+            // that sends the producer its ACK; the phase-3 sleep loop could
+            // add up to 50 ms here.
+            assertTrue(lagMs < 40, "delivery lag after ACK: " + lagMs + " ms");
+        }
+    }
+
+    @Test
+    void closing_a_consumer_interrupts_its_parked_long_poll() throws Exception {
+        try (EventBus bus = connect()) {
+            BusConsumer c = bus.subscribe("lp2", freshTopic());
+            CompletableFuture<List<BusRecord>> poll =
+                    CompletableFuture.supplyAsync(() -> c.poll(Duration.ofSeconds(9), 10));
+            Thread.sleep(200);
+            long t0 = System.nanoTime();
+            c.close();  // must not wait for the 9 s poll to give up the monitor
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) < 1_000);
+            // the parked poll ends now (with an error: its socket is gone)
+            try {
+                poll.get(3, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException expected) {
+                assertTrue(expected.getCause() instanceof BusException, expected.toString());
+            }
         }
     }
 

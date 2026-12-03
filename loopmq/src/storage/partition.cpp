@@ -54,6 +54,8 @@ PartitionLog::PartitionLog(TopicName topic, PartitionId partition,
         MQ_LOG_INFO("Created initial segment for %s-%d",
                     topic_.c_str(), partition_);
     }
+    // What recovery found on disk counts as durable.
+    synced_end_ = segments_.back()->NextOffset();
 }
 
 void PartitionLog::EnsureDir() {
@@ -123,6 +125,7 @@ Offset PartitionLog::AppendBatch(std::vector<Message>& msgs) {
     Offset base = -1;
     for (auto& m : msgs) {
         Offset off = AppendLocked(std::move(m));
+        if (off < 0) return -1;  // I/O error: the producer gets an error, may retry
         if (base < 0) base = off;
     }
     return base;
@@ -134,6 +137,7 @@ Offset PartitionLog::NextOffset() const {
 }
 
 Offset PartitionLog::AppendLocked(Message msg) {
+    if (failed_) return -1;
     msg.topic = topic_;
     msg.partition = partition_;
 
@@ -161,11 +165,50 @@ void PartitionLog::RollSegment() {
                                   fsync_policy_));
 }
 
+PartitionLog::SyncResult PartitionLog::Sync() {
+    std::shared_ptr<SyncHandle> handle;
+    Offset target = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (failed_) return {false, synced_end_};
+        target = segments_.back()->NextOffset();
+        if (target <= synced_end_) return {true, synced_end_};
+        // Every byte of offsets < target has been write()n to the OS already
+        // (Segment::Append flushes the stream before bumping NextOffset), so
+        // one fsync of this handle covers all of them. Segments rolled since
+        // the last Sync were fsynced by Segment::Close during the roll.
+        handle = segments_.back()->SyncRef();
+    }
+
+    // The slow part, WITHOUT the lock: producers keep appending meanwhile
+    // and their records will ride the next fsync (natural group commit).
+    const bool ok = handle == nullptr || handle->Sync();
+
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!ok) {
+        // fsync failure is not retryable (the kernel may have dropped the
+        // dirty pages and cleared the error): this partition stops for good.
+        MQ_LOG_ERROR("fsync failed for %s-%d; partition is now read-only",
+                     topic_.c_str(), partition_);
+        failed_ = true;
+        segments_.back()->MarkIoFailed();
+        return {false, synced_end_};
+    }
+    if (handle) ++sync_calls_;
+    if (target > synced_end_) synced_end_ = target;
+    return {true, synced_end_};
+}
+
 std::vector<Message> PartitionLog::Fetch(Offset start,
-                                          std::size_t max_records) const {
+                                          std::size_t max_records,
+                                          Offset end) const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<Message> result;
-    if (segments_.empty()) return result;
+    if (segments_.empty() || start >= end) return result;
+    // Offsets are dense, so [start, end) holds at most end - start records.
+    if (static_cast<uint64_t>(end - start) < max_records) {
+        max_records = static_cast<std::size_t>(end - start);
+    }
 
     // Find the segment that contains `start`
     // Segments are ordered by base_offset. Find the last segment whose
@@ -186,6 +229,7 @@ std::vector<Message> PartitionLog::Fetch(Offset start,
         auto msgs = segments_[i]->ReadFrom(read_from, remaining);
         remaining -= msgs.size();
         for (auto& m : msgs) {
+            if (m.offset >= end) return result;
             result.push_back(std::move(m));
         }
     }

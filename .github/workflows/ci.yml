@@ -81,6 +81,11 @@ jobs:
           - os: ubuntu-24.04
             compiler: clang++
             sanitize: address,undefined
+          # Phase 4: the broker has two threads (event loop + storage) that
+          # share partitions, the offsets map and the Post() queue.
+          - os: ubuntu-24.04
+            compiler: clang++
+            sanitize: thread
           - os: windows-2022
             compiler: msvc
             sanitize: none
@@ -110,7 +115,17 @@ jobs:
       - name: Test (Linux)
         if: runner.os == 'Linux'
         working-directory: loopmq/build
-        run: ./mq_tests
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+          UBSAN_OPTIONS: halt_on_error=1 print_stacktrace=1
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          if [ "$SANITIZE" = "thread" ]; then
+            # TSan's shadow-memory layout does not fit the 32-bit mmap ASLR
+            # entropy of recent kernels (it crashes at startup): lower it.
+            sudo sysctl -w vm.mmap_rnd_bits=28
+          fi
+          ./mq_tests
       - name: Test (Windows)
         if: runner.os == 'Windows'
         working-directory: loopmq/build
@@ -180,6 +195,17 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           mvn -B -ntp test
+      - name: Benchmark, informational only (shared runners are noisy; never a gate)
+        working-directory: ledger
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mvn -B -ntp -q dependency:build-classpath -Dmdep.outputFile=cp.txt -Dmdep.includeScope=runtime
+          ../loopmq/build/loopmq-broker --data "$RUNNER_TEMP/bench-mq" --port 9191 &
+          sleep 1
+          CP="target/classes:$(cat cp.txt)"
+          for BUS in loopmq://127.0.0.1:9191 kafka://127.0.0.1:19092; do
+            "$JAVA_HOME/bin/java" -cp "$CP" dev.ledgerline.bench.BusBench --bus "$BUS" --records 2000 --e2e 200 || true
+          done
       - name: End-to-end simulation, loopmq then Redpanda as the bus (loopdb as the database)
         working-directory: ledger
         run: |

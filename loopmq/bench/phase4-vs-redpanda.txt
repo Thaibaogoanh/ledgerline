@@ -1,0 +1,19 @@
+# loopmq (phase 4) vs Redpanda v24.3.18, raw output (2026-12-03)
+# Both in Docker Desktop containers on the same Windows 11 laptop (same WSL2 VM, same virtual disk).
+# loopmq: loopmq-broker --fsync every (group commit on), built Release with g++ 13.
+# Redpanda: redpanda start --overprovisioned --smp 1 --memory 1G (dev-style single node), acks=all.
+# Client: dev.ledgerline.bench.BusBench through the EventBus port (Kafka adapter: idempotent, acks=all, linger.ms=0).
+# produce: 16 threads, each with its own connection, each publish waits for its ack; e2e: 1 record every 3 ms.
+# Runs interleaved: loopmq, redpanda, loopmq, redpanda, ...
+loopmq produce threads=16 records=4000 size=200B: 2588 records/s, ack p50=5.64ms p99=12.19ms
+loopmq e2e records=300 interval=3ms: publish->poll p50=4.32ms p99=15.72ms
+kafka produce threads=16 records=4000 size=200B: 1830 records/s, ack p50=5.76ms p99=30.60ms
+kafka e2e records=300 interval=3ms: publish->poll p50=3.27ms p99=8.72ms
+loopmq produce threads=16 records=4000 size=200B: 2995 records/s, ack p50=4.79ms p99=9.88ms
+loopmq e2e records=300 interval=3ms: publish->poll p50=3.99ms p99=6.64ms
+kafka produce threads=16 records=4000 size=200B: 1951 records/s, ack p50=5.56ms p99=23.67ms
+kafka e2e records=300 interval=3ms: publish->poll p50=2.98ms p99=6.37ms
+loopmq produce threads=16 records=4000 size=200B: 2610 records/s, ack p50=5.63ms p99=12.02ms
+loopmq e2e records=300 interval=3ms: publish->poll p50=3.56ms p99=16.83ms
+kafka produce threads=16 records=4000 size=200B: 2160 records/s, ack p50=5.10ms p99=21.57ms
+kafka e2e records=300 interval=3ms: publish->poll p50=3.15ms p99=8.92ms

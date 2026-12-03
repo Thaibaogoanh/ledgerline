@@ -1,7 +1,7 @@
 // loopmq-broker: the broker as a standalone server process.
 //
 //   loopmq-broker --data ./mq-data --port 9092 [--host 127.0.0.1]
-//                 [--fsync every|flush|never]
+//                 [--fsync every|flush|never] [--group-commit on|off]
 //
 // Prints one line "loopmq-broker listening on HOST:PORT" to stdout once the
 // socket is bound, so scripts and tests can wait for readiness, then runs
@@ -35,7 +35,7 @@ void OnSignal(int) { g_stop.store(true); }
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: loopmq-broker --data DIR [--host H] [--port P] "
-                 "[--fsync every|flush|never] [--verbose]\n",
+                 "[--fsync every|flush|never] [--group-commit on|off] [--verbose]\n",
                  why);
     std::exit(2);
 }
@@ -71,6 +71,10 @@ int main(int argc, char* argv[]) {
             } else {
                 Usage("bad --fsync");
             }
+        } else if (a == "--group-commit") {
+            std::string v = next();
+            if (v != "on" && v != "off") Usage("bad --group-commit");
+            cfg.group_commit = v == "on";
         } else if (a == "--verbose") {
             level = mq::LogLevel::Info;
         } else {
@@ -87,7 +91,8 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "cannot listen on %s:%d\n", cfg.host.c_str(), cfg.port);
         return 1;
     }
-    std::printf("loopmq-broker listening on %s:%d\n", cfg.host.c_str(), cfg.port);
+    std::printf("loopmq-broker listening on %s:%d (io: %s)\n", cfg.host.c_str(), broker.Port(),
+                mq::TcpServer::Backend());
     std::fflush(stdout);
 
     while (!g_stop.load()) {

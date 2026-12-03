@@ -12,11 +12,10 @@ import java.util.List;
  * every consumer gets its own (a consumer blocks in poll, it must not hold up
  * publishes).
  *
- * <p>loopmq has no long-poll: a Fetch with nothing to return answers
- * immediately with zero records. {@link Consumer#poll} therefore re-asks with
- * a growing sleep (1 ms doubling to 50 ms) until the timeout. Kafka instead
- * parks the Fetch on the broker for up to fetch.max.wait.ms, which saves
- * those round trips; adding that is a phase 4 item (needs the epoll loop).
+ * <p>{@link Consumer#poll} uses long-poll (Fetch v2, phase 4): the broker
+ * parks the request until a record is durable or the wait ends, like Kafka's
+ * fetch.max.wait.ms. Phase 3 re-asked with a growing sleep (1 ms doubling to
+ * 50 ms): up to 50 ms of added latency, plus empty round trips while idle.
  */
 public final class LoopMqEventBus implements EventBus {
 
@@ -70,24 +69,17 @@ public final class LoopMqEventBus implements EventBus {
         @Override
         public List<BusRecord> poll(Duration timeout, int maxRecords) {
             long deadline = System.nanoTime() + timeout.toNanos();
-            long sleepMs = 1;
             while (true) {
-                List<BusRecord> got = client.fetch(topic, PARTITION, position, maxRecords);
+                long leftMs = Math.max(0, (deadline - System.nanoTime()) / 1_000_000);
+                int waitMs = (int) Math.min(leftMs, LoopMqClient.MAX_WAIT_MS);
+                List<BusRecord> got = client.fetch(topic, PARTITION, position, maxRecords, waitMs);
                 if (!got.isEmpty()) {
                     position = got.get(got.size() - 1).offset() + 1;
                     return got;
                 }
-                long leftMs = (deadline - System.nanoTime()) / 1_000_000;
-                if (leftMs <= 0) {
+                if (waitMs == 0 || System.nanoTime() >= deadline || Thread.currentThread().isInterrupted()) {
                     return List.of();
                 }
-                try {
-                    Thread.sleep(Math.min(sleepMs, leftMs));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return List.of();
-                }
-                sleepMs = Math.min(sleepMs * 2, 50);
             }
         }
 

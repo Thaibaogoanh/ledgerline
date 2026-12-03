@@ -685,6 +685,373 @@ TEST(broker_over_tcp_concurrent_producers_and_offsets) {
     CleanTestDir(dir);
 }
 
+// ================================================================
+// Phase 4: event loop, group commit, durable watermark, long-poll
+// ================================================================
+
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+long long MsSince(SteadyClock::time_point t0) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t0)
+        .count();
+}
+
+mq::ProduceResponse Produce(mq::TcpClient& c, const std::string& topic, int corr,
+                            const std::string& value) {
+    mq::ProduceRequest req;
+    req.header.api_key = mq::ApiKey::Produce;
+    req.header.correlation_id = corr;
+    req.topic = topic;
+    req.messages.push_back(MakeMsg("k", value, topic));
+    auto raw = RoundTrip(c, mq::SerializeProduceRequest(req));
+    mq::ProduceResponse resp;
+    ASSERT_TRUE(mq::DeserializeProduceResponse(raw.data(), raw.size(), resp));
+    ASSERT_EQ(resp.header.correlation_id, corr);
+    return resp;
+}
+
+mq::FetchResponse Fetch(mq::TcpClient& c, const std::string& topic, int64_t offset,
+                        int wait_ms, int corr = 1) {
+    mq::FetchRequest f;
+    f.header.api_key = mq::ApiKey::Fetch;
+    f.header.correlation_id = corr;
+    if (wait_ms > 0) f.header.version = mq::kFetchVersionLongPoll;
+    f.topic = topic;
+    f.offset = offset;
+    f.max_records = 1000;
+    f.max_wait_ms = wait_ms;
+    auto raw = RoundTrip(c, mq::SerializeFetchRequest(f));
+    mq::FetchResponse fr;
+    ASSERT_TRUE(mq::DeserializeFetchResponse(raw.data(), raw.size(), fr));
+    ASSERT_EQ(fr.header.correlation_id, corr);
+    return fr;
+}
+
+}  // namespace
+
+TEST(protocol_fetch_v2_carries_max_wait) {
+    mq::FetchRequest f;
+    f.header.api_key = mq::ApiKey::Fetch;
+    f.header.version = mq::kFetchVersionLongPoll;
+    f.header.correlation_id = 9;
+    f.topic = "t";
+    f.offset = 5;
+    f.max_records = 10;
+    f.max_wait_ms = 1234;
+    auto raw = mq::SerializeFetchRequest(f);
+    mq::FetchRequest back;
+    ASSERT_TRUE(mq::DeserializeFetchRequest(raw.data() + 4, raw.size() - 4, back));
+    ASSERT_EQ(back.max_wait_ms, 1234);
+    ASSERT_EQ(back.offset, 5);
+
+    // v1 has no such field (4 bytes shorter) and means "answer now".
+    const std::size_t v2_size = raw.size();
+    f.header.version = 1;
+    raw = mq::SerializeFetchRequest(f);
+    ASSERT_EQ(raw.size() + 4, v2_size);
+    ASSERT_TRUE(mq::DeserializeFetchRequest(raw.data() + 4, raw.size() - 4, back));
+    ASSERT_EQ(back.max_wait_ms, 0);
+}
+
+TEST(partition_sync_covers_all_appends_with_one_fsync) {
+    const std::string dir = "test_data_group_sync";
+    CleanTestDir(dir);
+    {
+        mq::PartitionLog log("t", 0, dir, 64 * 1024 * 1024, mq::FsyncPolicy::OnFlush);
+        for (int i = 0; i < 50; ++i) log.Append(MakeMsg("k", "v" + std::to_string(i)));
+        auto r = log.Sync();
+        ASSERT_TRUE(r.ok);
+        ASSERT_EQ(r.durable_end, 50);
+        ASSERT_EQ(log.SyncCalls(), static_cast<std::size_t>(1));  // 50 appends, 1 fsync
+        auto again = log.Sync();  // nothing new: no fsync at all
+        ASSERT_EQ(again.durable_end, 50);
+        ASSERT_EQ(log.SyncCalls(), static_cast<std::size_t>(1));
+        // Fetch respects an end bound (the broker's visibility watermark).
+        ASSERT_EQ(log.Fetch(0, 1000, 20).size(), static_cast<std::size_t>(20));
+        ASSERT_EQ(log.Fetch(45, 1000, 20).size(), static_cast<std::size_t>(0));
+    }
+    CleanTestDir(dir);
+}
+
+TEST(broker_group_commit_many_producers_share_fsyncs) {
+    const std::string dir = "test_data_group_commit";
+    CleanTestDir(dir);
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = 0;
+        cfg.fsync_policy = mq::FsyncPolicy::EveryAppend;
+        // Make each fsync round take >= 2 ms so the other producers reliably
+        // arrive during it; real disks give the same effect for free.
+        cfg.debug_sync_delay_ms = 2;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        const int port = broker.Port();
+
+        const int kThreads = 8, kReqs = 40;
+        std::vector<std::vector<int64_t>> offsets(kThreads);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                mq::TcpClient c;
+                ASSERT_TRUE(c.Connect("127.0.0.1", port));
+                for (int r = 0; r < kReqs; ++r) {
+                    auto resp = Produce(c, "gc", t * 1000 + r, std::to_string(t));
+                    ASSERT_TRUE(resp.header.error == mq::ErrorCode::Ok);
+                    offsets[t].push_back(resp.base_offset);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+
+        std::set<int64_t> all;
+        for (auto& v : offsets) all.insert(v.begin(), v.end());
+        ASSERT_EQ(all.size(), static_cast<std::size_t>(kThreads * kReqs));
+        ASSERT_EQ(*all.rbegin(), static_cast<int64_t>(kThreads * kReqs - 1));
+
+        auto st = broker.GetStats();
+        std::printf("    %d produce requests -> %llu fsyncs (%.1f requests per fsync), backend %s\n",
+                    kThreads * kReqs, static_cast<unsigned long long>(st.partition_fsyncs),
+                    static_cast<double>(kThreads * kReqs) / static_cast<double>(st.partition_fsyncs),
+                    st.io_backend);
+        ASSERT_EQ(st.produce_requests, static_cast<uint64_t>(kThreads * kReqs));
+        ASSERT_TRUE(st.partition_fsyncs > 0);
+        // The point of group commit: far fewer fsyncs than ACKed requests.
+        ASSERT_TRUE(st.partition_fsyncs * 2 <= st.produce_requests);
+        broker.Stop();
+    }
+    {
+        // Every ACKed record is there after a restart.
+        mq::PartitionLog log("gc", 0, dir);
+        ASSERT_EQ(log.NextOffset(), static_cast<int64_t>(8 * 40));
+    }
+    CleanTestDir(dir);
+}
+
+TEST(broker_consumer_never_sees_records_before_fsync) {
+    const std::string dir = "test_data_watermark";
+    CleanTestDir(dir);
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = 0;
+        cfg.fsync_policy = mq::FsyncPolicy::EveryAppend;
+        cfg.debug_sync_delay_ms = 400;  // a wide "written but not durable" window
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        const int port = broker.Port();
+
+        auto t0 = SteadyClock::now();
+        std::thread producer([&] {
+            mq::TcpClient c;
+            ASSERT_TRUE(c.Connect("127.0.0.1", port));
+            auto resp = Produce(c, "wm", 1, "x");
+            ASSERT_EQ(resp.base_offset, 0);
+            ASSERT_TRUE(MsSince(t0) >= 350);  // ACK only after the (delayed) fsync
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+        mq::TcpClient c;
+        ASSERT_TRUE(c.Connect("127.0.0.1", port));
+        // The record is already write()n to the segment file, but not fsynced:
+        // a crash now could lose it, so no consumer may see it yet.
+        ASSERT_EQ(Fetch(c, "wm", 0, 0).messages.size(), static_cast<std::size_t>(0));
+        producer.join();
+        ASSERT_EQ(Fetch(c, "wm", 0, 0).messages.size(), static_cast<std::size_t>(1));
+        broker.Stop();
+    }
+    CleanTestDir(dir);
+}
+
+TEST(broker_long_poll_fetch_wakes_on_data_and_times_out) {
+    const std::string dir = "test_data_long_poll";
+    CleanTestDir(dir);
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = 0;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        const int port = broker.Port();
+
+        // 1. Parked fetch is answered as soon as a record is durable.
+        long long waited = -1;
+        std::size_t got = 0;
+        std::thread consumer([&] {
+            mq::TcpClient c;
+            ASSERT_TRUE(c.Connect("127.0.0.1", port));
+            auto t0 = SteadyClock::now();
+            auto fr = Fetch(c, "lp", 0, 5000, 42);
+            waited = MsSince(t0);
+            got = fr.messages.size();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        mq::TcpClient p;
+        ASSERT_TRUE(p.Connect("127.0.0.1", port));
+        Produce(p, "lp", 7, "hello");
+        consumer.join();
+        std::printf("    parked fetch answered after %lld ms (produce at ~150 ms)\n", waited);
+        ASSERT_EQ(got, static_cast<std::size_t>(1));
+        ASSERT_TRUE(waited >= 100 && waited < 3000);
+
+        // 2. Nothing arrives: an empty answer at max_wait_ms, not before.
+        auto t0 = SteadyClock::now();
+        auto fr = Fetch(p, "lp", 1, 250, 43);
+        long long elapsed = MsSince(t0);
+        ASSERT_EQ(fr.messages.size(), static_cast<std::size_t>(0));
+        ASSERT_TRUE(elapsed >= 240 && elapsed < 3000);
+
+        // 3. A consumer that disconnects while parked: the broker drops the
+        //    answer when the timer fires and keeps serving everyone else.
+        {
+            mq::TcpClient gone;
+            ASSERT_TRUE(gone.Connect("127.0.0.1", port));
+            mq::FetchRequest f;
+            f.header.api_key = mq::ApiKey::Fetch;
+            f.header.version = mq::kFetchVersionLongPoll;
+            f.topic = "lp";
+            f.offset = 99;
+            f.max_records = 10;
+            f.max_wait_ms = 100;
+            ASSERT_TRUE(gone.SendFrame(mq::SerializeFetchRequest(f)));
+            gone.Close();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        ASSERT_EQ(Fetch(p, "lp", 0, 0, 44).messages.size(), static_cast<std::size_t>(1));
+
+        auto st = broker.GetStats();
+        ASSERT_EQ(st.fetch_parked, static_cast<uint64_t>(3));
+        ASSERT_EQ(st.fetch_woken, static_cast<uint64_t>(1));
+        ASSERT_EQ(st.fetch_timed_out, static_cast<uint64_t>(2));
+
+        // 4. Stop() returns with a fetch still parked and its client connected.
+        mq::TcpClient parked;
+        ASSERT_TRUE(parked.Connect("127.0.0.1", port));
+        mq::FetchRequest f;
+        f.header.api_key = mq::ApiKey::Fetch;
+        f.header.version = mq::kFetchVersionLongPoll;
+        f.topic = "lp";
+        f.offset = 99;
+        f.max_records = 10;
+        f.max_wait_ms = 30000;
+        ASSERT_TRUE(parked.SendFrame(mq::SerializeFetchRequest(f)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto t1 = SteadyClock::now();
+        broker.Stop();
+        ASSERT_TRUE(MsSince(t1) < 2000);
+        std::vector<uint8_t> none;
+        ASSERT_TRUE(!parked.RecvFrame(none));  // connection closed, no answer
+    }
+    CleanTestDir(dir);
+}
+
+TEST(broker_pipelined_requests_answered_in_order) {
+    const std::string dir = "test_data_pipeline";
+    CleanTestDir(dir);
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = 0;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        mq::TcpClient c;
+        ASSERT_TRUE(c.Connect("127.0.0.1", broker.Port()));
+
+        // Write 20 requests in one go WITHOUT reading: Produce (slow path,
+        // waits for fsync) and Metadata (fast path) interleaved. Responses
+        // must come back in request order anyway.
+        std::vector<uint8_t> burst;
+        for (int i = 0; i < 20; ++i) {
+            std::vector<uint8_t> frame;
+            if (i % 2 == 0) {
+                mq::ProduceRequest req;
+                req.header.api_key = mq::ApiKey::Produce;
+                req.header.correlation_id = 100 + i;
+                req.topic = "pipe";
+                req.messages.push_back(MakeMsg("k", std::to_string(i), "pipe"));
+                frame = mq::SerializeProduceRequest(req);
+            } else {
+                mq::MetadataRequest req;
+                req.header.api_key = mq::ApiKey::Metadata;
+                req.header.correlation_id = 100 + i;
+                frame = mq::SerializeMetadataRequest(req);
+            }
+            burst.insert(burst.end(), frame.begin(), frame.end());
+        }
+        ASSERT_TRUE(c.SendFrame(burst));
+        for (int i = 0; i < 20; ++i) {
+            std::vector<uint8_t> raw;
+            ASSERT_TRUE(c.RecvFrame(raw));
+            ASSERT_EQ(mq::BufGetI32(raw.data()), 100 + i);
+        }
+
+        // A garbage length prefix closes that connection only.
+        mq::TcpClient bad;
+        ASSERT_TRUE(bad.Connect("127.0.0.1", broker.Port()));
+        std::vector<uint8_t> junk = {0xff, 0xff, 0xff, 0x7f, 1, 2, 3, 4};
+        ASSERT_TRUE(bad.SendFrame(junk));
+        std::vector<uint8_t> none;
+        ASSERT_TRUE(!bad.RecvFrame(none));
+        ASSERT_EQ(Fetch(c, "pipe", 0, 0).messages.size(), static_cast<std::size_t>(10));
+        broker.Stop();
+    }
+    CleanTestDir(dir);
+}
+
+TEST(broker_concurrent_offset_commits_share_file_writes) {
+    const std::string dir = "test_data_commit_group";
+    CleanTestDir(dir);
+    mq::NetInit();
+    {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = 0;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        const int port = broker.Port();
+        const int kThreads = 6, kCommits = 30;
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                mq::TcpClient c;
+                ASSERT_TRUE(c.Connect("127.0.0.1", port));
+                for (int i = 1; i <= kCommits; ++i) {
+                    mq::CommitOffsetRequest co;
+                    co.header.api_key = mq::ApiKey::CommitOffset;
+                    co.header.correlation_id = i;
+                    co.group_id = "g" + std::to_string(t);
+                    co.topic = "t";
+                    co.offset = i * 10;
+                    auto raw = RoundTrip(c, mq::SerializeCommitOffsetRequest(co));
+                    mq::CommitOffsetResponse cr;
+                    ASSERT_TRUE(mq::DeserializeCommitOffsetResponse(raw.data(), raw.size(), cr));
+                    ASSERT_TRUE(cr.header.error == mq::ErrorCode::Ok);
+                    ASSERT_EQ(cr.header.correlation_id, i);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        auto st = broker.GetStats();
+        std::printf("    %llu commits -> %llu offset-file writes\n",
+                    static_cast<unsigned long long>(st.commit_requests),
+                    static_cast<unsigned long long>(st.offset_file_writes));
+        ASSERT_EQ(st.commit_requests, static_cast<uint64_t>(kThreads * kCommits));
+        ASSERT_TRUE(st.offset_file_writes <= st.commit_requests);
+        broker.Stop();
+    }
+    {
+        mq::StateStore st(dir + "/offsets.dat");
+        for (int t = 0; t < 6; ++t) ASSERT_EQ(st.LoadOffset("g" + std::to_string(t), "t", 0), 300);
+    }
+    CleanTestDir(dir);
+}
+
 int main() {
     mq::Logger::Instance().SetLevel(mq::LogLevel::Warn);  // quiet during tests
     std::printf("\n========================================\n");

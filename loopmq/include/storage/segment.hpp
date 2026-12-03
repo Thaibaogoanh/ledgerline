@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,20 @@
 #include "message/message.hpp"
 
 namespace mq {
+
+/// The OS file handle a segment fsyncs through. Shared, so a thread can
+/// fsync it OUTSIDE the partition lock while another thread rolls (closes)
+/// the segment: the descriptor is closed only when the last owner lets go,
+/// so the number can never be reused for another file under the fsync.
+struct SyncHandle {
+    explicit SyncHandle(int f) : fd(f) {}
+    ~SyncHandle();
+    SyncHandle(const SyncHandle&) = delete;
+    SyncHandle& operator=(const SyncHandle&) = delete;
+    /// fsync (POSIX) / FlushFileBuffers (Windows). True on success.
+    bool Sync() const;
+    int fd;
+};
 
 /// A Segment is a single WAL (Write-Ahead Log) file on disk.
 /// Records are appended sequentially and can be read back by offset.
@@ -58,6 +73,17 @@ class Segment {
     /// torn tail found during recovery has not been truncated yet.
     std::size_t ValidBytes() const { return file_size_; }
 
+    /// Handle to fsync this segment from another thread (null when the
+    /// policy is Never or the file is not open for writing).
+    std::shared_ptr<SyncHandle> SyncRef() const { return sync_; }
+
+    /// Record that an fsync done through SyncRef() failed: the segment then
+    /// refuses writes, exactly like a failed inline fsync.
+    void MarkIoFailed() {
+        io_failed_ = true;
+        writable_ = false;
+    }
+
     /// Close the segment file. After this, Append() will fail.
     void Close();
 
@@ -86,10 +112,15 @@ class Segment {
     std::map<Offset, std::size_t> index_;
 
     mutable std::fstream file_;
+    // Read handle, opened on the first ReadFrom and kept: opening the file on
+    // every Fetch costs an open() + path walk, and on Windows it can trigger
+    // an antivirus scan of a file that was just written (measured: ~13 ms on
+    // the event loop per Fetch, see docs/loopmq/02 section 7).
+    mutable std::ifstream reader_;
     bool writable_ = false;
 
     FsyncPolicy fsync_policy_;
-    int sync_fd_ = -1;         // separate OS handle used only for fsync
+    std::shared_ptr<SyncHandle> sync_;  // separate OS handle used only for fsync
     std::size_t sync_count_ = 0;
     bool io_failed_ = false;   // set after a failed write/fsync; segment is then read-only
 };

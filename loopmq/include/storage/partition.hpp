@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,9 +42,31 @@ class PartitionLog {
     /// Offset the next appended message will get (= high watermark).
     Offset NextOffset() const;
 
-    /// Fetch messages starting from `start`, up to `max_records`.
+    /// Fetch messages starting from `start`, up to `max_records`, and only
+    /// offsets below `end` (the broker passes its visibility watermark so a
+    /// consumer never reads a record that is not durable yet).
     /// Reads across segment boundaries if needed.
-    std::vector<Message> Fetch(Offset start, std::size_t max_records) const;
+    std::vector<Message> Fetch(Offset start, std::size_t max_records,
+                               Offset end = INT64_MAX) const;
+
+    /// Result of Sync(): `durable_end` = every offset below it is on stable
+    /// storage (or, with policy Never, simply written).
+    struct SyncResult {
+        bool ok = true;
+        Offset durable_end = 0;
+    };
+
+    /// Group commit: make everything appended so far durable with ONE fsync,
+    /// however many appends (from however many producers) it covers.
+    /// Safe to call from a thread other than the one appending: the fsync
+    /// runs outside the partition lock, so appends continue meanwhile.
+    SyncResult Sync();
+
+    /// Number of fsyncs Sync() issued (tests, metrics).
+    std::size_t SyncCalls() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return sync_calls_;
+    }
 
     /// Remove segments older than retention_ms milliseconds.
     /// Returns number of segments removed.
@@ -71,6 +94,9 @@ class PartitionLog {
     std::size_t segment_max_bytes_;
     FsyncPolicy fsync_policy_;
     std::vector<std::unique_ptr<Segment>> segments_;
+    Offset synced_end_ = 0;      // offsets below this are known durable
+    std::size_t sync_calls_ = 0;
+    bool failed_ = false;        // an fsync failed: refuse further appends
 
     // The broker serves each connection on its own thread, so Append (writer)
     // and Fetch (readers) of one partition run concurrently. One mutex per

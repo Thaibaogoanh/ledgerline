@@ -69,6 +69,14 @@ void SyncParentDir(const std::string& path) {
 
 }  // namespace
 
+SyncHandle::~SyncHandle() {
+    if (fd >= 0) CloseFd(fd);
+}
+
+bool SyncHandle::Sync() const {
+    return fd >= 0 && FsyncFd(fd) == 0;
+}
+
 Segment::Segment(std::string filepath, Offset base_offset,
                  FsyncPolicy fsync_policy)
     : filepath_(std::move(filepath)),
@@ -103,13 +111,13 @@ Segment::Segment(Segment&& other) noexcept
       last_timestamp_(other.last_timestamp_),
       index_(std::move(other.index_)),
       file_(std::move(other.file_)),
+      reader_(std::move(other.reader_)),
       writable_(other.writable_),
       fsync_policy_(other.fsync_policy_),
-      sync_fd_(other.sync_fd_),
+      sync_(std::move(other.sync_)),
       sync_count_(other.sync_count_),
       io_failed_(other.io_failed_) {
     other.writable_ = false;
-    other.sync_fd_ = -1;
 }
 
 Segment& Segment::operator=(Segment&& other) noexcept {
@@ -123,13 +131,13 @@ Segment& Segment::operator=(Segment&& other) noexcept {
         last_timestamp_ = other.last_timestamp_;
         index_ = std::move(other.index_);
         file_ = std::move(other.file_);
+        reader_ = std::move(other.reader_);
         writable_ = other.writable_;
         fsync_policy_ = other.fsync_policy_;
-        sync_fd_ = other.sync_fd_;
+        sync_ = std::move(other.sync_);
         sync_count_ = other.sync_count_;
         io_failed_ = other.io_failed_;
         other.writable_ = false;
-        other.sync_fd_ = -1;
     }
     return *this;
 }
@@ -167,13 +175,14 @@ void Segment::OpenForAppend() {
     }
 
     if (fsync_policy_ != FsyncPolicy::Never) {
-        sync_fd_ = OpenSyncFd(filepath_);
-        if (sync_fd_ < 0) {
+        int fd = OpenSyncFd(filepath_);
+        if (fd < 0) {
             MQ_LOG_ERROR("Failed to open sync handle for %s: %s",
                          filepath_.c_str(), std::strerror(errno));
             file_.close();
             return;
         }
+        sync_ = std::make_shared<SyncHandle>(fd);
         if (!existed) SyncParentDir(filepath_);
     }
 
@@ -225,8 +234,8 @@ void Segment::RebuildIndex() {
 }
 
 bool Segment::SyncToDisk() {
-    if (sync_fd_ < 0) return false;
-    if (FsyncFd(sync_fd_) != 0) {
+    if (!sync_) return false;
+    if (!sync_->Sync()) {
         // After a failed fsync the kernel may have dropped the dirty pages;
         // retrying can falsely succeed. Stop accepting writes instead.
         MQ_LOG_ERROR("fsync failed on %s: %s", filepath_.c_str(),
@@ -290,11 +299,17 @@ std::vector<Message> Segment::ReadFrom(Offset start,
     auto it = index_.lower_bound(start);
     if (it == index_.end()) return out;
 
-    std::ifstream in(filepath_, std::ios::binary);
-    if (!in.is_open()) {
-        MQ_LOG_ERROR("Cannot open segment for reading: %s", filepath_.c_str());
-        return out;
+    if (!reader_.is_open()) {
+        reader_.open(filepath_, std::ios::binary);
+        if (!reader_.is_open()) {
+            MQ_LOG_ERROR("Cannot open segment for reading: %s", filepath_.c_str());
+            return out;
+        }
     }
+    // A previous read may have hit EOF (the file has grown since): clear the
+    // state; seekg below also drops the stream's stale read buffer.
+    reader_.clear();
+    std::ifstream& in = reader_;
 
     for (; it != index_.end() && out.size() < max_records; ++it) {
         in.seekg(static_cast<std::streamoff>(it->second));
@@ -347,14 +362,12 @@ void Segment::Close() {
 }
 
 void Segment::CloseSyncHandle() {
-    if (sync_fd_ >= 0) {
-        CloseFd(sync_fd_);
-        sync_fd_ = -1;
-    }
+    sync_.reset();  // closes the fd unless a Sync() in flight still holds it
 }
 
 void Segment::Remove() {
     Close();
+    if (reader_.is_open()) reader_.close();  // Windows cannot delete an open file
     std::remove(filepath_.c_str());
     MQ_LOG_INFO("Removed segment file: %s", filepath_.c_str());
 }

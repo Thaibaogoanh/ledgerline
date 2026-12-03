@@ -1,0 +1,52 @@
+# loopmq phase 4 benchmark, raw output (2026-12-03)
+# Windows 11 laptop, NVMe SSD, loopback, --fsync every; loopmq-bench produce: 1 record of 200 B per request, each connection waits for its ACK.
+# phase3 = commit 4354238 broker; phase4-nogc = --group-commit off; phase4-gc = default.
+# e2e: one record every 3 ms; poll short = Fetch v1 + sleep 1->50 ms; long = Fetch v2 max_wait 1000 ms.
+# Run AFTER the persistent segment read-handle fix (see docs/loopmq/02 section 7).
+run=1 phase3 produce conns=1 records=4000 size=200B errors=0: 1235 records/s, ack latency p50=745us p99=1541us max=12255us (3.24s)
+run=1 phase3 produce conns=16 records=4000 size=200B errors=0: 1324 records/s, ack latency p50=11250us p99=18525us max=130499us (3.02s)
+run=1 phase3 produce conns=64 records=3968 size=200B errors=0: 1376 records/s, ack latency p50=41205us p99=216246us max=263020us (2.88s)
+run=1 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=21710us p99=52858us max=56556us (producer ack p50=1282us), 0.47 fetch requests per record
+run=1 phase4-nogc produce conns=1 records=4000 size=200B errors=0: 1176 records/s, ack latency p50=783us p99=1596us max=12423us (3.40s)
+run=1 phase4-nogc produce conns=16 records=4000 size=200B errors=0: 1197 records/s, ack latency p50=12283us p99=26758us max=48750us (3.34s)
+run=1 phase4-nogc produce conns=64 records=3968 size=200B errors=0: 1218 records/s, ack latency p50=49137us p99=75854us max=146193us (3.26s)
+run=1 phase4-gc produce conns=1 records=4000 size=200B errors=0: 1145 records/s, ack latency p50=800us p99=1702us max=9015us (3.49s)
+run=1 phase4-gc produce conns=16 records=4000 size=200B errors=0: 7321 records/s, ack latency p50=1960us p99=3779us max=9639us (0.55s)
+run=1 phase4-gc produce conns=64 records=3968 size=200B errors=0: 7981 records/s, ack latency p50=7841us p99=14316us max=18358us (0.50s)
+run=1 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=13398us p99=16849us max=26365us (producer ack p50=1053us), 0.40 fetch requests per record
+run=1 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=1216us p99=2628us max=16056us (producer ack p50=1122us), 1.00 fetch requests per record
+run=2 phase3 produce conns=1 records=4000 size=200B errors=0: 1302 records/s, ack latency p50=710us p99=1435us max=12719us (3.07s)
+run=2 phase3 produce conns=16 records=4000 size=200B errors=0: 1467 records/s, ack latency p50=10307us p99=27184us max=35549us (2.73s)
+run=2 phase3 produce conns=64 records=3968 size=200B errors=0: 1368 records/s, ack latency p50=38551us p99=223332us max=342924us (2.90s)
+run=2 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=24168us p99=49987us max=58292us (producer ack p50=1553us), 0.50 fetch requests per record
+run=2 phase4-nogc produce conns=1 records=4000 size=200B errors=0: 1158 records/s, ack latency p50=788us p99=1538us max=7639us (3.45s)
+run=2 phase4-nogc produce conns=16 records=4000 size=200B errors=0: 1125 records/s, ack latency p50=12216us p99=36756us max=59965us (3.55s)
+run=2 phase4-nogc produce conns=64 records=3968 size=200B errors=0: 1134 records/s, ack latency p50=55168us p99=93324us max=129908us (3.50s)
+run=2 phase4-gc produce conns=1 records=4000 size=200B errors=0: 1147 records/s, ack latency p50=804us p99=1663us max=10931us (3.49s)
+run=2 phase4-gc produce conns=16 records=4000 size=200B errors=0: 5810 records/s, ack latency p50=2594us p99=3944us max=17416us (0.69s)
+run=2 phase4-gc produce conns=64 records=3968 size=200B errors=0: 9254 records/s, ack latency p50=6091us p99=21700us max=28358us (0.43s)
+run=2 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=12746us p99=17598us max=27012us (producer ack p50=1405us), 0.39 fetch requests per record
+run=2 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=1407us p99=8863us max=14847us (producer ack p50=1307us), 1.00 fetch requests per record
+run=3 phase3 produce conns=1 records=4000 size=200B errors=0: 1197 records/s, ack latency p50=752us p99=1663us max=15126us (3.34s)
+run=3 phase3 produce conns=16 records=4000 size=200B errors=0: 1373 records/s, ack latency p50=10473us p99=18991us max=28248us (2.91s)
+run=3 phase3 produce conns=64 records=3968 size=200B errors=0: 1330 records/s, ack latency p50=39749us p99=187855us max=257838us (2.98s)
+run=3 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=25712us p99=52486us max=70707us (producer ack p50=8148us), 0.57 fetch requests per record
+run=3 phase4-nogc produce conns=1 records=4000 size=200B errors=0: 1192 records/s, ack latency p50=774us p99=1566us max=12255us (3.36s)
+run=3 phase4-nogc produce conns=16 records=4000 size=200B errors=0: 1292 records/s, ack latency p50=11035us p99=27295us max=51018us (3.10s)
+run=3 phase4-nogc produce conns=64 records=3968 size=200B errors=0: 1300 records/s, ack latency p50=46071us p99=80655us max=128384us (3.05s)
+run=3 phase4-gc produce conns=1 records=4000 size=200B errors=0: 1079 records/s, ack latency p50=857us p99=1826us max=14437us (3.71s)
+run=3 phase4-gc produce conns=16 records=4000 size=200B errors=0: 6322 records/s, ack latency p50=2267us p99=6930us max=16222us (0.63s)
+run=3 phase4-gc produce conns=64 records=3968 size=200B errors=0: 7972 records/s, ack latency p50=6307us p99=24959us max=28343us (0.50s)
+run=3 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=12998us p99=22098us max=33080us (producer ack p50=1271us), 0.39 fetch requests per record
+run=3 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=1369us p99=2522us max=29252us (producer ack p50=1248us), 1.00 fetch requests per record
+
+# Before that fix (same day), long-poll e2e was ~16-23 ms p50 on Windows:
+run=1 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=23317us p99=52666us max=54905us, 0.56 fetch requests per record
+run=1 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=15315us p99=32565us max=43020us, 0.43 fetch requests per record
+run=1 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=23321us p99=37513us max=45091us, 1.00 fetch requests per record
+run=2 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=23862us p99=46163us max=52818us, 0.68 fetch requests per record
+run=2 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=16756us p99=32657us max=46496us, 0.39 fetch requests per record
+run=2 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=19946us p99=34482us max=35595us, 1.00 fetch requests per record
+run=3 phase3 e2e poll=short records=300 interval=3000us: publish->deliver p50=24408us p99=51422us max=54868us, 0.41 fetch requests per record
+run=3 phase4-gc e2e poll=short records=300 interval=3000us: publish->deliver p50=18374us p99=33976us max=37386us, 0.41 fetch requests per record
+run=3 phase4-gc e2e poll=long records=300 interval=3000us: publish->deliver p50=23286us p99=36877us max=43530us, 1.00 fetch requests per record

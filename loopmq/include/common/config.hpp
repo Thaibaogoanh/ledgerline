@@ -17,6 +17,20 @@ struct BrokerConfig {
     std::size_t segment_max_bytes = 64 * 1024 * 1024;
     // Mặc định bền nhất: một node, chưa có replication, nên ACK phải nghĩa là đã nằm trên đĩa.
     FsyncPolicy fsync_policy = FsyncPolicy::EveryAppend;
+
+    // With EveryAppend: true = group commit (the storage thread fsyncs once
+    // for every Produce that arrived meanwhile, the ACKs leave after that
+    // fsync); false = fsync inline on the event loop for each request (the
+    // phase-3 behaviour, kept to measure what group commit buys).
+    // Durability is identical: an ACK always means "on disk".
+    bool group_commit = true;
+
+    // Upper bound for a long-poll Fetch (clients may ask for less).
+    int32_t max_fetch_wait_ms = 30000;
+
+    // TEST ONLY: sleep this long before each group fsync, so tests can
+    // observe the window where a record is written but not yet durable.
+    int32_t debug_sync_delay_ms = 0;
 };
 
 struct ProducerConfig {

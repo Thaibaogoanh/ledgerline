@@ -45,6 +45,15 @@ public final class LoopMqClient implements AutoCloseable {
 
     private static final int MAX_FRAME = 64 * 1024 * 1024;  // same cap as the broker
 
+    /** Fetch v2 adds max_wait_ms (long-poll); v1 answers immediately. */
+    static final short FETCH_VERSION_LONG_POLL = 2;
+
+    /**
+     * Longest long-poll we ask for. Must stay well below SO_TIMEOUT (30 s),
+     * otherwise a legitimately parked Fetch would look like a dead broker.
+     */
+    public static final int MAX_WAIT_MS = 10_000;
+
     private final Socket socket;
     private final DataInputStream in;
     private final OutputStream out;
@@ -83,10 +92,28 @@ public final class LoopMqClient implements AutoCloseable {
         return base;
     }
 
-    /** Reads up to {@code max} records starting at {@code offset}. */
-    public synchronized List<BusRecord> fetch(String topic, int partition, long offset, int max) {
+    /** Reads up to {@code max} records starting at {@code offset}; answers immediately. */
+    public List<BusRecord> fetch(String topic, int partition, long offset, int max) {
+        return fetch(topic, partition, offset, max, 0);
+    }
+
+    /**
+     * Long-poll: if nothing at {@code offset} is readable yet, the broker holds
+     * the request (no thread on either side spins) and answers as soon as a
+     * record becomes durable, or with zero records after {@code maxWaitMs}.
+     */
+    public synchronized List<BusRecord> fetch(String topic, int partition, long offset, int max,
+                                              int maxWaitMs) {
+        if (maxWaitMs < 0 || maxWaitMs > MAX_WAIT_MS) {
+            throw new IllegalArgumentException("maxWaitMs must be in [0, " + MAX_WAIT_MS + "]");
+        }
         Buf b = new Buf().str(topic).i32(partition).i64(offset).i32(max);
-        ByteBuffer r = call(API_FETCH, b);
+        short version = 1;
+        if (maxWaitMs > 0) {
+            b.i32(maxWaitMs);
+            version = FETCH_VERSION_LONG_POLL;
+        }
+        ByteBuffer r = call(API_FETCH, version, b);
         int n = r.getInt();
         List<BusRecord> records = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
@@ -107,8 +134,13 @@ public final class LoopMqClient implements AutoCloseable {
         return call(API_OFFSET_FETCH, new Buf().str(group).str(topic).i32(partition)).getLong();
     }
 
+    /**
+     * Not synchronized on purpose: a consumer thread may sit in a long-poll
+     * holding the monitor for seconds; closing the socket from another thread
+     * is what makes its blocked read fail right away.
+     */
     @Override
-    public synchronized void close() {
+    public void close() {
         try {
             socket.close();
         } catch (IOException ignored) {
@@ -119,10 +151,14 @@ public final class LoopMqClient implements AutoCloseable {
     // ------------------------------------------------------------ framing
 
     private ByteBuffer call(short apiKey, Buf payload) {
+        return call(apiKey, (short) 1, payload);
+    }
+
+    private ByteBuffer call(short apiKey, short version, Buf payload) {
         int corr = nextCorrelationId++;
         byte[] body = payload.toBytes();
         ByteBuffer frame = ByteBuffer.allocate(4 + 8 + body.length).order(ByteOrder.LITTLE_ENDIAN);
-        frame.putInt(8 + body.length).putShort(apiKey).putShort((short) 1).putInt(corr).put(body);
+        frame.putInt(8 + body.length).putShort(apiKey).putShort(version).putInt(corr).put(body);
         try {
             out.write(frame.array());
             out.flush();  // one write() syscall for the whole frame

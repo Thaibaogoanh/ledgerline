@@ -22,16 +22,18 @@ Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì g�
 14. [ledger 02 — At-most-once, at-least-once, effectively once](ledger/02-delivery-semantics.md)
 15. [loopmq 01 — Thay đổi để làm bus thật: OffsetFetch, data race, offset bền](loopmq/01-integration-changes.md)
 16. [OS 05 — Thay file nguyên tử, đóng socket, độ trễ loopback](os/05-atomic-replace-and-socket-teardown.md)
+17. [loopmq 02 — Event loop, group commit, watermark bền, long-poll, số đo và so với Redpanda](loopmq/02-event-loop-group-commit.md)
+18. [OS 06 — Bên trong event loop: epoll trong kernel, eventfd, timer, SIGPIPE, sanitizer](os/06-event-loop-internals.md)
 
 ## Theo thành phần
 
 | Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
 |---|---|---|---|
 | loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được) |
-| loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Đủ dùng làm bus cho sổ cái (OffsetFetch, offset bền, an toàn đa luồng); epoll: giai đoạn 4 |
+| loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Event loop (epoll/WSAPoll), group commit, watermark bền, long-poll; cùng bậc Redpanda trên tải bền đơn giản |
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [../exchange/docs/architecture.md](../exchange/docs/architecture.md) (tài liệu gốc) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được |
-| Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 5 bài |
+| Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 6 bài |
 
 ## Quy ước
 

@@ -56,12 +56,23 @@ struct ProduceResponse {
 // ============================================================
 //  FetchRequest / FetchResponse
 // ============================================================
+//  Version 1: [topic][partition i32][offset i64][max_records i32]
+//  Version 2: v1 + [max_wait_ms i32]  (long-poll)
+//
+//  Long-poll: if nothing at `offset` is readable yet, the broker PARKS the
+//  request (no thread blocks, it is an entry in a list + a timer) and answers
+//  as soon as a record becomes visible, or with zero records after
+//  max_wait_ms. Kafka's fetch.max.wait.ms. Without it a consumer must choose
+//  between hammering the broker with empty fetches and sleeping (latency).
+constexpr int16_t kFetchVersionLongPoll = 2;
+
 struct FetchRequest {
     RequestHeader header;
     TopicName topic;
     PartitionId partition = 0;
     Offset offset = 0;           // start reading from this offset
     int32_t max_records = 100;
+    int32_t max_wait_ms = 0;     // v2+: 0 = answer immediately (v1 behaviour)
 };
 
 struct FetchResponse {

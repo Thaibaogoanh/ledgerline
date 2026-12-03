@@ -11,8 +11,8 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 | 0 | Dựng monorepo, nhập `exchange/` và `loopmq/` giữ lịch sử | ✅ 2026-12-02 | `git log -- exchange/ loopmq/` |
 | 1 | loopdb storage engine: trang, WAL, khôi phục, snapshot, B+tree | ✅ 2026-12-02 | 15 test xanh; crash harness 200 lần kill, 0 vi phạm |
 | 2 | loopdb SQL: catalog, kiểu dữ liệu, parser, executor, giao thức PostgreSQL (psql + JDBC) | ✅ 2026-12-02 | 45 test Rust xanh; JDBC 23/23 check; 4.803 truy vấn khớp SQLite |
-| 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ✅ 2026-12-03 (Kafka/PostgreSQL: chờ CI) | Cùng `EventBusContract` + pipeline xanh trên loopmq và in-memory; job CI `ledger` chạy thêm Redpanda + PostgreSQL với `LEDGERLINE_REQUIRE` |
-| 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ⬜ | Benchmark trước/sau; so với Redpanda |
+| 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ✅ 2026-12-03 (Kafka/PostgreSQL chạy thật trên máy dev ở giai đoạn 4: 69/69) | Cùng `EventBusContract` + pipeline xanh trên loopmq và in-memory; job CI `ledger` chạy thêm Redpanda + PostgreSQL với `LEDGERLINE_REQUIRE` |
+| 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ✅ 2026-12-03 | 16 producer: ~1.400 → ~6.500 bản ghi bền/s; long-poll 1,2–1,4 ms thay 22–26 ms; cùng bậc Redpanda trên cùng tải ([loopmq 02](docs/loopmq/02-event-loop-group-commit.md)) |
 | 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | ⬜ | Bảng số liệu + sổ cái cân sau mọi lần kill |
 | + | (Tùy chọn) Trợ lý AI cho trader qua AgentGuard | ⬜ | Demo chặn PII, citation giả |
 
@@ -77,6 +77,22 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [ ] Nối với `exchange` đang chạy (`Main settle --bus kafka://localhost:9092`): cần Docker; giai đoạn 5
 - [ ] Gateway của exchange publish fire-and-forget → cần outbox phía engine: giai đoạn 5
 
+### Giai đoạn 4: event loop, group commit, long-poll ✅
+
+[loopmq 02](docs/loopmq/02-event-loop-group-commit.md), [OS 06](docs/os/06-event-loop-internals.md). `mq_tests` **26/26** trên MinGW/WSAPoll, g++/epoll, clang+TSan, clang+ASan+UBSan; Java **69/69** gồm Redpanda và PostgreSQL 17.
+
+- [x] Event loop 1 thread (epoll / WSAPoll / poll), non-blocking, mute kết nối khi đang xử lý, response đúng thứ tự, `ConnId` không tái dùng
+- [x] Thread lưu trữ: group commit cho Produce (320 request → 40 fsync), gom commit offset (180 commit → 60 lần ghi file)
+- [x] Watermark bền: consumer không thấy bản ghi trước fsync
+- [x] Fetch v2 long-poll, timer min-heap; client Java dùng long-poll, `close()` cắt ngang được
+- [x] `MSG_NOSIGNAL` (lỗi SIGPIPE tiềm ẩn từ giai đoạn 3), `SO_EXCLUSIVEADDRUSE` trên Windows, port 0
+- [x] Mutation: bỏ watermark / ACK trước fsync / bỏ `busy` / không đánh thức Fetch chờ → mỗi cái làm test đỏ
+- [x] TSan trong CI (`vm.mmap_rnd_bits=28`)
+- [x] Benchmark trước/sau 3 lần chạy ([số thô](loopmq/bench/phase4-windows.txt)); ablation `--group-commit off` cho thấy phần tăng là nhờ gom fsync, không phải nhờ epoll
+- [x] Phát hiện khi đo: mỗi Fetch mở lại file segment → ~13 ms trên Windows (nhiều khả năng antivirus quét file mới ghi); giữ handle đọc mở sẵn → long-poll 16 ms → 1,3 ms
+- [x] So với Redpanda v24.3.18, cùng client, cùng VM: 2.588–2.995 vs 1.830–2.160 bản ghi bền/s; p99 ACK 10–12 vs 22–31 ms; e2e p50 3,6–4,3 vs 3,0–3,3 ms ([số thô](loopmq/bench/phase4-vs-redpanda.txt)); đã ghi rõ giới hạn của phép so sánh
+- [ ] Nhiều partition và fsync song song; zero-copy `sendfile` cho Fetch
+
 ## Nhật ký
 
 | Ngày | Việc |
@@ -84,4 +100,5 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-03 | Giai đoạn 4: loopmq event loop + group commit + watermark + long-poll, bench, TSan CI, docs loopmq 02 và OS 06; lần đầu chạy test Kafka/PostgreSQL thật (Docker Desktop) |
 | 2026-12-03 | Giai đoạn 3: module `ledger/` (sổ cái kép JDBC, EventBus 3 adapter, settlement worker), sửa 2 lỗi + thêm OffsetFetch/broker cho loopmq, job CI `ledger`, docs ledger 01–02, loopmq 01, OS 05 |

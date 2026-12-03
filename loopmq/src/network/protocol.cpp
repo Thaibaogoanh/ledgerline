@@ -138,6 +138,9 @@ std::vector<uint8_t> SerializeFetchRequest(const FetchRequest& req) {
     BufPutI32(payload, req.partition);
     BufPutI64(payload, req.offset);
     BufPutI32(payload, req.max_records);
+    if (req.header.version >= kFetchVersionLongPoll) {
+        BufPutI32(payload, req.max_wait_ms);
+    }
     return FrameMessage(payload);
 }
 
@@ -280,6 +283,11 @@ bool DeserializeFetchRequest(const uint8_t* data, std::size_t len,
     out.offset = BufGetI64(data + pos); pos += 8;
     if (pos + 4 > len) return false;
     out.max_records = BufGetI32(data + pos); pos += 4;
+    out.max_wait_ms = 0;
+    if (out.header.version >= kFetchVersionLongPoll) {
+        if (pos + 4 > len) return false;
+        out.max_wait_ms = BufGetI32(data + pos); pos += 4;
+    }
     return true;
 }
 

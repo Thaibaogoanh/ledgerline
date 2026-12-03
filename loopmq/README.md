@@ -67,6 +67,13 @@ cmake --build build --target loopmq-broker
 
 It prints `loopmq-broker listening on HOST:PORT` once bound and runs until SIGINT/SIGTERM. Every acknowledged Produce is fsynced and every acknowledged CommitOffset is fsynced and atomically renamed, so `kill -9` loses nothing that was acknowledged. Consumers read their group's position back with the `OffsetFetch` request (api key 9). Protocol reference and design notes: [../docs/loopmq/01-integration-changes.md](../docs/loopmq/01-integration-changes.md).
 
+Since phase 4 the broker is one event-loop thread (epoll on Linux, WSAPoll on Windows) plus one storage thread doing **group commit**: one fsync acknowledges every Produce that arrived meanwhile. Consumers only see records below the durable watermark, and Fetch v2 long-polls (`max_wait_ms`). `--group-commit off` keeps the old fsync-per-request behaviour for comparison. Design, measurements and the Redpanda comparison: [../docs/loopmq/02-event-loop-group-commit.md](../docs/loopmq/02-event-loop-group-commit.md).
+
+```bash
+./build/loopmq-bench produce --port 9092 --conns 16 --requests 250   # durable records/s, ACK latency
+./build/loopmq-bench e2e --port 9092 --poll long                     # publish -> consumer latency
+```
+
 ## Running Tests
 
 The project includes a comprehensive suite of 12 unit tests (testing serialization, batching, WAL segments, etc.) with no external dependencies.

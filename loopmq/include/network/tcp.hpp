@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace mq {
@@ -57,39 +59,140 @@ class TcpClient {
 };
 
 // ============================================================
-//  TcpServer — listens for connections, dispatches to handler
+//  TcpServer — ONE thread, an event loop over non-blocking sockets
 // ============================================================
+//
+//  Phase 3 had one thread per connection, each blocked in recv(). This
+//  server has one thread that owns every socket:
+//
+//    loop:
+//      timeout = time until the earliest timer (long-poll deadlines)
+//      Poller::Wait(timeout)              epoll_wait / WSAPoll
+//      for each ready socket:
+//        listen socket  -> accept() until EAGAIN
+//        wake-up socket -> drain it (another thread Post()ed work)
+//        client socket  -> recv() into its buffer, cut out complete frames,
+//                          send() pending output
+//      run Post()ed tasks, run due timers
+//
+//  A handler does NOT have to answer immediately: it receives a ConnId and
+//  calls Respond(conn, bytes) later — after the storage thread has fsynced a
+//  Produce (group commit), or when data arrives for a parked long-poll
+//  Fetch. Nothing blocks the loop while waiting.
+//
+//  Ordering: each connection has at most ONE request in flight. While it is
+//  being served the connection is "muted" (read interest off), so further
+//  frames stay in the kernel buffer (TCP back-pressure). Responses therefore
+//  leave in request order, which clients rely on (Kafka does the same).
+//
+//  ConnIds are never reused (64-bit counter), unlike fd numbers: a late
+//  Respond() for a connection that closed meanwhile finds nothing and is
+//  dropped, it can never reach a new connection that got the same fd.
 
-/// Handler function: receives (payload, payload_len) and returns response bytes.
-using RequestHandler = std::function<std::vector<uint8_t>(const uint8_t*, std::size_t)>;
+using ConnId = uint64_t;
+using TimerId = uint64_t;
+
+/// Called on the loop thread with one complete request frame (payload without
+/// the 4-byte length). The handler must eventually call Respond(conn, ...)
+/// exactly once, on the loop thread (directly or via Post / a timer).
+using FrameHandler = std::function<void(ConnId conn, std::vector<uint8_t>&& payload)>;
+
+class Poller;
 
 class TcpServer {
   public:
-    TcpServer() = default;
+    TcpServer();
     ~TcpServer();
+    TcpServer(const TcpServer&) = delete;
+    TcpServer& operator=(const TcpServer&) = delete;
 
-    /// Start listening on host:port. handler is called for each request.
-    bool Start(const std::string& host, int port, RequestHandler handler);
+    /// Bind, listen and start the loop thread. Port 0 picks a free port
+    /// (see Port()).
+    bool Start(const std::string& host, int port, FrameHandler handler);
 
-    /// Stop listening and close all connections.
+    /// Stop the loop, close every connection. Responses not sent yet are
+    /// dropped (their clients see the connection close).
     void Stop();
 
     bool IsRunning() const { return running_.load(); }
 
+    /// Port actually bound (useful with port 0).
+    int Port() const { return bound_port_; }
+
+    // ---- loop thread only ----
+
+    /// Queue a framed response and un-mute the connection. No-op if the
+    /// connection is gone.
+    void Respond(ConnId conn, std::vector<uint8_t> framed);
+
+    /// Run fn on the loop thread after delay_ms. Returns an id for CancelTimer.
+    TimerId AddTimer(int delay_ms, std::function<void()> fn);
+    void CancelTimer(TimerId id);
+
+    // ---- any thread ----
+
+    /// Run fn on the loop thread soon (wakes the loop if it is waiting).
+    /// Dropped if the server is stopped.
+    void Post(std::function<void()> fn);
+
+    /// Name of the readiness API in use: "epoll", "WSAPoll" or "poll".
+    static const char* Backend();
+
+    struct Stats {
+        uint64_t accepted = 0;
+        uint64_t requests = 0;
+        uint64_t loop_iterations = 0;
+        uint64_t wakeups = 0;  // times another thread had to wake the loop
+    };
+    Stats GetStats() const;
+
   private:
-    void AcceptLoop();
-    void HandleClient(SocketHandle client_sock);
+    struct Conn;
+    struct Timer;
 
+    void Loop();
+    void AcceptAll();
+    void OnConnEvent(Conn& c, bool readable, bool writable, bool error);
+    void ReadAvailable(Conn& c);
+    void Dispatch(Conn& c);
+    void FlushOut(Conn& c);
+    void UpdateInterest(Conn& c);
+    void MarkClosing(Conn& c);
+    void ReapClosed();
+    void RunPosted();
+    void RunTimers();
+    int NextTimeoutMs() const;
+    void Wake();
+    void DrainWake();
+    void CloseAll();
+
+    std::unique_ptr<Poller> poller_;
     SocketHandle listen_sock_ = kInvalidSocket;
+    SocketHandle wake_read_ = kInvalidSocket;   // eventfd on Linux (read == write)
+    SocketHandle wake_write_ = kInvalidSocket;
+    int bound_port_ = 0;
     std::atomic<bool> running_{false};
-    std::thread accept_thread_;
-    RequestHandler handler_;
-    std::vector<std::thread> client_threads_;
+    std::thread loop_thread_;
+    FrameHandler handler_;
 
-    // Open client sockets, so Stop() can shutdown() them and wake threads
-    // blocked in recv(). Without this Stop() joins a thread that never ends.
-    std::mutex clients_mu_;
-    std::vector<SocketHandle> client_socks_;
+    // Loop-thread state.
+    std::unordered_map<ConnId, std::unique_ptr<Conn>> conns_;
+    std::unordered_map<SocketHandle, ConnId> by_sock_;
+    std::vector<ConnId> closing_;
+    ConnId next_conn_id_ = 0;
+    std::vector<Timer> timer_heap_;
+    std::unordered_map<TimerId, std::function<void()>> timer_fns_;
+    TimerId next_timer_id_ = 0;
+
+    // Cross-thread queue.
+    std::mutex post_mu_;
+    std::vector<std::function<void()>> posted_;
+    std::atomic<bool> wake_pending_{false};
+
+    std::atomic<uint64_t> stat_accepted_{0};
+    std::atomic<uint64_t> stat_requests_{0};
+    std::atomic<uint64_t> stat_iterations_{0};
+    std::atomic<uint64_t> stat_wakeups_{0};
 };
 
 }  // namespace mq

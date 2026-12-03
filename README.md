@@ -29,7 +29,7 @@ Mục tiêu kỹ thuật cuối cùng: **giết database hoặc message queue gi
 | loopdb — SQL + server | Parser Pratt, planner chọn index, nested loop join, GROUP BY, ràng buộc, giao dịch kiểu PostgreSQL; server giao thức PostgreSQL v3 | 45 test Rust; **JDBC thật 23/23**; **4.803 truy vấn khớp SQLite** |
 | loopmq | WAL segment, giao thức nhị phân + CRC, **event loop một thread (epoll/WSAPoll)**, **group commit**, watermark bền, **long-poll Fetch**, offset consumer bền, chương trình `loopmq-broker` + `loopmq-bench` | 26 test, CI Linux/Windows + ASan/UBSan + **TSan**; **kill -9 broker: 0 bản ghi ACK mất**; 16 producer: **~1.400 → ~6.500 bản ghi bền/s**; publish→consumer **22–26 ms → 1,3 ms**; so với Redpanda cùng tải: 2.600–3.000 vs 1.800–2.200/s |
 | ledger | Sổ cái kép qua JDBC (chạy cả loopdb và PostgreSQL), cổng `EventBus` 3 adapter (loopmq tự viết client, Kafka/Redpanda, in-memory), settlement worker effectively-once, tự phục hồi | 70 test xanh trên loopdb, **PostgreSQL 17**, loopmq và **Redpanda**; **chaos: kill -9 ngẫu nhiên loopdb + loopmq + worker ~20 lần trong lúc settle 4.300 lệnh → sổ cái khớp tới từng đơn vị**; **kill -9 loopdb giữa 300 lần ghi: đủ 300, không trùng**; crash giữa DB và offset commit: giao lại, áp dụng 1 lần |
-| exchange | Matching engine Disruptor, gateway Quarkus, back-office Spring, Aeron, Redpanda | Mã nguồn gốc của dự án Stock_demo |
+| exchange | Matching engine Disruptor, gateway Quarkus, back-office Spring, Aeron, Redpanda | Mã nguồn gốc của dự án Stock_demo; Ledgerline thêm **outbox bền** cho gateway (trước đó: queue RAM + fire-and-forget, mất kết quả khi crash hoặc Kafka chết) |
 
 Chi tiết từng giai đoạn và test list: [ROADMAP.md](ROADMAP.md).
 

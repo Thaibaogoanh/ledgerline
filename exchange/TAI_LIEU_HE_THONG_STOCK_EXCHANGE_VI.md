@@ -1150,7 +1150,7 @@ Khi bật:
 
 ```properties
 gateway.kafka.bootstrap-servers=localhost:9092
-gateway.kafka.queue-capacity=65536
+gateway.kafka.outbox-dir=data/outbox
 ```
 
 ### 20.1 Tại sao bất đồng bộ
@@ -1161,12 +1161,14 @@ Matching request thread không gọi Kafka trực tiếp.
 OrderResult
     |
     v
-ArrayBlockingQueue
+FileOutbox.append (ghi file, chưa fsync)      <- request thread, không chạm mạng
     |
-background thread
+outbox-relay thread: sync() -> send batch -> chờ đủ ACK -> dời cursor
     |
 Kafka producer
 ```
+
+Trước giai đoạn 5 của Ledgerline, đây là `ArrayBlockingQueue` trong bộ nhớ + `send` fire-and-forget: queue đầy thì bỏ kết quả, crash thì mất cả queue. Nay mọi kết quả nằm trong file trước khi `publish` trả về; xem [docs/exchange/01-outbox.md](../docs/exchange/01-outbox.md).
 
 Producer config:
 
@@ -1192,11 +1194,13 @@ key: symbol
 value: Execution JSON
 ```
 
-Nếu queue đầy:
+Nếu Kafka chết: kết quả dồn trong outbox (không mất), relay thử lại với backoff 0,1 → 5 s.
+
+Nếu ghi outbox lỗi (đĩa đầy):
 
 - Request matching vẫn hoàn thành.
 - Counter `rejectedPublishes` tăng.
-- Gateway ghi error log.
+- Gateway ghi error log; cần replay từ journal.
 
 Thiết kế mục tiêu là replay từ Aeron Archive, nhưng Archive chưa được nối. Trong
 trạng thái hiện tại, queue overflow có thể làm mất downstream event.

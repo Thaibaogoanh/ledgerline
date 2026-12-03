@@ -195,6 +195,15 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
           mvn -B -ntp test
+      - name: Exchange gateway tests, outbox against Redpanda included
+        # *IT classes are not in surefire's default includes; name it explicitly.
+        working-directory: exchange
+        env:
+          LEDGERLINE_KAFKA_BOOTSTRAP: 127.0.0.1:19092
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mvn -B -ntp -pl gateway-quarkus -am test \
+            -Dtest='*Test,OutboxKafkaIT' -Dsurefire.failIfNoSpecifiedTests=false
       - name: Benchmark, informational only (shared runners are noisy; never a gate)
         working-directory: ledger
         run: |

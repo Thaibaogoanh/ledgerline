@@ -49,8 +49,8 @@ public class ApiKeyFilter implements ContainerRequestFilter {
     String apiKey;
 
     @Inject
-    @ConfigProperty(name = "gateway.auth.jwt-public-key", defaultValue = "")
-    String jwtPublicKeyBase64;
+    @ConfigProperty(name = "gateway.auth.jwt-public-key")
+    Optional<String> jwtPublicKey;   // SmallRye treats "" as missing: a plain String fails to inject
 
     private volatile PublicKey cachedPublicKey;
 
@@ -114,7 +114,8 @@ public class ApiKeyFilter implements ContainerRequestFilter {
         if (cachedPublicKey != null) {
             return cachedPublicKey;
         }
-        if (jwtPublicKeyBase64 == null || jwtPublicKeyBase64.isBlank()) {
+        String jwtPublicKeyBase64 = jwtPublicKey.orElse("");
+        if (jwtPublicKeyBase64.isBlank()) {
             return null;
         }
         try {

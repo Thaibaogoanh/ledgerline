@@ -9,3 +9,6 @@ node_modules/
 
 # Python bytecode
 __pycache__/
+
+# exchange gateway outbox (runtime data)
+**/data/outbox/

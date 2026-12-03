@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>dev.ledgerline</groupId>
+  <artifactId>ledger</artifactId>
+  <version>0.3.0</version>
+  <name>ledgerline ledger</name>
+  <description>
+    Double-entry ledger over plain JDBC (runs on loopdb and PostgreSQL) and an
+    EventBus port with loopmq, Kafka/Redpanda and in-memory adapters.
+  </description>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <pgjdbc.version>42.7.7</pgjdbc.version>
+    <kafka.version>4.0.0</kafka.version>
+    <junit.version>5.12.2</junit.version>
+  </properties>
+
+  <dependencies>
+    <!-- The official PostgreSQL driver: loopdb speaks protocol v3, so no custom driver. -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <version>${pgjdbc.version}</version>
+    </dependency>
+    <!-- Only the Kafka adapter uses it; loopmq has a hand-written client. -->
+    <dependency>
+      <groupId>org.apache.kafka</groupId>
+      <artifactId>kafka-clients</artifactId>
+      <version>${kafka.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+        <configuration>
+          <compilerArgs>
+            <arg>-Xlint:all</arg>
+            <arg>-Werror</arg>
+          </compilerArgs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.2</version>
+        <configuration>
+          <trimStackTrace>false</trimStackTrace>
+          <!--
+            Surefire runs tests with -ea for EVERY package. pgjdbc 42.7.7 has an
+            internal `assert false` in BatchResultHandler.isAutoCommit that fires
+            when the socket dies in the middle of executeBatch (our kill -9
+            test), turning the normal SQLException 08006 into an AssertionError
+            that no JDBC caller expects. Production JVMs run without -ea, so the
+            test JVM keeps assertions for our code and disables them for the
+            driver, matching what production sees.
+          -->
+          <argLine>-da:org.postgresql...</argLine>
+          <systemPropertyVariables>
+            <!-- Quiet kafka-clients when no SLF4J provider is on the classpath. -->
+            <slf4j.internal.verbosity>WARN</slf4j.internal.verbosity>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>

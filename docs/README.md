@@ -18,15 +18,20 @@ Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì g�
 10. [OS 03 — epoll, io_uring, IOCP](os/03-epoll-and-io-models.md)
 11. [loopdb 08 — Giao thức PostgreSQL, server, socket trong kernel](loopdb/08-pg-wire-protocol.md)
 12. [OS 04 — Process, thread, bộ nhớ ảo, kill](os/04-processes-threads-memory.md)
+13. [ledger 01 — Sổ cái kép, cổng EventBus, luồng settlement](ledger/01-overview-and-flows.md)
+14. [ledger 02 — At-most-once, at-least-once, effectively once](ledger/02-delivery-semantics.md)
+15. [loopmq 01 — Thay đổi để làm bus thật: OffsetFetch, data race, offset bền](loopmq/01-integration-changes.md)
+16. [OS 05 — Thay file nguyên tử, đóng socket, độ trễ loopback](os/05-atomic-replace-and-socket-teardown.md)
 
 ## Theo thành phần
 
 | Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
 |---|---|---|---|
 | loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được) |
-| loopmq — message queue | C++ | [../loopmq/docs/00-overview.md](../loopmq/docs/00-overview.md) (tài liệu gốc của dự án) | Đã sửa 3 lỗi độ bền; nâng cấp epoll: giai đoạn 4 |
-| exchange — sàn giao dịch | Java | [../exchange/docs/architecture.md](../exchange/docs/architecture.md) (tài liệu gốc) | Tích hợp loopdb/loopmq: giai đoạn 3 |
-| Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 4 bài |
+| loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Đủ dùng làm bus cho sổ cái (OffsetFetch, offset bền, an toàn đa luồng); epoll: giai đoạn 4 |
+| ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
+| exchange — sàn giao dịch | Java | [../exchange/docs/architecture.md](../exchange/docs/architecture.md) (tài liệu gốc) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được |
+| Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 5 bài |
 
 ## Quy ước
 

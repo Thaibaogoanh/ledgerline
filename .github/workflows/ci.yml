@@ -115,3 +115,80 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: loopmq/build
         run: .\Debug\mq_tests.exe
+
+  ledger:
+    # Phase 3 proof: the same ledger tests on loopdb AND PostgreSQL, the same
+    # EventBus contract and settlement pipeline on loopmq AND Redpanda.
+    # LEDGERLINE_REQUIRE turns "infrastructure missing -> test skipped" into a
+    # failure, so a broken service can never make this job green by skipping.
+    name: ledger / loopdb + postgres + loopmq + redpanda
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        # postgres:17-alpine (same major as exchange/compose.yml), pinned by digest
+        image: postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          # Throwaway CI container reachable only from this job: trust auth
+          # instead of inventing a password that would then sit in the repo.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      LEDGERLINE_REQUIRE: loopdb,loopmq,kafka,postgres
+      KAFKA_BOOTSTRAP: 127.0.0.1:19092
+      LEDGER_PG_URL: jdbc:postgresql://127.0.0.1:5432/postgres
+      LEDGER_PG_USER: postgres
+      # redpandadata/redpanda:v24.3.18 (same as exchange/compose.yml), pinned by digest
+      REDPANDA_IMAGE: redpandadata/redpanda@sha256:5c6bdbaf30c97de1ebc2ad417b7d02e0bdb5bf88e243bd3079d74bfde9c7754f
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Start Redpanda
+        # Service containers cannot take a command line, so plain docker run.
+        run: |
+          docker run -d --name redpanda -p 19092:19092 "$REDPANDA_IMAGE" \
+            redpanda start --overprovisioned --smp 1 --memory 1G --reserve-memory 0M \
+            --node-id 0 --check=false \
+            --kafka-addr PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:19092 \
+            --advertise-kafka-addr PLAINTEXT://redpanda:29092,OUTSIDE://127.0.0.1:19092
+      - name: Build loopdb-server
+        working-directory: loopdb
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo build --release --bin loopdb-server
+      - name: Build loopmq-broker
+        working-directory: loopmq
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel --target loopmq-broker
+      - name: Wait for Redpanda
+        run: |
+          for i in $(seq 60); do
+            docker exec redpanda rpk cluster health 2>/dev/null | grep -q 'Healthy:.*true' && exit 0
+            sleep 2
+          done
+          docker logs redpanda; exit 1
+      - name: Tests (all adapters, both databases)
+        working-directory: ledger
+        env:
+          LOOPDB_SERVER: ${{ github.workspace }}/loopdb/target/release/loopdb-server
+          LOOPMQ_BROKER: ${{ github.workspace }}/loopmq/build/loopmq-broker
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mvn -B -ntp test
+      - name: End-to-end simulation, loopmq then Redpanda as the bus (loopdb as the database)
+        working-directory: ledger
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mvn -B -ntp -q dependency:build-classpath -Dmdep.outputFile=cp.txt -Dmdep.includeScope=runtime
+          ../loopdb/target/release/loopdb-server --data "$RUNNER_TEMP/sim.db" --listen 127.0.0.1:5433 &
+          ../loopmq/build/loopmq-broker --data "$RUNNER_TEMP/mq" --port 9092 &
+          sleep 1
+          CP="target/classes:$(cat cp.txt)"
+          for BUS in loopmq://127.0.0.1:9092 kafka://127.0.0.1:19092; do
+            "$JAVA_HOME/bin/java" -cp "$CP" dev.ledgerline.Main simulate --bus "$BUS" --db jdbc:postgresql://127.0.0.1:5433/ledger --trades 2000
+          done

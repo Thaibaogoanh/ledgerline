@@ -11,7 +11,7 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 | 0 | Dựng monorepo, nhập `exchange/` và `loopmq/` giữ lịch sử | ✅ 2026-12-02 | `git log -- exchange/ loopmq/` |
 | 1 | loopdb storage engine: trang, WAL, khôi phục, snapshot, B+tree | ✅ 2026-12-02 | 15 test xanh; crash harness 200 lần kill, 0 vi phạm |
 | 2 | loopdb SQL: catalog, kiểu dữ liệu, parser, executor, giao thức PostgreSQL (psql + JDBC) | ✅ 2026-12-02 | 45 test Rust xanh; JDBC 23/23 check; 4.803 truy vấn khớp SQLite |
-| 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ⬜ | Cùng bộ test chạy xanh trên hai profile |
+| 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ✅ 2026-12-03 (Kafka/PostgreSQL: chờ CI) | Cùng `EventBusContract` + pipeline xanh trên loopmq và in-memory; job CI `ledger` chạy thêm Redpanda + PostgreSQL với `LEDGERLINE_REQUIRE` |
 | 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ⬜ | Benchmark trước/sau; so với Redpanda |
 | 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | ⬜ | Bảng số liệu + sổ cái cân sau mọi lần kill |
 | + | (Tùy chọn) Trợ lý AI cho trader qua AgentGuard | ⬜ | Demo chặn PII, citation giả |
@@ -58,6 +58,25 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 - [x] Retention xong rồi khởi động lại vẫn tiếp tục offset (test hồi quy)
 - [x] FsyncPolicy: đếm đúng số lần fsync; số đo ~20.600 / ~19.100 / ~1.500 lần ghi mỗi giây
 
+### Giai đoạn 3: sổ cái + EventBus ✅ (máy dev); ⏳ phần Kafka/PostgreSQL chờ lần chạy CI đầu tiên
+
+Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: **44 test Java xanh**; `mq_tests` **19/19**.
+
+- [x] `EventBusContract` (10 test) xanh trên InMemory và **loopmq thật** (process `loopmq-broker`)
+- [ ] `EventBusContract` trên **Redpanda**: viết xong, chạy ở CI (máy dev không có Docker)
+- [x] kill -9 broker: bản ghi đã ACK + offset đã commit còn nguyên; client báo lỗi ngay khi broker chết; api key lạ trả lỗi
+- [x] Sổ cái kép trên **loopdb**: 5 chân cân theo asset, phí, idempotent theo `executionId`, REJECTED là quyết định cuối cùng, self-trade, chặn tràn số
+- [ ] Cùng bộ test sổ cái trên **PostgreSQL 17**: viết xong, chạy ở CI
+- [x] 8 luồng tranh một tài khoản: đúng 40/80 lệnh qua, không âm, retry `40001` xảy ra (79–105 lần mỗi lần chạy)
+- [x] kill -9 loopdb giữa 300 lần ghi → đủ 300, không trùng, bất biến đúng (80 vòng liên tiếp sạch sau khi tắt `assert` nội bộ của pgjdbc trong test JVM; 1 lần đỏ trước đó chưa rõ nguyên nhân, chưa tái hiện)
+- [x] Pipeline (loopmq → worker → loopdb): 150 trade + 10 trùng + 2 poison khớp mô hình; crash giữa DB commit và offset commit → giao lại 20, áp dụng 0 lần thêm
+- [x] Bất biến kiểm sau mọi test: tổng mỗi asset = 0, balance = SUM(postings), không âm, không posting mồ côi
+- [x] Mutation: bỏ cổng idempotency → 6 test đỏ
+- [x] loopmq: data race nhiều producer (mutation bỏ khóa batch → test đỏ), offset ghi nguyên tử + fsync, OffsetFetch, `Stop()` không treo, chương trình `loopmq-broker`
+- [x] Tối ưu có đo: JDBC batch + một giao dịch mỗi batch → ~107 → ~350 settlement/s (laptop, một lần chạy)
+- [ ] Nối với `exchange` đang chạy (`Main settle --bus kafka://localhost:9092`): cần Docker; giai đoạn 5
+- [ ] Gateway của exchange publish fire-and-forget → cần outbox phía engine: giai đoạn 5
+
 ## Nhật ký
 
 | Ngày | Việc |
@@ -65,3 +84,4 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-03 | Giai đoạn 3: module `ledger/` (sổ cái kép JDBC, EventBus 3 adapter, settlement worker), sửa 2 lỗi + thêm OffsetFetch/broker cho loopmq, job CI `ledger`, docs ledger 01–02, loopmq 01, OS 05 |

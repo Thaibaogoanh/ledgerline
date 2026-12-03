@@ -1,5 +1,7 @@
 package dev.ledgerline.settlement;
 
+import dev.ledgerline.ledger.LedgerException;
+import dev.ledgerline.bus.BusException;
 import dev.ledgerline.bus.BusConsumer;
 import dev.ledgerline.bus.BusRecord;
 import dev.ledgerline.bus.EventBus;
@@ -39,6 +41,8 @@ public final class SettlementWorker implements AutoCloseable {
         public long rejected;
         public long poison;
         public long batches;
+        /** Times the worker lost the bus or the database and started over. */
+        public long recoveries;
 
         public long total() {
             return applied + duplicates + rejected + poison;
@@ -47,7 +51,7 @@ public final class SettlementWorker implements AutoCloseable {
         @Override
         public String toString() {
             return "applied=" + applied + " duplicates=" + duplicates + " rejected=" + rejected
-                    + " poison=" + poison + " batches=" + batches;
+                    + " poison=" + poison + " batches=" + batches + " recoveries=" + recoveries;
         }
     }
 
@@ -57,7 +61,10 @@ public final class SettlementWorker implements AutoCloseable {
         void run(List<BusRecord> batch);
     }
 
-    private final BusConsumer consumer;
+    private final EventBus bus;
+    private final String group;
+    private final String topic;
+    private BusConsumer consumer;  // null while recovering from a failure
     private final Ledger ledger;
     private final int batchSize;
     private final Stats stats = new Stats();
@@ -66,7 +73,11 @@ public final class SettlementWorker implements AutoCloseable {
     private boolean transactionPerBatch = true;
 
     public SettlementWorker(EventBus bus, Ledger ledger, String group, String topic, int batchSize) {
-        this.consumer = bus.subscribe(group, topic);
+        this.bus = bus;
+        this.group = group;
+        this.topic = topic;
+        // Subscribed lazily (first runOnce / position): a worker process can
+        // start while the broker is down and simply wait for it.
         this.ledger = ledger;
         this.batchSize = batchSize;
     }
@@ -89,6 +100,9 @@ public final class SettlementWorker implements AutoCloseable {
 
     /** Processes at most one batch. Returns how many records it handled. */
     public int runOnce(Duration pollTimeout) {
+        if (consumer == null) {
+            consumer = bus.subscribe(group, topic);  // resumes at the committed offset
+        }
         List<BusRecord> batch = consumer.poll(pollTimeout, batchSize);
         if (batch.isEmpty()) {
             return 0;
@@ -155,6 +169,55 @@ public final class SettlementWorker implements AutoCloseable {
         }
     }
 
+    /**
+     * Runs until {@link #stop()} and survives the bus or the database going
+     * away (broker restart, DB restart, network cut). On a failure it drops
+     * the consumer and subscribes again, which restarts from the group's
+     * COMMITTED offset: whatever the failed batch did or did not commit in the
+     * database, its records come again and the idempotency gate sorts out
+     * which ones were already applied. Backoff 100 ms doubling to 2 s.
+     *
+     * <p>The interesting case is the ambiguous commit: the DB connection dies
+     * after COMMIT was sent but before the answer arrived. The worker cannot
+     * know whether the batch is in the ledger. It does not need to: replaying
+     * it is safe either way.
+     */
+    public void runResilient(Duration pollTimeout) {
+        long backoffMs = 100;
+        while (running) {
+            try {
+                runOnce(pollTimeout);
+                backoffMs = 100;
+            } catch (BusException | LedgerException e) {
+                stats.recoveries++;
+                System.err.println("settlement: " + e.getClass().getSimpleName() + ": " + e.getMessage()
+                        + " -> resubscribing in " + backoffMs + " ms");
+                dropConsumer();
+                sleep(backoffMs);
+                backoffMs = Math.min(backoffMs * 2, 2_000);
+            }
+        }
+    }
+
+    private void dropConsumer() {
+        if (consumer != null) {
+            try {
+                consumer.close();
+            } catch (RuntimeException ignored) {
+                // the connection is already broken; nothing to release cleanly
+            }
+            consumer = null;
+        }
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     public void stop() {
         running = false;
     }
@@ -164,11 +227,14 @@ public final class SettlementWorker implements AutoCloseable {
     }
 
     public long position() {
+        if (consumer == null) {
+            consumer = bus.subscribe(group, topic);
+        }
         return consumer.position();
     }
 
     @Override
     public void close() {
-        consumer.close();
+        dropConsumer();
     }
 }

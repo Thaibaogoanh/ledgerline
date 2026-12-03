@@ -63,6 +63,27 @@ public final class ServerProcess implements AutoCloseable {
                 "loopmq-broker listening on", port).start();
     }
 
+    /**
+     * A JVM running {@code mainClass} with this test's classpath (e.g. the
+     * settlement worker as its own process, so chaos tests can kill -9 it).
+     */
+    public static ServerProcess java(String name, String readyMarker, String mainClass, String... args) {
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String cp = System.getProperty("java.class.path");
+        return new ServerProcess(name, p -> {
+            List<String> cmd = new ArrayList<>(List.of(javaBin, "-cp", cp, mainClass));
+            cmd.addAll(List.of(args));
+            return cmd;
+        }, readyMarker, freePort()).start();
+    }
+
+    /** Every output line so far that contains {@code needle}. */
+    public List<String> outputLines(String needle) {
+        synchronized (output) {
+            return output.stream().filter(l -> l.contains(needle)).toList();
+        }
+    }
+
     public int port() {
         return port;
     }
@@ -84,6 +105,17 @@ public final class ServerProcess implements AutoCloseable {
     /** Kill, then start again on the same data and port (crash recovery). */
     public ServerProcess restart() {
         kill();
+        return start();
+    }
+
+    /** Kill, stay down for {@code downtime}, start again (chaos testing). */
+    public ServerProcess restart(java.time.Duration downtime) {
+        kill();
+        try {
+            Thread.sleep(downtime.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         return start();
     }
 

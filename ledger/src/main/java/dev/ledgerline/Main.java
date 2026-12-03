@@ -58,7 +58,20 @@ public final class Main {
                     Integer.parseInt(o.get("batch")));
             Runtime.getRuntime().addShutdownHook(new Thread(w::stop));
             System.out.println("settling " + o.get("topic") + " from " + bus.name() + " into " + o.get("db"));
-            w.run(Duration.ofMillis(500));
+            Thread progress = new Thread(() -> {
+                while (true) {
+                    try {
+                        Thread.sleep(2_000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    // Racy read of plain counters: fine for a progress line.
+                    System.out.println("stats " + w.stats());
+                }
+            }, "settle-progress");
+            progress.setDaemon(true);
+            progress.start();
+            w.runResilient(Duration.ofMillis(500));
             System.out.println(w.stats());
         }
     }

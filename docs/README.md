@@ -24,6 +24,7 @@ Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì g�
 16. [OS 05 — Thay file nguyên tử, đóng socket, độ trễ loopback](os/05-atomic-replace-and-socket-teardown.md)
 17. [loopmq 02 — Event loop, group commit, watermark bền, long-poll, số đo và so với Redpanda](loopmq/02-event-loop-group-commit.md)
 18. [OS 06 — Bên trong event loop: epoll trong kernel, eventfd, timer, SIGPIPE, sanitizer](os/06-event-loop-internals.md)
+19. [ledger 03 — Chaos test: kill -9 database, broker và worker trong lúc settle](ledger/03-chaos-testing.md)
 
 ## Theo thành phần
 

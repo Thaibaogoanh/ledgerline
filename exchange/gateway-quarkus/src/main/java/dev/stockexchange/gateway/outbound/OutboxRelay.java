@@ -30,6 +30,7 @@ public final class OutboxRelay {
     private final int batchSize;
     private long published;
     private long failures;
+    private volatile Throwable lastError;
 
     public OutboxRelay(FileOutbox outbox, Sender sender, int batchSize) {
         this.outbox = outbox;
@@ -52,9 +53,11 @@ public final class OutboxRelay {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             failures++;
+            lastError = e;
             return -1;
         } catch (Exception e) {
             failures++;
+            lastError = e;
             return -1;
         }
         outbox.markPublished(batch.get(batch.size() - 1).seq() + 1);
@@ -68,5 +71,10 @@ public final class OutboxRelay {
 
     public long failures() {
         return failures;
+    }
+
+    /** Why the last failed round failed (null if none failed yet): for the operator's log. */
+    public Throwable lastError() {
+        return lastError;
     }
 }

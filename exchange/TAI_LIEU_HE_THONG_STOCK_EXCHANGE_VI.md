@@ -1151,6 +1151,8 @@ Khi bật:
 ```properties
 gateway.kafka.bootstrap-servers=localhost:9092
 gateway.kafka.outbox-dir=data/outbox
+gateway.kafka.executions-topic=trading-executions        # mặc định
+gateway.kafka.order-results-topic=trading-order-results  # mặc định
 ```
 
 ### 20.1 Tại sao bất đồng bộ

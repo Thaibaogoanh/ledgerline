@@ -204,6 +204,17 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_21_X64"
           mvn -B -ntp -pl gateway-quarkus -am test \
             -Dtest='*Test,OutboxKafkaIT' -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Live demo, exchange gateway -> outbox -> Redpanda -> ledger -> loopdb
+        # Gateway killed with kill -9 while Kafka is unreachable, restarted on the
+        # same outbox; the script fails unless every execution is settled once.
+        env:
+          LOOPDB_SERVER: ${{ github.workspace }}/loopdb/target/release/loopdb-server
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          (cd exchange && mvn -B -ntp -q -pl gateway-quarkus -am package -DskipTests)
+          (cd ledger && mvn -B -ntp -q compile)
+          bash scripts/demo-live.sh
       - name: Benchmark, informational only (shared runners are noisy; never a gate)
         working-directory: ledger
         run: |

@@ -55,6 +55,14 @@
             <groupId>org.apache.kafka</groupId>
             <artifactId>kafka-clients</artifactId>
         </dependency>
+        <!-- compression.type=lz4 needs it at runtime. The Quarkus BOM excludes
+             org.lz4:lz4-java from kafka-clients (CVE in 1.8.0) and manages this
+             maintained fork instead; without it every send fails with
+             ClassNotFoundException: net.jpountz.lz4.LZ4Factory. -->
+        <dependency>
+            <groupId>at.yawk.lz4</groupId>
+            <artifactId>lz4-java</artifactId>
+        </dependency>
         <!-- JWT token validation -->
         <dependency>
             <groupId>io.jsonwebtoken</groupId>

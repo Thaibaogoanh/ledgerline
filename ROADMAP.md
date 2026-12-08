@@ -13,7 +13,7 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 | 2 | loopdb SQL: catalog, kiểu dữ liệu, parser, executor, giao thức PostgreSQL (psql + JDBC) | ✅ 2026-12-02 | 45 test Rust xanh; JDBC 23/23 check; 4.803 truy vấn khớp SQLite |
 | 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ✅ 2026-12-03 (Kafka/PostgreSQL chạy thật trên máy dev ở giai đoạn 4: 69/69) | Cùng `EventBusContract` + pipeline xanh trên loopmq và in-memory; job CI `ledger` chạy thêm Redpanda + PostgreSQL với `LEDGERLINE_REQUIRE` |
 | 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ✅ 2026-12-03 | 16 producer: ~1.400 → ~6.500 bản ghi bền/s; long-poll 1,2–1,4 ms thay 22–26 ms; cùng bậc Redpanda trên cùng tải ([loopmq 02](docs/loopmq/02-event-loop-group-commit.md)) |
-| 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | 🔄 chaos ✅ outbox ✅ | Bảng số liệu + sổ cái cân sau mọi lần kill |
+| 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | 🔄 chaos ✅ outbox ✅ demo sống ✅ | Bảng số liệu + sổ cái cân sau mọi lần kill |
 | + | (Tùy chọn) Trợ lý AI cho trader qua AgentGuard | ⬜ | Demo chặn PII, citation giả |
 
 ## Test list
@@ -102,7 +102,9 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Outbox phía exchange ([exchange 01](docs/exchange/01-outbox.md)): thay queue RAM + `send` fire-and-forget bằng log file (CRC, cắt đuôi rách) + cursor bền + relay một thread chờ đủ ACK; at-least-once, ledger loại trùng. 7 unit test + `OutboxKafkaIT` với Redpanda thật (sinh 300 kết quả lúc broker chết → khởi động lại → 300/300 trên topic, đúng thứ tự); 2 mutation bị bắt
 - [x] Lỗi tìm ra nhờ IT: `send()` chặn `max.block.ms` cho **từng** bản ghi khi broker chết (205 s → 5 s sau khi bỏ batch ở future thất bại đầu tiên)
 - [x] Test gateway vào CI; sửa `OrderResourceTest` đỏ sẵn từ khi import (`jwt-public-key=""` không inject được vào `String`)
-- [ ] Nối `Main settle` vào exchange đang chạy (demo end-to-end)
+- [x] Demo sống ([scripts/demo-live.sh](scripts/demo-live.sh), [exchange 01 §8](docs/exchange/01-outbox.md#8-chạy-thật-exchange--outbox--redpanda--ledger--loopdb)): gateway thật đặt lệnh qua REST khi Kafka chết → kill -9 → gateway #2 trên cùng outbox → 40/40 execution vào ledger đúng một lần, bất biến đúng; chạy trong CI. Thêm `Main fund` / `Main report`
+- [x] Lỗi có sẵn #1, tìm ra nhờ demo: thiếu lz4 (Quarkus BOM loại `org.lz4`), nên **mọi** `send` của gateway prod thất bại, trước đây chỉ để lại một dòng log. Sửa: dependency `at.yawk.lz4`; relay log nguyên nhân gốc; IT dùng đúng cấu hình producer production (đã kiểm: gỡ lz4 thì IT đỏ)
+- [x] Lỗi có sẵn #2: engine đếm `executionId` từ 1 sau mỗi lần khởi động, nên ledger bỏ giao dịch mới như `DUPLICATE`. Sửa: `executionIdBase` = thời điểm khởi động × 10⁶; test `executionIdsStartAfterTheGivenBase…`
 - [ ] Design doc một trang cho người đọc CV; demo
 - [ ] loopdb: group commit, fuzz parser, `psql` thật, SCRAM/TLS
 
@@ -113,6 +115,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-08 | Giai đoạn 5 (phần 3): demo sống exchange → ledger trong CI; sửa lz4 thiếu và executionId lặp sau restart |
 | 2026-12-03 | Giai đoạn 5 (phần 2): outbox gateway exchange, IT với Redpanda, test gateway vào CI, docs exchange 01 |
 | 2026-12-03 | Giai đoạn 5 (phần 1): chaos test kill -9 ba tiến trình, worker tự phục hồi, docs ledger 03 |
 | 2026-12-03 | Giai đoạn 4: loopmq event loop + group commit + watermark + long-poll, bench, TSan CI, docs loopmq 02 và OS 06; lần đầu chạy test Kafka/PostgreSQL thật (Docker Desktop) |

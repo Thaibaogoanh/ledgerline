@@ -17,6 +17,22 @@ class DeterministicMatchingEngineTest {
             new DeterministicMatchingEngine();
 
     @Test
+    void executionIdsStartAfterTheGivenBaseSoARestartedEngineNeverReusesThem() {
+        // Two engine lifetimes, the second started later with a larger base:
+        // the ledger deduplicates by execution id, so ids must not repeat.
+        var first = new DeterministicMatchingEngine(0);
+        first.submit(order(1, "s1", 20, Side.SELL, 10_000, 1));
+        long firstId = first.submit(order(2, "b1", 10, Side.BUY, 10_000, 1)).executions().get(0).executionId();
+
+        var restarted = new DeterministicMatchingEngine(5_000_000);
+        restarted.submit(order(1, "s1", 20, Side.SELL, 10_000, 1));
+        long secondId = restarted.submit(order(2, "b1", 10, Side.BUY, 10_000, 1)).executions().get(0).executionId();
+
+        assertThat(firstId).isEqualTo(1);
+        assertThat(secondId).isEqualTo(5_000_001);
+    }
+
+    @Test
     void matchesAtRestingPriceAndLeavesPartialIncomingQuantity() {
         var sell = engine.submit(order(1, "sell-1", 20, Side.SELL, 10_000, 4));
         var buy = engine.submit(order(2, "buy-1", 10, Side.BUY, 10_100, 10));

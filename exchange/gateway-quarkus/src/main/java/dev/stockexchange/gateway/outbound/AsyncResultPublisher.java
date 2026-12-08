@@ -51,8 +51,6 @@ public class AsyncResultPublisher {
     private static final Logger LOG =
             Logger.getLogger(AsyncResultPublisher.class);
 
-    static final String ORDER_RESULTS_TOPIC = "trading-order-results";
-    static final String EXECUTIONS_TOPIC = "trading-executions";
     private static final int BATCH = 500;
     private static final long COMPACT_BYTES = 64L << 20;
     private static final long ACK_TIMEOUT_MS = 30_000;
@@ -72,6 +70,14 @@ public class AsyncResultPublisher {
     @ConfigProperty(name = "gateway.kafka.outbox-dir")
     String outboxDir;
 
+    @Inject
+    @ConfigProperty(name = "gateway.kafka.order-results-topic", defaultValue = "trading-order-results")
+    String orderResultsTopic;
+
+    @Inject
+    @ConfigProperty(name = "gateway.kafka.executions-topic", defaultValue = "trading-executions")
+    String executionsTopic;
+
     private final AtomicBoolean running = new AtomicBoolean();
     private final LongAdder rejectedPublishes = new LongAdder();
     private FileOutbox outbox;
@@ -87,16 +93,7 @@ public class AsyncResultPublisher {
         if (outbox.pendingCount() > 0) {
             LOG.infof("Outbox recovered %d unpublished results, resending", outbox.pendingCount());
         }
-        Properties properties = new Properties();
-        properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
-        properties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
-        properties.put(ProducerConfig.ACKS_CONFIG, "all");
-        properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-        properties.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "lz4");
-        // Default 60 s: during an outage every relay round would block that long.
-        properties.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5_000);
-        producer = new KafkaProducer<>(properties);
+        producer = new KafkaProducer<>(producerProperties(bootstrapServers));
         relay = new OutboxRelay(outbox, kafkaSender(producer, ACK_TIMEOUT_MS), BATCH);
         running.set(true);
         worker = Thread.ofPlatform()
@@ -131,9 +128,9 @@ public class AsyncResultPublisher {
             return;
         }
         try {
-            outbox.append(ORDER_RESULTS_TOPIC, result.clientOrderId(), json(result));
+            outbox.append(orderResultsTopic, result.clientOrderId(), json(result));
             for (Execution execution : result.executions()) {
-                outbox.append(EXECUTIONS_TOPIC, execution.symbol(), json(execution));
+                outbox.append(executionsTopic, execution.symbol(), json(execution));
             }
         } catch (RuntimeException exception) {
             // Disk full or I/O error: the order itself is already decided by
@@ -172,12 +169,31 @@ public class AsyncResultPublisher {
             } else if (n == 0) {
                 LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));   // publish() unparks
             } else {
-                LOG.warnf("Kafka did not acknowledge the outbox batch; retrying in %d ms (%d pending)",
-                        backoffMs, outbox.pendingCount());
+                Throwable cause = relay.lastError();
+                LOG.warnf("Kafka did not acknowledge the outbox batch; retrying in %d ms (%d pending): %s",
+                        backoffMs, outbox.pendingCount(), cause == null ? "-" : rootCause(cause));
                 LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(backoffMs));
                 backoffMs = Math.min(backoffMs * 2, 5_000);
             }
         }
+    }
+
+    /**
+     * The production producer settings, shared with OutboxKafkaIT so the test
+     * exercises exactly this configuration (a test-only producer once hid a
+     * missing lz4 library).
+     */
+    static Properties producerProperties(String bootstrapServers) {
+        Properties properties = new Properties();
+        properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+        properties.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+        properties.put(ProducerConfig.ACKS_CONFIG, "all");
+        properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+        properties.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "lz4");
+        // Default 60 s: during an outage every relay round would block that long.
+        properties.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5_000);
+        return properties;
     }
 
     /**
@@ -201,6 +217,13 @@ public class AsyncResultPublisher {
                 ack.get(ackTimeoutMs, TimeUnit.MILLISECONDS);
             }
         };
+    }
+
+    private static String rootCause(Throwable t) {
+        while (t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+        return t.getClass().getSimpleName() + ": " + t.getMessage();
     }
 
     private String json(Object value) {

@@ -150,6 +150,60 @@ Phụ: khi đưa test gateway vào CI, `OrderResourceTest` (có sẵn từ khi i
 | **Outbox file + relay (ở đây)** | không với kill -9; cửa sổ ≤ 1 vòng relay khi mất điện | + 1 `write()` (µs) | đĩa local | at-least-once, consumer phải idempotent |
 | Journal engine (Aeron Archive) làm nguồn, bridge đọc journal | không | đã trả trong journal | Aeron | đích đến dài hạn; outbox file là bước tạm có thể thay |
 
+## 8. Chạy thật: exchange → outbox → Redpanda → ledger → loopdb
+
+[scripts/demo-live.sh](../../scripts/demo-live.sh) dựng toàn bộ chuỗi bằng **binary thật** (gateway Quarkus đã đóng gói, `Main settle`, `loopdb-server`) và đặt lệnh qua REST:
+
+```
+1. fund tài khoản 1–4 trong loopdb (idempotent: chạy lại không nạp thêm)
+2. gateway #1, Kafka KHÔNG tới được (127.0.0.1:1)
+     20 cặp lệnh bán/mua → 20 execution; kết quả dồn trong outbox (20 KB)
+3. kill -9 gateway #1
+4. worker ledger (Kafka thật, topic riêng cho lần chạy)
+5. gateway #2 trên CÙNG thư mục outbox, Kafka sống
+     "Outbox recovered 60 unpublished results" = 40 order result (20 bán + 20 mua) + 20 execution
+     thêm 20 cặp lệnh → tổng 40 execution
+6. chờ ledger: TRADE + REJECTED = 40, bất biến đúng → OK, ngược lại exit 1
+```
+
+Kết quả (laptop Windows, Redpanda trong Docker):
+
+```
+account             USD       ACME
+1              10006172        940
+2               9993828       1060
+3              10006192        940
+4               9993808       1060
+journal: TRADE=40 REJECTED=0
+invariants: OK
+OK: 40 executions from two gateway lifetimes (one killed while Kafka was down)
+    are in the ledger exactly once; invariants hold.
+```
+
+CI chạy script này trong job `ledger`. Lần chạy thật đầu tiên tìm ra **hai lỗi có sẵn** mà mọi unit test đều không thấy.
+
+### 8.1 Cầu nối Kafka của exchange chưa từng hoạt động ở profile prod
+
+Relay thất bại mãi với `ClassNotFoundException: net.jpountz.lz4.LZ4Factory`. Gateway đặt `compression.type=lz4`, `kafka-clients` khai báo `org.lz4:lz4-java` là dependency runtime, nhưng **Quarkus BOM 3.27 loại nó ra** (bản 1.8.0 có CVE) và thay bằng fork `at.yawk.lz4:lz4-java`. Bản fork chỉ được thêm tự động khi dùng extension `quarkus-kafka-client`, mà gateway lại gọi thẳng `kafka-clients`.
+
+Hệ quả với code cũ (fire-and-forget): **mọi** `send` thất bại, và chỉ để lại một dòng log `Unable to publish trading result`. Ở profile prod, chưa có kết quả nào tới được Kafka. Với outbox, lỗi này lộ ra ngay: kết quả nằm chờ, không mất, và log nói rõ nguyên nhân.
+
+Ba lớp sửa:
+
+1. Thêm `at.yawk.lz4:lz4-java` (version do BOM quản lý) vào `gateway-quarkus/pom.xml`.
+2. `OutboxRelay` giữ `lastError()`, và gateway in **nguyên nhân gốc** trong log cảnh báo. Bản đầu của relay nuốt exception, nên dòng "Kafka did not acknowledge" không nói được gì.
+3. `OutboxKafkaIT` dùng **chính** `AsyncResultPublisher.producerProperties(...)` thay vì tự dựng producer. IT cũ có producer riêng, không nén, nên xanh dù production hỏng. Đã kiểm chứng: gỡ dependency lz4 thì IT đỏ; trả lại thì xanh.
+
+Bài học: test tích hợp phải dùng **cấu hình production**, không phải một bản "tương tự" viết riêng cho test.
+
+### 8.2 Engine khởi động lại thì ledger bỏ giao dịch thật
+
+`DeterministicMatchingEngine` giữ trạng thái trong RAM và đếm `executionId` từ 1. Ledger loại trùng theo khóa `exec:<executionId>`. Sau khi gateway khởi động lại, execution mới mang id 1, 2, 3… trùng với id của giao dịch **khác** đã settle, nên ledger trả `DUPLICATE` và **bỏ giao dịch thật**. Idempotency key chỉ đúng khi khóa là duy nhất **vĩnh viễn**, không chỉ trong một đời process.
+
+Sửa: engine nhận `executionIdBase`. Gateway truyền `thời điểm khởi động (ms) × 1.000.000`: hai lần khởi động cách nhau ≥ 1 ms không bao giờ đụng nhau, trừ khi lần trước phát quá 1 triệu execution cho mỗi ms chênh lệch (≈ 1 tỷ/giây), và không tràn `long` tới năm 2262. Constructor mặc định vẫn bắt đầu từ 1, để test và replay journal giữ được tính tất định: base là một phần trạng thái của engine, replay phải dùng cùng base. Khi engine có journal bền, base nên lấy từ id cuối cùng trong journal thay vì đồng hồ.
+
+Trong demo, hai đời gateway sinh 40 id khác nhau và ledger có đủ 40 dòng TRADE. Nếu không sửa, đời thứ hai sẽ phát lại id 1–20 và 20 giao dịch sẽ thành `DUPLICATE`. Điều này **suy ra từ code** và được kiểm bằng unit test `executionIdsStartAfterTheGivenBase…`; demo chưa được chạy với bản engine cũ.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao request thread chỉ `write()` mà không `fsync()`? Cửa sổ rủi ro chính xác là gì, và nó khác nhau thế nào giữa kill -9 và mất điện?
@@ -158,3 +212,5 @@ Phụ: khi đưa test gateway vào CI, `OrderResourceTest` (có sẵn từ khi i
 4. Vì sao recovery dừng ở bản ghi hỏng đầu tiên thay vì bỏ qua nó và đọc tiếp?
 5. Khi truncate log về 0, điều gì đảm bảo `seq` không bị dùng lại?
 6. Giải thích lỗi 205 giây. Vì sao unit test với `Sender` giả không thể bắt được nó?
+7. Vì sao lỗi thiếu lz4 tồn tại lâu mà không ai thấy với code fire-and-forget, nhưng lộ ra ngay với outbox?
+8. Idempotency key `exec:<executionId>` cần tính chất gì của `executionId`? Kể một cách khác (ngoài thời điểm khởi động) để đảm bảo tính chất đó.

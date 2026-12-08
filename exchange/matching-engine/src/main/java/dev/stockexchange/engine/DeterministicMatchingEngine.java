@@ -30,7 +30,30 @@ public final class DeterministicMatchingEngine implements TradingPort {
     private final Set<String> knownClientOrderIds = new HashSet<>();
     private long nextSequence = 1;
     private long nextOrderId = 1;
-    private long nextExecutionId = 1;
+    private long nextExecutionId;
+
+    /** Execution ids start at 1: deterministic, for tests and journal replay. */
+    public DeterministicMatchingEngine() {
+        this(0);
+    }
+
+    /**
+     * Execution ids start at {@code executionIdBase + 1}.
+     *
+     * <p>Downstream consumers deduplicate by execution id (the ledger's
+     * idempotency key is {@code exec:<id>}). This engine keeps its state in
+     * memory, so a process that restarted at 1 would emit ids that the ledger
+     * has already seen and every new trade would be dropped as a duplicate.
+     * A running instance therefore takes a base that is larger than any id an
+     * earlier instance could have issued. The base is part of the engine's
+     * state: a journal replay must use the same one.</p>
+     */
+    public DeterministicMatchingEngine(long executionIdBase) {
+        if (executionIdBase < 0) {
+            throw new IllegalArgumentException("executionIdBase must be >= 0");
+        }
+        this.nextExecutionId = executionIdBase + 1;
+    }
 
     @Override
     public OrderResult submit(NewOrderCommand command) {

@@ -55,6 +55,16 @@ cd ledger && mvn test                                       # Kafka/PostgreSQL t
 
 Demo `simulate` (nạp tiền, publish 2.000 lệnh khớp, settle, kiểm bất biến): [ledger 01 §8](docs/ledger/01-overview-and-flows.md#8-chạy).
 
+Demo sống với sàn thật (gateway bị kill -9 lúc Kafka chết, ledger vẫn nhận đủ mọi execution đúng một lần): cần thêm Redpanda/Kafka ở `127.0.0.1:19092`.
+
+```bash
+(cd exchange && mvn -pl gateway-quarkus -am package -DskipTests)
+(cd ledger && mvn compile)
+bash scripts/demo-live.sh                                   # KAFKA=host:port, PAIRS=20
+```
+
+Chi tiết và kết quả: [exchange 01 §8](docs/exchange/01-outbox.md#8-chạy-thật-exchange--outbox--redpanda--ledger--loopdb).
+
 ## Tài liệu
 
 Mỗi thành phần có tài liệu **luồng chạy** và **kiến thức nền xuống tới hệ điều hành** (syscall, page cache, fsync, torn write, epoll, io_uring): [docs/README.md](docs/README.md).

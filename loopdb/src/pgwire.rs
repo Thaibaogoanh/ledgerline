@@ -90,16 +90,27 @@ impl Server {
             std::thread::Builder::new()
                 .name(format!("conn-{pid}"))
                 .spawn(move || {
+                    // Released in Drop, so also when the thread unwinds from a
+                    // panic: a bug in one connection must not leak its slot
+                    // until the server refuses everyone ("too many clients").
+                    let _slot = SlotGuard(active);
                     let peer = stream.peer_addr().ok();
                     if let Err(e) = Connection::run(db, stream, pid, over, idle) {
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("connection {pid} ({peer:?}): {e}");
                         }
                     }
-                    active.fetch_sub(1, Ordering::SeqCst);
                 })?;
         }
         Ok(())
+    }
+}
+
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -375,7 +386,7 @@ impl Connection {
     fn parse(&mut self, m: &mut Msg) -> Result<(), Error> {
         let name = m.cstr()?;
         let sql = m.cstr()?;
-        let n = m.i16()? as usize;
+        let n = m.count()?;
         let mut declared = Vec::with_capacity(n);
         for _ in 0..n {
             declared.push(m.i32()? as u32);
@@ -423,12 +434,12 @@ impl Connection {
                 format!("prepared statement \"{name}\" does not exist"),
             )
         })?;
-        let nf = m.i16()? as usize;
+        let nf = m.count()?;
         let mut pformats = Vec::with_capacity(nf);
         for _ in 0..nf {
             pformats.push(m.i16()?);
         }
-        let np = m.i16()? as usize;
+        let np = m.count()?;
         if np != prepared.param_types.len() {
             return Err(Error::sql(
                 "08P01",
@@ -452,7 +463,7 @@ impl Connection {
                 format_for(&pformats, i) == 1,
             )?);
         }
-        let nr = m.i16()? as usize;
+        let nr = m.count()?;
         let mut result_formats = Vec::with_capacity(nr);
         for _ in 0..nr {
             result_formats.push(m.i16()?);
@@ -682,8 +693,9 @@ struct Msg<'a> {
 impl Msg<'_> {
     fn bytes(&mut self, n: usize) -> Result<&[u8], Error> {
         let s = self
-            .b
-            .get(self.pos..self.pos + n)
+            .pos
+            .checked_add(n)
+            .and_then(|end| self.b.get(self.pos..end))
             .ok_or_else(|| Error::sql("08P01", "message too short"))?;
         self.pos += n;
         Ok(s)
@@ -693,6 +705,13 @@ impl Msg<'_> {
     }
     fn i16(&mut self) -> Result<i16, Error> {
         Ok(i16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
+    }
+    /// An Int16 element count (parameters, formats). Negative is a protocol
+    /// violation: cast to usize it would be ~1.8e19 and `Vec::with_capacity`
+    /// would panic the connection thread (found by tests/fuzz.rs).
+    fn count(&mut self) -> Result<usize, Error> {
+        let n = self.i16()?;
+        usize::try_from(n).map_err(|_| Error::sql("08P01", format!("invalid element count {n}")))
     }
     fn i32(&mut self) -> Result<i32, Error> {
         Ok(i32::from_be_bytes(self.bytes(4)?.try_into().unwrap()))

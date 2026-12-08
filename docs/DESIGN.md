@@ -53,18 +53,19 @@ Every hop is **at-least-once**. Exactly-once **effect** comes from one idempoten
 
 CI: Rust on Linux/Windows, C++ with ASan/UBSan/**TSan**, Java against loopdb, PostgreSQL 17, loopmq and Redpanda, plus the live demo.
 
-## 4. Bugs the end-to-end runs found (that unit tests did not)
+## 4. Bugs found by end-to-end runs and fuzzing (that unit tests did not)
 
 - Exchange gateway: `compression.type=lz4` with the lz4 library excluded by the Quarkus BOM, so **every** Kafka send in prod failed, and the old fire-and-forget bridge only logged it. Found because the outbox refused to drop the results.
 - Matching engine restarted its execution ids at 1, so the ledger would have discarded post-restart trades as duplicates. An idempotency key must be unique forever, not per process lifetime.
 - loopmq: Fetch reopened the segment file per request: ~13 ms on Windows (most likely an antivirus scan on open). Persistent read handle → 1.2–1.8 ms end-to-end.
+- loopdb fuzzing: `SELECT ((((…1))))` 100k deep overflowed a connection thread's stack and **aborted the whole server**; a negative Int16 count in a Bind message panicked the connection thread and leaked its slot. Fixed with an expression-height limit (SQLSTATE 54001, plus a test that 998 levels still plan and run on a 2 MiB stack) and protocol validation; slots are now released in `Drop`.
 - `KafkaProducer.send()` blocks `max.block.ms` **per record** when the broker is down: a 100-record relay round took 100 s. Abort the batch on the first failed future.
 
 ## 5. Known limits (stated, not hidden)
 
 - kill -9 is not power loss: the OS page cache survives a process kill. loopdb has a **power-loss simulation**: every write/truncate/fsync of a workload is recorded, then 1,115 post-cut disk states (un-fsynced writes lost, kept or torn at 512 B) are recovered and checked; removing the commit fsync or the checkpoint fsync turns it red, which kill-based tests cannot do. Not yet done: the same for loopmq and the gateway outbox, and a physical power cut (VM reset / LazyFS).
 - The matching engine keeps state in memory (no durable command journal); the outbox protects results, not the order book.
-- loopdb: one writer, no group commit yet, no SCRAM/TLS (trust auth on localhost only), parser not yet fuzzed.
+- loopdb: one writer, no group commit yet, no SCRAM/TLS (trust auth on localhost only); fuzzing is mutation-based without coverage guidance; a panic while holding a database mutex would still poison it.
 - Single node everywhere: no replication or consensus. Durability is "fsync on one disk".
 
 ## 6. Where to read next

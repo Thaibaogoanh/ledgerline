@@ -28,6 +28,8 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let mut p = Parser {
         toks: tokenize(sql)?,
         pos: 0,
+        depth: 0,
+        height: 0,
     };
     let mut out = Vec::new();
     loop {
@@ -87,6 +89,26 @@ const RESERVED: &[&str] = &[
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// Current nesting of `expr_bp` calls (recursion on the parser's stack).
+    depth: usize,
+    /// Height of the expression tree most recently returned by
+    /// `prefix`/`expr_bp`. A left-deep chain like `1 + 1 + ... + 1` is built
+    /// by a loop, not recursion, but the tree is still that tall, and
+    /// planning, evaluating and dropping it recurse over its height.
+    height: usize,
+}
+
+/// Deepest expression accepted. Deeper input would overflow the 2 MiB stack
+/// of a connection thread somewhere (parser, planner, evaluator or `Drop`),
+/// and a stack overflow aborts the whole server process. PostgreSQL rejects
+/// the same input with SQLSTATE 54001.
+pub const MAX_EXPR_DEPTH: usize = 1000;
+
+fn too_deep() -> crate::error::Error {
+    crate::error::Error::sql(
+        "54001",
+        format!("stack depth limit exceeded: expression nested deeper than {MAX_EXPR_DEPTH}"),
+    )
 }
 
 impl Parser {
@@ -657,13 +679,34 @@ impl Parser {
     /// Pratt loop: parse a prefix expression, then keep absorbing infix
     /// operators whose binding power is greater than `min_bp`.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
+        self.depth += 1;
+        let r = if self.depth > MAX_EXPR_DEPTH {
+            Err(too_deep())
+        } else {
+            self.expr_bp_inner(min_bp)
+        };
+        self.depth -= 1;
+        r
+    }
+
+    /// One more level on top of a subtree of height `h`.
+    fn grow(&self, h: usize) -> Result<usize> {
+        if h >= MAX_EXPR_DEPTH {
+            return Err(too_deep());
+        }
+        Ok(h + 1)
+    }
+
+    fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr> {
         let mut left = self.prefix()?;
+        let mut h = self.height;
         loop {
             // Postfix / special infix forms.
             if self.is_kw("is") && min_bp < 4 {
                 self.pos += 1;
                 let negated = self.eat_kw("not");
                 self.expect_kw("null")?;
+                h = self.grow(h)?;
                 left = Expr::IsNull {
                     expr: Box::new(left),
                     negated,
@@ -681,10 +724,13 @@ impl Parser {
                 if self.eat_kw("in") {
                     self.expect_sym("(")?;
                     let mut list = vec![self.expr()?];
+                    let mut items = self.height;
                     while self.eat_sym(",") {
                         list.push(self.expr()?);
+                        items = items.max(self.height);
                     }
                     self.expect_sym(")")?;
+                    h = self.grow(h.max(items))?;
                     left = Expr::InList {
                         expr: Box::new(left),
                         list,
@@ -692,8 +738,10 @@ impl Parser {
                     };
                 } else if self.eat_kw("between") {
                     let low = self.expr_bp(6)?;
+                    let low_h = self.height;
                     self.expect_kw("and")?;
                     let high = self.expr_bp(6)?;
+                    h = self.grow(h.max(low_h).max(self.height))?;
                     left = Expr::Between {
                         expr: Box::new(left),
                         low: Box::new(low),
@@ -703,6 +751,7 @@ impl Parser {
                 } else {
                     self.expect_kw("like")?;
                     let pattern = self.expr_bp(6)?;
+                    h = self.grow(h.max(self.height))?;
                     left = Expr::Like {
                         expr: Box::new(left),
                         pattern: Box::new(pattern),
@@ -714,6 +763,7 @@ impl Parser {
             if self.peek() == &Token::Sym("::") && min_bp < 11 {
                 self.pos += 1;
                 let ty = self.data_type()?;
+                h = self.grow(h)?;
                 left = Expr::Cast {
                     expr: Box::new(left),
                     ty,
@@ -730,12 +780,14 @@ impl Parser {
             self.pos += 1;
             // Left-associative: the right side must bind tighter than `bp`.
             let right = self.expr_bp(bp)?;
+            h = self.grow(h.max(self.height))?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
         }
+        self.height = h;
         Ok(left)
     }
 
@@ -766,6 +818,8 @@ impl Parser {
     }
 
     fn prefix(&mut self) -> Result<Expr> {
+        // Leaves keep this; every branch that recurses sets it from its child.
+        self.height = 1;
         match self.next() {
             Token::Int(i) => Ok(Expr::Literal(Value::Int(i))),
             Token::Str(s) => Ok(Expr::Literal(Value::Text(s))),
@@ -785,6 +839,7 @@ impl Parser {
                     }
                 }
                 let e = self.expr_bp(10)?;
+                self.height = self.grow(self.height)?;
                 Ok(Expr::Unary {
                     op: UnOp::Neg,
                     expr: Box::new(e),
@@ -796,6 +851,7 @@ impl Parser {
                 quoted: false,
             } if name == "not" => {
                 let e = self.expr_bp(3)?;
+                self.height = self.grow(self.height)?;
                 Ok(Expr::Unary {
                     op: UnOp::Not,
                     expr: Box::new(e),
@@ -822,6 +878,7 @@ impl Parser {
                 self.expect_kw("as")?;
                 let ty = self.data_type()?;
                 self.expect_sym(")")?;
+                self.height = self.grow(self.height)?;
                 Ok(Expr::Cast {
                     expr: Box::new(e),
                     ty,
@@ -839,15 +896,18 @@ impl Parser {
                         });
                     }
                     let mut args = Vec::new();
+                    let mut arg_h = 0;
                     if !self.eat_sym(")") {
                         loop {
                             args.push(self.expr()?);
+                            arg_h = arg_h.max(self.height);
                             if !self.eat_sym(",") {
                                 break;
                             }
                         }
                         self.expect_sym(")")?;
                     }
+                    self.height = self.grow(arg_h)?;
                     return Ok(Expr::Func {
                         name,
                         args,

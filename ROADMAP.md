@@ -107,7 +107,8 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Lỗi có sẵn #1, tìm ra nhờ demo: thiếu lz4 (Quarkus BOM loại `org.lz4`), nên **mọi** `send` của gateway prod thất bại, trước đây chỉ để lại một dòng log. Sửa: dependency `at.yawk.lz4`; relay log nguyên nhân gốc; IT dùng đúng cấu hình producer production (đã kiểm: gỡ lz4 thì IT đỏ)
 - [x] Lỗi có sẵn #2: engine đếm `executionId` từ 1 sau mỗi lần khởi động, nên ledger bỏ giao dịch mới như `DUPLICATE`. Sửa: `executionIdBase` = thời điểm khởi động × 10⁶; test `executionIdsStartAfterTheGivenBase…`
 - [x] Design doc một trang ([docs/DESIGN.md](docs/DESIGN.md), tiếng Anh): kiến trúc, chuỗi bảo đảm từng chặng, quyết định + đánh đổi, bằng chứng, lỗi tìm ra, giới hạn. Demo: `scripts/demo-live.sh`. Video demo: chưa (cần người dùng quay)
-- [ ] loopdb: group commit, fuzz parser, `psql` thật, SCRAM/TLS
+- [x] Fuzz loopdb ([loopdb 10](docs/loopdb/10-fuzzing.md)): đột biến có seed trong `cargo test` (parser 30.000 câu, thực thi 3.000 câu, giao thức 400 kết nối TCP). **Hai lỗi hạ được server**: (1) `SELECT ((((…1))))` 100.000 tầng làm tràn stack và abort cả process → giới hạn chiều cao cây biểu thức 1.000 (`54001`), kèm test 998 tầng phải chạy đúng trên stack 2 MiB; (2) số phần tử `-1` trong Bind/Parse → `Vec::with_capacity` panic, rò slot kết nối → `08P01` + `SlotGuard` trả slot trong `Drop`. SQLite diff vẫn khớp 4.803 truy vấn
+- [ ] loopdb: group commit, `psql` thật, SCRAM/TLS; panic khi giữ mutex vẫn poison database
 
 ## Nhật ký
 
@@ -116,6 +117,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-08 | Giai đoạn 5 (phần 5): fuzz loopdb, sửa tràn stack do biểu thức lồng sâu và panic do số phần tử âm trong giao thức, docs loopdb 10 |
 | 2026-12-08 | Giai đoạn 5 (phần 4): mô phỏng mất điện cho loopdb (trace I/O + dựng lại đĩa), docs loopdb 09 |
 | 2026-12-08 | Giai đoạn 5 (phần 3): demo sống exchange → ledger trong CI; sửa lz4 thiếu và executionId lặp sau restart; design doc một trang |
 | 2026-12-03 | Giai đoạn 5 (phần 2): outbox gateway exchange, IT với Redpanda, test gateway vào CI, docs exchange 01 |

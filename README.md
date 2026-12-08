@@ -6,6 +6,8 @@ Sàn khớp lệnh bằng Java (LMAX Disruptor). Sự kiện khớp lệnh đi q
 
 Mục tiêu kỹ thuật cuối cùng: **giết database hoặc message queue giữa lúc đang giao dịch, và sổ cái vẫn cân, không mất lệnh nào.**
 
+**Design one-pager (English, cho người đọc CV / phỏng vấn): [docs/DESIGN.md](docs/DESIGN.md).**
+
 ## Kiến trúc
 
 ```

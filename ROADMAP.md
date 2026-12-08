@@ -105,7 +105,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Demo sống ([scripts/demo-live.sh](scripts/demo-live.sh), [exchange 01 §8](docs/exchange/01-outbox.md#8-chạy-thật-exchange--outbox--redpanda--ledger--loopdb)): gateway thật đặt lệnh qua REST khi Kafka chết → kill -9 → gateway #2 trên cùng outbox → 40/40 execution vào ledger đúng một lần, bất biến đúng; chạy trong CI. Thêm `Main fund` / `Main report`
 - [x] Lỗi có sẵn #1, tìm ra nhờ demo: thiếu lz4 (Quarkus BOM loại `org.lz4`), nên **mọi** `send` của gateway prod thất bại, trước đây chỉ để lại một dòng log. Sửa: dependency `at.yawk.lz4`; relay log nguyên nhân gốc; IT dùng đúng cấu hình producer production (đã kiểm: gỡ lz4 thì IT đỏ)
 - [x] Lỗi có sẵn #2: engine đếm `executionId` từ 1 sau mỗi lần khởi động, nên ledger bỏ giao dịch mới như `DUPLICATE`. Sửa: `executionIdBase` = thời điểm khởi động × 10⁶; test `executionIdsStartAfterTheGivenBase…`
-- [ ] Design doc một trang cho người đọc CV; demo
+- [x] Design doc một trang ([docs/DESIGN.md](docs/DESIGN.md), tiếng Anh): kiến trúc, chuỗi bảo đảm từng chặng, quyết định + đánh đổi, bằng chứng, lỗi tìm ra, giới hạn. Demo: `scripts/demo-live.sh`. Video demo: chưa (cần người dùng quay)
 - [ ] loopdb: group commit, fuzz parser, `psql` thật, SCRAM/TLS
 
 ## Nhật ký
@@ -115,7 +115,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
-| 2026-12-08 | Giai đoạn 5 (phần 3): demo sống exchange → ledger trong CI; sửa lz4 thiếu và executionId lặp sau restart |
+| 2026-12-08 | Giai đoạn 5 (phần 3): demo sống exchange → ledger trong CI; sửa lz4 thiếu và executionId lặp sau restart; design doc một trang |
 | 2026-12-03 | Giai đoạn 5 (phần 2): outbox gateway exchange, IT với Redpanda, test gateway vào CI, docs exchange 01 |
 | 2026-12-03 | Giai đoạn 5 (phần 1): chaos test kill -9 ba tiến trình, worker tự phục hồi, docs ledger 03 |
 | 2026-12-03 | Giai đoạn 4: loopmq event loop + group commit + watermark + long-poll, bench, TSan CI, docs loopmq 02 và OS 06; lần đầu chạy test Kafka/PostgreSQL thật (Docker Desktop) |

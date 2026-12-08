@@ -4,6 +4,8 @@
 
 Mỗi thành phần có hai loại tài liệu: **luồng chạy** (cái gì gọi cái gì, theo thứ tự nào) và **kiến thức nền** (vì sao thiết kế như vậy, bên dưới hệ điều hành làm gì). Cuối mỗi file có câu hỏi tự kiểm tra để luyện phỏng vấn.
 
+Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
+
 ## Thứ tự đọc đề xuất
 
 1. [loopdb 01 — Tổng quan và luồng chạy](loopdb/01-overview.md)

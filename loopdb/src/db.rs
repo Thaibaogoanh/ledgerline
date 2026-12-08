@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{CacheStats, PageCache};
 use crate::error::{Error, Result};
-use crate::fileio::{read_exact_at, sync_parent_dir, write_all_at};
+use crate::fileio::{read_exact_at, sync_parent_dir, sync_traced, write_all_at_traced};
 use crate::page::{Page, PageId, PAGE_SIZE, PAGE_TYPE_META};
 use crate::store::{PageRead, PageRef, PageWrite};
 use crate::wal::Wal;
@@ -382,10 +382,15 @@ impl Inner {
         // Copy page images into their home location in the main file.
         for (pid, wal_index) in &todo {
             let page = Wal::read_page(&self.wal_reader, *wal_index)?;
-            write_all_at(&self.main, page.as_bytes(), *pid as u64 * PAGE_SIZE as u64)?;
+            write_all_at_traced(
+                &self.main,
+                &self.path,
+                page.as_bytes(),
+                *pid as u64 * PAGE_SIZE as u64,
+            )?;
         }
         if !todo.is_empty() {
-            if let Err(e) = self.main.sync_all() {
+            if let Err(e) = sync_traced(&self.main, &self.path, false) {
                 self.poisoned.store(true, Ordering::SeqCst);
                 return Err(e.into());
             }

@@ -28,6 +28,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 18. [OS 06 — Bên trong event loop: epoll trong kernel, eventfd, timer, SIGPIPE, sanitizer](os/06-event-loop-internals.md)
 19. [ledger 03 — Chaos test: kill -9 database, broker và worker trong lúc settle](ledger/03-chaos-testing.md)
 20. [exchange 01 — Outbox: gateway không còn đánh rơi kết quả khớp lệnh](exchange/01-outbox.md)
+21. [loopdb 09 — Mô phỏng mất điện: ghi lại I/O, dựng lại đĩa sau khi cắt điện](loopdb/09-power-loss.md)
 
 ## Theo thành phần
 

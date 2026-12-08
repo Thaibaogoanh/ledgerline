@@ -46,6 +46,7 @@ Every hop is **at-least-once**. Exactly-once **effect** comes from one idempoten
 | loopdb survives crashes | 200 hard kills while committing: 35,334 acked transactions, 0 lost, 0 partial; recovery p50 30 ms |
 | loopdb SQL is right | 4,803 randomized queries agree with SQLite; the official PostgreSQL JDBC driver passes 23/23 |
 | Whole stack under chaos | 20 s, ~4,300 trades, random kill -9 of loopdb, loopmq **and** the worker (~20 kills): every trade exactly once, balances equal an in-memory model, invariants hold. Seeded, replayable |
+| fsync is in the right places (loopdb) | power-loss simulation: every cut point of a 222-op trace, 1,115 disk states; 2 fsync mutations caught |
 | Tests catch the bugs they claim to | mutation runs: "commit offset before DB" → chaos test fails (209 trades missing); 4 broker mutations, 2 outbox mutations all caught |
 | Real system, not only tests | `scripts/demo-live.sh` (in CI): packaged gateway takes REST orders while Kafka is down, is killed, restarts on the same outbox; all 40 executions settle once |
 | Performance is honest | same VM, same client: loopmq 2.6–3.0k vs Redpanda 1.8–2.2k durable rec/s (p99 ack 10–12 vs 22–31 ms); Redpanda wins end-to-end p50 (3.0–3.3 vs 3.6–4.3 ms). Caveats in [loopmq 02 §9](loopmq/02-event-loop-group-commit.md) |
@@ -61,7 +62,7 @@ CI: Rust on Linux/Windows, C++ with ASan/UBSan/**TSan**, Java against loopdb, Po
 
 ## 5. Known limits (stated, not hidden)
 
-- kill -9 is not power loss: the OS page cache survives a process kill. fsync placement is covered by fsync-counting and torn-tail tests, but **not yet** by a real power-cut test (VM reset or LazyFS/dm-log-writes).
+- kill -9 is not power loss: the OS page cache survives a process kill. loopdb has a **power-loss simulation**: every write/truncate/fsync of a workload is recorded, then 1,115 post-cut disk states (un-fsynced writes lost, kept or torn at 512 B) are recovered and checked; removing the commit fsync or the checkpoint fsync turns it red, which kill-based tests cannot do. Not yet done: the same for loopmq and the gateway outbox, and a physical power cut (VM reset / LazyFS).
 - The matching engine keeps state in memory (no durable command journal); the outbox protects results, not the order book.
 - loopdb: one writer, no group commit yet, no SCRAM/TLS (trust auth on localhost only), parser not yet fuzzed.
 - Single node everywhere: no replication or consensus. Durability is "fsync on one disk".

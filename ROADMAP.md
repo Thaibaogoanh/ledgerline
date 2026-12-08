@@ -98,7 +98,8 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Chaos test ([ledger 03](docs/ledger/03-chaos-testing.md)): kill -9 ngẫu nhiên **loopdb, loopmq và tiến trình worker** trong 20 s (~4.300 lệnh khớp, 18–20 lần kill) → không mất, không trùng, số dư khớp mô hình, bất biến đúng; xanh 5/5 lần với seed 11, và với seed 1, 2
 - [x] Mutation "commit offset trước DB" → chaos test đỏ (thiếu 209 lệnh). Phiên bản đầu (worker là thread, không bị kill) đã để mutation này lọt: ghi lại thành bài học
 - [x] `SettlementWorker.runResilient`: mất bus/DB → bỏ consumer, chờ lùi 0,1 → 2 s, subscribe lại từ offset đã commit; subscribe lười (worker khởi động được khi broker đang chết)
-- [ ] Mất điện mô phỏng (reset cứng VM / FS bỏ trang chưa fsync)
+- [x] Mất điện mô phỏng cho loopdb ([loopdb 09](docs/loopdb/09-power-loss.md)): trace write/truncate/fsync trong `fileio`, dựng lại đĩa ở **mọi** điểm cắt (mất / giữ / rách 512 B phần chưa fsync) → 1.115 trạng thái, mọi giao dịch đã ACK còn, nguyên tử, không lỗ hổng. Mutation: bỏ fsync commit → đỏ; bỏ fsync checkpoint → đỏ (cả hai đều lọt qua chaos test và crash harness); dùng lại salt WAL → xanh, đã giải thích
+- [ ] Mất điện mô phỏng cho loopmq và outbox gateway; reset cứng VM / LazyFS
 - [x] Outbox phía exchange ([exchange 01](docs/exchange/01-outbox.md)): thay queue RAM + `send` fire-and-forget bằng log file (CRC, cắt đuôi rách) + cursor bền + relay một thread chờ đủ ACK; at-least-once, ledger loại trùng. 7 unit test + `OutboxKafkaIT` với Redpanda thật (sinh 300 kết quả lúc broker chết → khởi động lại → 300/300 trên topic, đúng thứ tự); 2 mutation bị bắt
 - [x] Lỗi tìm ra nhờ IT: `send()` chặn `max.block.ms` cho **từng** bản ghi khi broker chết (205 s → 5 s sau khi bỏ batch ở future thất bại đầu tiên)
 - [x] Test gateway vào CI; sửa `OrderResourceTest` đỏ sẵn từ khi import (`jwt-public-key=""` không inject được vào `String`)
@@ -115,6 +116,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-08 | Giai đoạn 5 (phần 4): mô phỏng mất điện cho loopdb (trace I/O + dựng lại đĩa), docs loopdb 09 |
 | 2026-12-08 | Giai đoạn 5 (phần 3): demo sống exchange → ledger trong CI; sửa lz4 thiếu và executionId lặp sau restart; design doc một trang |
 | 2026-12-03 | Giai đoạn 5 (phần 2): outbox gateway exchange, IT với Redpanda, test gateway vào CI, docs exchange 01 |
 | 2026-12-03 | Giai đoạn 5 (phần 1): chaos test kill -9 ba tiến trình, worker tự phục hồi, docs ledger 03 |

@@ -19,7 +19,7 @@ mod cache;
 mod crc32;
 pub mod db;
 pub mod error;
-mod fileio;
+pub mod fileio;
 pub mod page;
 pub mod pgwire;
 pub mod sql;

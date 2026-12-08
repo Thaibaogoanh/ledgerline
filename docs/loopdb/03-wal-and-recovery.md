@@ -97,7 +97,7 @@ Kill tiến trình không làm mất page cache của OS. Muốn kiểm tra đú
 - chạy loopdb trong một VM, cho nó commit liên tục và ghi ACK ra ngoài VM (qua mạng); tắt nguồn VM đột ngột (Hyper-V "Turn Off", `virsh destroy`); khởi động lại và đối chiếu ACK;
 - trên Linux, dùng `dm-flakey` hoặc `dm-log-writes` để mô phỏng thiết bị đánh rơi các lần ghi chưa flush.
 
-Đây là việc của giai đoạn "Chứng minh" trong [roadmap](../../ROADMAP.md).
+Giai đoạn 5 đã thêm cách thứ ba, chạy được trên CI: ghi lại mọi write/truncate/fsync rồi dựng lại 1.115 trạng thái đĩa sau khi cắt điện, ở mọi điểm của workload. Xem [loopdb 09](09-power-loss.md). Reset cứng VM vẫn là bước tiếp theo nếu cần bằng chứng vật lý.
 
 ## 7. So sánh với các database thật
 

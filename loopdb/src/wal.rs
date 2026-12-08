@@ -32,8 +32,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
-use crate::fileio::{read_exact_at, sync_parent_dir, write_all_at};
+use crate::fileio::{
+    read_exact_at, set_len_traced, sync_parent_dir, sync_traced, write_all_at_traced,
+};
 use crate::page::{Page, PageId, PAGE_SIZE};
+use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"LOOPWAL1";
 const VERSION: u32 = 1;
@@ -43,6 +46,7 @@ pub const FRAME_SIZE: u64 = (FRAME_HEADER_SIZE + PAGE_SIZE) as u64;
 
 pub struct Wal {
     file: File,
+    path: PathBuf,
     salt: (u32, u32),
     /// Number of committed frames currently in the file.
     frames: u64,
@@ -85,6 +89,7 @@ impl Wal {
             // as committed (a header is always fsynced before any frame).
             let mut wal = Wal {
                 file,
+                path: path.to_path_buf(),
                 salt: (0, 0),
                 frames: 0,
             };
@@ -126,12 +131,17 @@ impl Wal {
         let discarded_bytes = len - committed_len;
         if discarded_bytes > 0 {
             // Cut the tail so new frames never sit next to stale bytes.
-            file.set_len(committed_len)?;
-            file.sync_all()?;
+            set_len_traced(&file, path, committed_len)?;
+            sync_traced(&file, path, false)?;
         }
 
         Ok((
-            Wal { file, salt, frames },
+            Wal {
+                file,
+                path: path.to_path_buf(),
+                salt,
+                frames,
+            },
             Recovered {
                 pages,
                 db_size,
@@ -159,9 +169,9 @@ impl Wal {
         let crc = crate::crc32::hash(&hdr[0..28]);
         hdr[28..32].copy_from_slice(&crc.to_le_bytes());
 
-        self.file.set_len(0)?;
-        write_all_at(&self.file, &hdr, 0)?;
-        self.file.sync_all()?;
+        set_len_traced(&self.file, &self.path, 0)?;
+        write_all_at_traced(&self.file, &self.path, &hdr, 0)?;
+        sync_traced(&self.file, &self.path, false)?;
         self.salt = salt;
         self.frames = 0;
         Ok(())
@@ -188,8 +198,8 @@ impl Wal {
         let offset = HEADER_SIZE + self.frames * FRAME_SIZE;
         // One write() for the whole transaction, then one fsync: this is
         // where commit latency comes from (see docs/loopdb/03-wal-and-recovery.md).
-        write_all_at(&self.file, &buf, offset)?;
-        self.file.sync_data()?;
+        write_all_at_traced(&self.file, &self.path, &buf, offset)?;
+        sync_traced(&self.file, &self.path, true)?;
 
         let first = self.frames;
         self.frames += pages.len() as u64;

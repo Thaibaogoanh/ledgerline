@@ -91,7 +91,7 @@ Vì vậy chaos test này chứng minh **logic khôi phục và giao thức** (r
 - Crash harness của loopdb (200 lần kill, kiểm tra từng giao dịch đã ACK).
 - Watermark bền của loopmq: consumer không đọc bản chưa fsync ([loopmq 02 §3](../loopmq/02-event-loop-group-commit.md#3-watermark-bền-consumer-không-đọc-thứ-chưa-chắc-chắn)).
 
-Muốn kiểm chứng thật sự thì cần mất điện mô phỏng: chạy trong VM rồi reset cứng VM, hoặc dùng một FS giả lập mất trang chưa fsync (như LazyFS hay `dm-log-writes` của Linux). Đó là mục còn mở.
+Muốn kiểm chứng thật sự thì cần mất điện mô phỏng. loopdb đã có: [loopdb 09](../loopdb/09-power-loss.md) ghi lại mọi thao tác I/O rồi dựng lại 1.115 trạng thái đĩa sau khi cắt điện; xoá fsync của commit hoặc của checkpoint thì test đỏ, điều mà chaos test này không làm được. loopmq và outbox của gateway chưa có test tương đương.
 
 ## 7. Chạy
 

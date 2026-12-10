@@ -65,7 +65,7 @@ CI: Rust on Linux/Windows, C++ with ASan/UBSan/**TSan**, Java against loopdb, Po
 
 - kill -9 is not power loss: the OS page cache survives a process kill. loopdb has a **power-loss simulation**: every write/truncate/fsync of a workload is recorded, then 1,115 post-cut disk states (un-fsynced writes lost, kept or torn at 512 B) are recovered and checked; removing the commit fsync or the checkpoint fsync turns it red, which kill-based tests cannot do. Not yet done: the same for loopmq and the gateway outbox, and a physical power cut (VM reset / LazyFS).
 - The matching engine keeps state in memory (no durable command journal); the outbox protects results, not the order book.
-- loopdb: one writer, no group commit yet, no SCRAM/TLS (trust auth on localhost only); fuzzing is mutation-based without coverage guidance; a panic while holding a database mutex would still poison it.
+- loopdb: one writer at a time (commits share fsyncs, so concurrent clients scale: ~3.8x at 16 threads, nothing at 1), no SCRAM/TLS (trust auth on localhost only); fuzzing is mutation-based without coverage guidance; a panic while holding a database mutex would still poison it.
 - Single node everywhere: no replication or consensus. Durability is "fsync on one disk".
 
 ## 6. Where to read next

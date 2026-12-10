@@ -30,6 +30,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 20. [exchange 01 — Outbox: gateway không còn đánh rơi kết quả khớp lệnh](exchange/01-outbox.md)
 21. [loopdb 09 — Mô phỏng mất điện: ghi lại I/O, dựng lại đĩa sau khi cắt điện](loopdb/09-power-loss.md)
 22. [loopdb 10 — Fuzz parser và giao thức: hai lỗi hạ được server](loopdb/10-fuzzing.md)
+23. [loopdb 11 — Group commit: nhiều giao dịch, một lần fsync](loopdb/11-group-commit.md)
 
 ## Theo thành phần
 

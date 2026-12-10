@@ -31,9 +31,14 @@ mod common;
 
 use common::{Rng, TempDir};
 use loopdb::fileio::trace::{self, Op};
-use loopdb::{wal_path_for, BTree, Database, Options, CATALOG_ROOT};
+use loopdb::{wal_path_for, BTree, Database, Options, Stats, CATALOG_ROOT};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The I/O trace is process-wide: one recording at a time.
+static TRACE: Mutex<()> = Mutex::new(());
 
 const TXNS: u64 = 40;
 const KEYS_PER_TXN: u64 = 3;
@@ -82,6 +87,60 @@ fn record_workload(dir: &Path) -> Vec<Op> {
     trace::stop()
 }
 
+/// Same transactions from several threads, so commits share fsyncs. Transaction
+/// n is the n-th to own the writer slot. A reader also marks every value it
+/// sees: whatever was shown to anyone must survive, not only what was acked.
+fn record_concurrent_workload(dir: &Path) -> (Vec<Op>, Stats) {
+    // A slow disk: guarantees that commits pile up behind an fsync.
+    trace::set_sync_hook(
+        dir,
+        Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(())
+        }),
+    );
+    trace::start(dir);
+    let opts = Options {
+        checkpoint_after_frames: 30,
+        ..options()
+    };
+    let db = Database::open(dir.join("p.db"), opts).expect("open");
+    let tree = BTree::open(CATALOG_ROOT);
+    let counter = |v: Option<Vec<u8>>| -> u64 {
+        v.map_or(0, |v| String::from_utf8(v).unwrap().parse().unwrap())
+    };
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| loop {
+                let mut tx = db.begin_write().expect("begin");
+                let n = counter(tree.get(&tx, b"counter").unwrap()) + 1;
+                if n > TXNS {
+                    break;
+                }
+                for j in 0..KEYS_PER_TXN {
+                    tree.insert(&mut tx, &key(n, j), &value(n, j)).unwrap();
+                }
+                tree.insert(&mut tx, b"counter", n.to_string().as_bytes())
+                    .unwrap();
+                tx.commit().expect("commit");
+                trace::mark(n);
+            });
+        }
+        s.spawn(|| loop {
+            let seen = counter(tree.get(&db.begin_read(), b"counter").unwrap());
+            trace::mark(seen);
+            if seen == TXNS {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        });
+    });
+    let stats = db.stats();
+    drop(db);
+    trace::clear_sync_hook(dir);
+    (trace::stop(), stats)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Fate {
     AllLost,
@@ -91,7 +150,7 @@ enum Fate {
 
 fn op_path(op: &Op) -> Option<&PathBuf> {
     match op {
-        Op::Write { path, .. } | Op::SetLen { path, .. } | Op::Sync { path } => Some(path),
+        Op::Write { path, .. } | Op::SetLen { path, .. } | Op::Sync { path, .. } => Some(path),
         Op::Mark(_) => None,
     }
 }
@@ -128,11 +187,11 @@ fn disk_after_cut(ops: &[Op], cut: usize, fate: Fate) -> HashMap<PathBuf, Vec<u8
     });
     let mut files: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     let mut last_sync: HashMap<PathBuf, usize> = HashMap::new();
-    for (i, op) in ops[..cut].iter().enumerate() {
+    for op in &ops[..cut] {
         if let Some(p) = op_path(op) {
             files.entry(p.clone()).or_default();
-            if matches!(op, Op::Sync { .. }) {
-                last_sync.insert(p.clone(), i);
+            if let Op::Sync { covers, .. } = op {
+                last_sync.insert(p.clone(), *covers);
             }
         }
     }
@@ -232,18 +291,50 @@ fn check_state(
     );
 }
 
+/// Cut the power at every position of the trace; returns the states checked.
+fn check_every_cut(ops: &[Op], src: &Path, work: &Path) -> u64 {
+    // Random mixes per cut point, on top of the two extremes.
+    // LOOPDB_POWERLOSS_MIXES=20 for a longer run.
+    let mixes: u64 = std::env::var("LOOPDB_POWERLOSS_MIXES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut states = 0;
+    for cut in 0..=ops.len() {
+        let acked = acked_before(ops, cut);
+        let fates = [Fate::AllLost, Fate::AllKept]
+            .into_iter()
+            .chain((0..mixes).map(|s| Fate::Random(cut as u64 * 1000 + s)));
+        for fate in fates {
+            let files = disk_after_cut(ops, cut, fate);
+            check_state(
+                work,
+                src,
+                &files,
+                acked,
+                &format!("cut {cut}/{} {fate:?}", ops.len()),
+            );
+            states += 1;
+        }
+    }
+    states
+}
+
 #[test]
 fn every_acknowledged_transaction_survives_every_simulated_power_cut() {
     let src = TempDir::new("powerloss-src");
     let work = TempDir::new("powerloss-work");
-    let ops = record_workload(src.path());
+    let ops = {
+        let _t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+        record_workload(src.path())
+    };
 
     let syncs = ops.iter().filter(|o| matches!(o, Op::Sync { .. })).count();
     let writes = ops.iter().filter(|o| matches!(o, Op::Write { .. })).count();
     let wal = wal_path_for(&src.path().join("p.db"));
     let main_syncs = ops
         .iter()
-        .filter(|o| matches!(o, Op::Sync { path } if *path != wal))
+        .filter(|o| matches!(o, Op::Sync { path, .. } if *path != wal))
         .count();
     // Count WAL resets (truncate to 0), not main-file fsyncs: a mutation that
     // drops the checkpoint fsync must fail the recovery checks below, not this
@@ -257,33 +348,69 @@ fn every_acknowledged_transaction_survives_every_simulated_power_cut() {
         "the workload must checkpoint and reset the WAL several times (got {wal_resets})"
     );
 
-    // Random mixes per cut point, on top of the two extremes.
-    // LOOPDB_POWERLOSS_MIXES=20 for a longer run.
-    let mixes: u64 = std::env::var("LOOPDB_POWERLOSS_MIXES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
-    let mut states = 0;
-    for cut in 0..=ops.len() {
-        let acked = acked_before(&ops, cut);
-        let fates = [Fate::AllLost, Fate::AllKept]
-            .into_iter()
-            .chain((0..mixes).map(|s| Fate::Random(cut as u64 * 1000 + s)));
-        for fate in fates {
-            let files = disk_after_cut(&ops, cut, fate);
-            check_state(
-                work.path(),
-                src.path(),
-                &files,
-                acked,
-                &format!("cut {cut}/{} {fate:?}", ops.len()),
-            );
-            states += 1;
-        }
-    }
+    let states = check_every_cut(&ops, src.path(), work.path());
     println!(
         "power-loss simulation: {} ops ({writes} writes, {syncs} fsyncs, {main_syncs} on the main file), \
          {wal_resets} WAL resets, {states} disk states recovered, all acked transactions present",
         ops.len()
+    );
+}
+
+#[test]
+fn group_commit_survives_every_simulated_power_cut() {
+    let src = TempDir::new("powerloss-group-src");
+    let work = TempDir::new("powerloss-group-work");
+    let (ops, stats) = {
+        let _t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+        record_concurrent_workload(src.path())
+    };
+    assert!(
+        stats.commit_fsyncs * 3 < stats.commits * 2,
+        "commits were not grouped: {} fsyncs for {} commits",
+        stats.commit_fsyncs,
+        stats.commits
+    );
+    assert!(stats.wal_resets > 0, "the workload must reset the WAL");
+    let states = check_every_cut(&ops, src.path(), work.path());
+    println!(
+        "group commit power-loss: {} commits in {} fsyncs, {} WAL resets, {states} disk states recovered",
+        stats.commits, stats.commit_fsyncs, stats.wal_resets
+    );
+}
+
+/// A process killed between write and fsync leaves committed-looking frames
+/// that exist only in the page cache. Recovery accepts them, so it has to
+/// fsync the WAL before its checkpoint touches the main file: otherwise a
+/// power cut during that checkpoint leaves half of a transaction there and no
+/// WAL to repair it.
+#[test]
+fn recovery_syncs_the_wal_before_touching_the_main_file() {
+    let a = TempDir::new("powerloss-reopen-a");
+    let b = TempDir::new("powerloss-reopen-b");
+    let db = Database::open(a.path().join("p.db"), Options::default()).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    BTree::open(CATALOG_ROOT)
+        .insert(&mut tx, b"k", b"v")
+        .unwrap();
+    tx.commit().unwrap();
+    // The files of a live database = what a killed process leaves behind.
+    let main = b.path().join("p.db");
+    let wal = wal_path_for(&main);
+    std::fs::copy(a.path().join("p.db"), &main).unwrap();
+    std::fs::copy(wal_path_for(&a.path().join("p.db")), &wal).unwrap();
+
+    let _t = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    trace::start(b.path());
+    drop(Database::open(&main, Options::default()).unwrap());
+    let ops = trace::stop();
+    let first_main_write = ops
+        .iter()
+        .position(|o| matches!(o, Op::Write { path, .. } if *path == main))
+        .expect("recovery must checkpoint");
+    assert!(
+        ops[..first_main_write]
+            .iter()
+            .any(|o| matches!(o, Op::Sync { path, .. } if *path == wal)),
+        "main file written before the recovered WAL was fsynced"
     );
 }

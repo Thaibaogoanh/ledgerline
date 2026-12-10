@@ -56,7 +56,7 @@ Khi `pwrite` trả về thành công, dữ liệu mới chỉ nằm trong **page
 
 loopdb dùng:
 
-- `sync_data` sau mỗi lần append WAL (`wal.rs::append_commit`). File WAL dài ra, nên kích thước file cũng phải bền; `fdatasync` bảo đảm điều đó;
+- `sync_data` trên WAL trước khi báo commit thành công (`db.rs::wait_durable`, một lần cho cả nhóm giao dịch). File WAL dài ra, nên kích thước file cũng phải bền; `fdatasync` bảo đảm điều đó;
 - `sync_all` sau checkpoint (file chính) và sau khi reset WAL;
 - `sync_parent_dir` khi **tạo** file mới trên Linux. Một file mới tạo cần cả mục trong thư mục chứa nó được ghi bền. Nếu không, file đã fsync vẫn có thể "biến mất" sau khi mất điện, vì thư mục chưa ghi tên nó xuống đĩa. NTFS ghi journal cho metadata nên Windows không cần bước này.
 

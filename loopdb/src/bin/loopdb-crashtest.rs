@@ -6,13 +6,15 @@
 //! ```
 //!
 //! Each round:
-//! 1. spawn a child that commits transactions in a loop. Transaction n of
+//! 1. spawn a child that commits transactions from WRITERS threads, so that
+//!    commits share fsyncs. The n-th transaction to own the writer slot in
 //!    round r writes KEYS_PER_TXN keys `r{r}-t{n}-{j}`; after `commit()`
-//!    returns, the child prints `ACK n` and flushes stdout.
+//!    returns, its thread prints `ACK n` and flushes stdout.
 //! 2. the parent kills the child hard (TerminateProcess / SIGKILL) after a
 //!    random delay, then reopens the database (running recovery).
 //! 3. checks: every ACKed transaction is fully present (durability), and
-//!    every transaction is either fully present or fully absent (atomicity).
+//!    every transaction is either fully present or fully absent (atomicity),
+//!    with no gap before the last present one (commit order).
 //!
 //! A process kill keeps data already handed to the OS (page cache). It does
 //! not simulate power loss; see docs/loopdb/03-wal-and-recovery.md for what
@@ -20,12 +22,14 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use loopdb::{BTree, Database, Options, CATALOG_ROOT};
 
 const KEYS_PER_TXN: u32 = 5;
+const WRITERS: u64 = 4;
 
 fn key(round: u32, txn: u64, j: u32) -> Vec<u8> {
     format!("r{round:05}-t{txn:07}-{j}").into_bytes()
@@ -34,19 +38,25 @@ fn key(round: u32, txn: u64, j: u32) -> Vec<u8> {
 fn child(dir: &str, round: u32) -> ! {
     let db = Database::open(format!("{dir}/crash.db"), Options::default()).expect("open");
     let tree = BTree::open(CATALOG_ROOT);
-    let stdout = std::io::stdout();
-    for n in 0u64.. {
-        let mut tx = db.begin_write().expect("begin");
-        for j in 0..KEYS_PER_TXN {
-            let v = format!("value-{round}-{n}-{j}");
-            tree.insert(&mut tx, &key(round, n, j), v.as_bytes())
-                .expect("insert");
+    let next_txn = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..WRITERS {
+            s.spawn(|| loop {
+                let mut tx = db.begin_write().expect("begin");
+                // Taken while holding the writer slot: n follows commit order.
+                let n = next_txn.fetch_add(1, Ordering::Relaxed);
+                for j in 0..KEYS_PER_TXN {
+                    let v = format!("value-{round}-{n}-{j}");
+                    tree.insert(&mut tx, &key(round, n, j), v.as_bytes())
+                        .expect("insert");
+                }
+                tx.commit().expect("commit");
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "ACK {n}").unwrap();
+                out.flush().unwrap();
+            });
         }
-        tx.commit().expect("commit");
-        let mut out = stdout.lock();
-        writeln!(out, "ACK {n}").unwrap();
-        out.flush().unwrap();
-    }
+    });
     unreachable!()
 }
 
@@ -124,12 +134,25 @@ fn main() {
                 "round {round}: ACKed txn {n} lost (durability)"
             );
         }
-        let last = acked.last().copied().map_or(0, |n| n + 1);
-        let mut extra = 0;
-        for n in last..last + 3 {
+        // Every transaction before the highest ACK was appended before it, so it
+        // must be there too, ACKed or not. Above it: at most the WRITERS - 1
+        // others that were in flight, plus one already started by each thread.
+        let last = acked.iter().max().map_or(0, |n| n + 1);
+        for n in 0..last {
+            assert_eq!(
+                present(n),
+                KEYS_PER_TXN,
+                "round {round}: txn {n} missing below ACKed txn {}",
+                last - 1
+            );
+        }
+        let mut extra = last - acked.len() as u64;
+        let mut gap = false;
+        for n in last..last + 2 * WRITERS {
             match present(n) {
-                0 => {}
-                KEYS_PER_TXN => extra += 1, // committed, killed before printing ACK
+                0 => gap = true,
+                KEYS_PER_TXN if !gap => extra += 1, // killed before printing ACK
+                KEYS_PER_TXN => panic!("round {round}: txn {n} present after a missing one"),
                 k => panic!(
                     "round {round}: txn {n} partially present ({k}/{KEYS_PER_TXN}) (atomicity)"
                 ),

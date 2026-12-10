@@ -23,7 +23,8 @@
 //! ```
 //!
 //! A transaction is durable once its commit frame has been written and the
-//! file fsynced. Recovery keeps every frame up to the last valid commit frame
+//! file fsynced. One fsync may cover several transactions (group commit, see
+//! docs/loopdb/11-group-commit.md). Recovery keeps every frame up to the last valid commit frame
 //! and drops the rest (a torn tail or an uncommitted transaction).
 
 use std::fs::{File, OpenOptions};
@@ -132,6 +133,12 @@ impl Wal {
         if discarded_bytes > 0 {
             // Cut the tail so new frames never sit next to stale bytes.
             set_len_traced(&file, path, committed_len)?;
+        }
+        if discarded_bytes > 0 || frames > 0 {
+            // The frames just accepted may exist only in the OS page cache: a
+            // process killed between write and fsync leaves exactly that. They
+            // must be on disk before the checkpoint that follows recovery
+            // overwrites main-file pages with them.
             sync_traced(&file, path, false)?;
         }
 
@@ -177,9 +184,10 @@ impl Wal {
         Ok(())
     }
 
-    /// Append one transaction (its dirty pages, in order) and fsync.
+    /// Append one transaction (its dirty pages, in order) WITHOUT fsync: it is
+    /// not durable until a later fsync of this file succeeds.
     /// Returns the file index of the first frame written.
-    pub fn append_commit(&mut self, pages: &[(PageId, &Page)], db_size: u32) -> Result<u64> {
+    pub fn append_txn(&mut self, pages: &[(PageId, &Page)], db_size: u32) -> Result<u64> {
         assert!(!pages.is_empty(), "empty commit");
         let mut buf = Vec::with_capacity(pages.len() * FRAME_SIZE as usize);
         for (i, (page_id, page)) in pages.iter().enumerate() {
@@ -196,10 +204,9 @@ impl Wal {
         }
 
         let offset = HEADER_SIZE + self.frames * FRAME_SIZE;
-        // One write() for the whole transaction, then one fsync: this is
-        // where commit latency comes from (see docs/loopdb/03-wal-and-recovery.md).
+        // One write() for the whole transaction. The fsync, where commit latency
+        // comes from, is shared: see `Inner::wait_durable` in db.rs.
         write_all_at_traced(&self.file, &self.path, &buf, offset)?;
-        sync_traced(&self.file, &self.path, true)?;
 
         let first = self.frames;
         self.frames += pages.len() as u64;

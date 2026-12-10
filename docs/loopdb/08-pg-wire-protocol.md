@@ -229,7 +229,7 @@ Máy: laptop Windows 11, NTFS, SSD, loopback TCP. Ngày 2026-12-02. Chạy lại
 
 **Cách đọc bảng:**
 
-- **Autocommit bị chặn bởi fsync.** `FlushFileBuffers` trên SSD laptop mất khoảng 1 ms, và mọi thứ khác nhỏ hơn nhiều. Giảm số fsync bằng **group commit** (một fsync cho nhiều giao dịch của nhiều kết nối đang chờ; doc 03 câu hỏi 4) là tối ưu lớn nhất còn lại cho ghi.
+- **Autocommit bị chặn bởi fsync.** `FlushFileBuffers` trên SSD laptop mất khoảng 1 ms, và mọi thứ khác nhỏ hơn nhiều. Giảm số fsync bằng **group commit** (một fsync cho nhiều giao dịch của nhiều kết nối đang chờ; [loopdb 11](11-group-commit.md)), đã làm ở giai đoạn 5. Một client như trong bảng này không được lợi; nhiều client ghi song song thì có.
 - **Khoảng cách wire so với trong tiến trình** (83 so với 17,6 µs) là vòng hỏi đáp TCP loopback cộng client Python (dựng chuỗi, phân tích message). Client JDBC với pipelining và batch sẽ thu hẹp khoảng này. Số đo JDBC là việc của giai đoạn 5.
 - Các con số này không phải benchmark nghiêm túc: chưa khởi động nóng, một client, một máy. Phương pháp đo đầy đủ và so sánh với PostgreSQL/SQLite trên cùng máy là việc của giai đoạn 5.
 

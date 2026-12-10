@@ -103,7 +103,11 @@ pub fn set_len_traced(file: &File, path: &Path, len: u64) -> io::Result<()> {
 
 /// fsync (`sync_all`) or fdatasync (`sync_data`), recorded in the I/O trace.
 /// The trace treats both as a barrier for the file's data and size.
+///
+/// Other threads may write to the file while the fsync runs. The trace only
+/// counts operations recorded before the fsync *started* as covered by it.
 pub fn sync_traced(file: &File, path: &Path, data_only: bool) -> io::Result<()> {
+    let covers = trace::before_sync(path)?;
     if data_only {
         file.sync_data()?;
     } else {
@@ -111,6 +115,7 @@ pub fn sync_traced(file: &File, path: &Path, data_only: bool) -> io::Result<()> 
     }
     trace::record(path, || trace::Op::Sync {
         path: path.to_path_buf(),
+        covers,
     });
     Ok(())
 }
@@ -128,7 +133,11 @@ pub fn sync_traced(file: &File, path: &Path, data_only: bool) -> io::Result<()> 
 pub mod trace {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
+    /// Runs right before the real fsync of a file; may block (to hold an fsync
+    /// "in progress") or return an error (to simulate a failing disk).
+    pub type SyncHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
     #[derive(Debug, Clone)]
     pub enum Op {
@@ -141,8 +150,11 @@ pub mod trace {
             path: PathBuf,
             len: u64,
         },
+        /// A completed fsync. Only operations with a trace index below
+        /// `covers` are guaranteed on disk: later ones raced with it.
         Sync {
             path: PathBuf,
+            covers: usize,
         },
         /// Test marker, e.g. "transaction n was acknowledged".
         Mark(u64),
@@ -150,6 +162,43 @@ pub mod trace {
 
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static STATE: Mutex<Option<(PathBuf, Vec<Op>)>> = Mutex::new(None);
+
+    static HOOKED: AtomicBool = AtomicBool::new(false);
+    static HOOKS: Mutex<Vec<(PathBuf, SyncHook)>> = Mutex::new(Vec::new());
+
+    /// Install a hook for every fsync of files under `dir` (tests only).
+    pub fn set_sync_hook(dir: &Path, hook: SyncHook) {
+        let mut hooks = HOOKS.lock().unwrap();
+        hooks.retain(|(d, _)| d != dir);
+        hooks.push((dir.to_path_buf(), hook));
+        HOOKED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_sync_hook(dir: &Path) {
+        HOOKS.lock().unwrap().retain(|(d, _)| d != dir);
+    }
+
+    /// Runs the hook, if any, and returns how many operations precede the fsync.
+    pub(crate) fn before_sync(path: &Path) -> std::io::Result<usize> {
+        let covers = if ENABLED.load(Ordering::Relaxed) {
+            STATE.lock().unwrap().as_ref().map_or(0, |(_, o)| o.len())
+        } else {
+            0
+        };
+        if HOOKED.load(Ordering::Relaxed) {
+            // Clone out of the lock: a blocking hook must not block other files.
+            let hook = HOOKS
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(d, _)| path.starts_with(d))
+                .map(|(_, h)| h.clone());
+            if let Some(hook) = hook {
+                hook(path)?;
+            }
+        }
+        Ok(covers)
+    }
 
     /// Start recording operations on files under `dir` (other tests running in
     /// the same process are ignored).

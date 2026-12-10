@@ -77,15 +77,14 @@ App                  WriteTxn               WAL file           OS / đĩa
  │                      │ sửa bản copy          │                   │
  │ commit()             │                       │                   │
  │─────────────────────►│ seal: tính CRC từng trang                  │
- │                      │ append_commit ───────►│ 1 lệnh write()    │
+ │                      │ append_txn ──────────►│ 1 lệnh write()    │
  │                      │                       │──────────────────►│ vào page cache
- │                      │                       │ fsync ───────────►│ ép xuống đĩa
+ │                      │ thêm vào WAL index,   │                   │
+ │                      │ mx = frame cuối, cache│                   │
+ │                      │ nhả slot writer       │                   │
+ │                      │ wait_durable ────────►│ fsync chung ─────►│ ép xuống đĩa
  │                      │                       │◄──────────────────│ xong
- │                      │ công bố frame mới     │                   │
- │                      │ vào WAL index (mx++)  │                   │
- │                      │ đưa trang vào cache   │                   │
- │                      │ (nếu WAL dài) checkpoint                  │
- │◄─────────────────────│ nhả slot writer        │                   │
+ │◄─────────────────────│ durable = frame cuối  │                   │
 ```
 
 1. **`begin_write`** (`db.rs`): chờ slot writer duy nhất (tối đa `writer_wait`, mặc định 5 giây; quá hạn thì `Error::Busy`). Ghi nhận snapshot hiện tại.
@@ -93,10 +92,9 @@ App                  WriteTxn               WAL file           OS / đĩa
 3. **`commit`**:
    - tính CRC cho từng trang bẩn (`seal`);
    - ghi mọi trang bẩn thành các frame liên tiếp trong **một lệnh `write`**, frame cuối mang dấu commit (kích thước DB);
-   - **fsync** WAL. Đây là điểm "commit bền": hàm `commit()` chỉ trả `Ok` sau bước này;
-   - công bố: thêm số frame mới vào WAL index trong RAM, tăng `mx`. Từ lúc này snapshot mới thấy dữ liệu;
-   - nếu WAL đã có ≥ `checkpoint_after_frames` frame thì checkpoint;
-   - nhả slot writer.
+   - thêm frame mới vào WAL index trong RAM, tăng `mx`, rồi **nhả slot writer**. Writer kế tiếp thấy dữ liệu này, reader thì chưa;
+   - chờ **fsync** WAL, dùng chung với các giao dịch khác ([loopdb 11](11-group-commit.md)). Đây là điểm "commit bền": `commit()` chỉ trả `Ok` sau bước này, và từ lúc này reader mới thấy dữ liệu;
+   - nếu WAL đã có ≥ `checkpoint_after_frames` frame thì giao dịch giữ slot, chờ fsync, checkpoint, rồi mới nhả slot.
 4. **Rollback**: chỉ việc bỏ `dirty`. Không có gì trên đĩa cần hoàn tác, vì trang chưa commit không bao giờ rời RAM.
 
 ## 4. Luồng đọc

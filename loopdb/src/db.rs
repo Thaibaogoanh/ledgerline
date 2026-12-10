@@ -8,9 +8,14 @@
 //! * At most one write transaction runs at a time. It reads through its own
 //!   snapshot and modifies private copies of pages. Readers never see those
 //!   copies, so readers never wait for the writer and vice versa.
-//! * Commit appends the private pages to the WAL, fsyncs, then publishes the
-//!   new frames in the in-memory WAL index.
-//! * Checkpoint copies committed page images from the WAL into the main file,
+//! * Commit appends the private pages to the WAL, hands the writer slot to the
+//!   next transaction, then waits until an fsync covers its frames. One fsync
+//!   serves every transaction appended before it started (group commit, see
+//!   docs/loopdb/11-group-commit.md).
+//! * Hence two horizons. Writers build on the last *appended* transaction
+//!   (`State::mx`); readers only see the last *durable* one (`State::durable`),
+//!   so nobody is shown data that a power cut could take back.
+//! * Checkpoint copies durable page images from the WAL into the main file,
 //!   fsyncs it, and resets the WAL once no reader needs the old frames.
 //!
 //! Lock order (always acquired in this order): writer slot → wal_gen → state
@@ -79,7 +84,11 @@ pub struct Stats {
     pub last_frame: u64,
     pub backfilled_frame: u64,
     pub active_readers: usize,
+    /// Last global frame covered by a successful fsync (`<= last_frame`).
+    pub durable_frame: u64,
     pub commits: u64,
+    /// Commit fsyncs of the WAL; fewer than `commits` when commits were grouped.
+    pub commit_fsyncs: u64,
     pub checkpoints: u64,
     pub wal_resets: u64,
     pub cache: CacheStats,
@@ -93,9 +102,16 @@ struct State {
     index: HashMap<PageId, Vec<u64>>,
     /// Global number of the frame just before WAL file index 0.
     frame_base: u64,
-    /// Last committed global frame number.
+    /// Last appended commit frame and the database size it recorded: what the
+    /// next writer builds on. May be ahead of `durable`.
     mx: u64,
     db_size: u32,
+    /// Last commit covered by a successful fsync: what new readers see.
+    durable: Snapshot,
+    /// A thread is running the shared fsync right now.
+    syncing: bool,
+    /// An fsync failed: frames after `durable` will never be acknowledged.
+    sync_failed: bool,
     /// Every frame `<= backfilled` has been copied into the main file.
     backfilled: u64,
     /// Snapshot `mx` → number of live transactions holding it.
@@ -107,15 +123,22 @@ struct Inner {
     main: File,
     wal: Mutex<Wal>,
     wal_reader: File,
+    /// Separate handle for the shared fsync, so that it runs without the `wal`
+    /// mutex, and (Windows serializes I/O per handle) while others append.
+    wal_sync: File,
+    wal_path: PathBuf,
     /// Held shared while a page is resolved and read; held exclusively while
     /// the WAL is reset, so no reader ever reads a frame being discarded.
     wal_gen: RwLock<()>,
     state: Mutex<State>,
+    /// Signalled (with `state`) when a shared fsync finishes.
+    durable_cv: Condvar,
     writer_busy: Mutex<bool>,
     writer_cv: Condvar,
     cache: PageCache,
     poisoned: AtomicBool,
     commits: AtomicU64,
+    commit_fsyncs: AtomicU64,
     checkpoints: AtomicU64,
     wal_resets: AtomicU64,
     opts: Options,
@@ -145,6 +168,8 @@ impl Database {
         let wal_path = wal_path_for(&path);
         let (wal, recovered) = Wal::open(&wal_path)?;
         let wal_reader = OpenOptions::new().read(true).open(&wal_path)?;
+        // FlushFileBuffers needs a handle with write access.
+        let wal_sync = OpenOptions::new().read(true).write(true).open(&wal_path)?;
 
         let main_pages = (main.metadata()?.len() / PAGE_SIZE as u64) as u32;
         let mut index: HashMap<PageId, Vec<u64>> = HashMap::new();
@@ -159,20 +184,28 @@ impl Database {
             main,
             wal: Mutex::new(wal),
             wal_reader,
+            wal_sync,
+            wal_path,
             wal_gen: RwLock::new(()),
             state: Mutex::new(State {
                 index,
                 frame_base: 0,
                 mx,
                 db_size,
+                // Wal::open fsynced every frame it accepted.
+                durable: Snapshot { mx, db_size },
+                syncing: false,
+                sync_failed: false,
                 backfilled: 0,
                 readers: BTreeMap::new(),
             }),
+            durable_cv: Condvar::new(),
             writer_busy: Mutex::new(false),
             writer_cv: Condvar::new(),
             cache: PageCache::new(opts.cache_pages),
             poisoned: AtomicBool::new(false),
             commits: AtomicU64::new(0),
+            commit_fsyncs: AtomicU64::new(0),
             checkpoints: AtomicU64::new(0),
             wal_resets: AtomicU64::new(0),
             opts,
@@ -231,7 +264,7 @@ impl Database {
     }
 
     pub fn begin_read(&self) -> ReadTxn {
-        let snap = self.inner.register_snapshot();
+        let snap = self.inner.register_snapshot(false);
         ReadTxn {
             inner: self.inner.clone(),
             snap,
@@ -259,7 +292,7 @@ impl Database {
         *busy = true;
         drop(busy);
 
-        let snap = self.inner.register_snapshot();
+        let snap = self.inner.register_snapshot(true);
         Ok(WriteTxn {
             inner: self.inner.clone(),
             snap,
@@ -273,9 +306,13 @@ impl Database {
     /// reader still needs them. Waits for the writer slot.
     pub fn checkpoint(&self) -> Result<()> {
         let mut tx = self.begin_write()?;
+        let appended = tx.snap.mx;
         // The checkpoint itself must not count as a reader of old frames.
         tx.finish_snapshot();
-        let result = tx.inner.checkpoint_locked();
+        let result = tx
+            .inner
+            .wait_durable(appended)
+            .and_then(|()| tx.inner.checkpoint_locked());
         drop(tx); // releases the writer slot
         result
     }
@@ -287,9 +324,11 @@ impl Database {
             db_size_pages: st.db_size,
             wal_frames,
             last_frame: st.mx,
+            durable_frame: st.durable.mx,
             backfilled_frame: st.backfilled,
             active_readers: st.readers.values().sum(),
             commits: self.inner.commits.load(Ordering::Relaxed),
+            commit_fsyncs: self.inner.commit_fsyncs.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.load(Ordering::Relaxed),
             wal_resets: self.inner.wal_resets.load(Ordering::Relaxed),
             cache: self.inner.cache.stats(),
@@ -299,11 +338,15 @@ impl Database {
 }
 
 impl Inner {
-    fn register_snapshot(&self) -> Snapshot {
+    fn register_snapshot(&self, for_writer: bool) -> Snapshot {
         let mut st = self.state.lock().unwrap();
-        let snap = Snapshot {
-            mx: st.mx,
-            db_size: st.db_size,
+        let snap = if for_writer {
+            Snapshot {
+                mx: st.mx,
+                db_size: st.db_size,
+            }
+        } else {
+            st.durable
         };
         *st.readers.entry(snap.mx).or_insert(0) += 1;
         snap
@@ -322,6 +365,50 @@ impl Inner {
     fn release_writer(&self) {
         *self.writer_busy.lock().unwrap() = false;
         self.writer_cv.notify_one();
+    }
+
+    /// Block until every frame `<= target` is on disk.
+    ///
+    /// Leader/follower group commit: the first waiter becomes the leader and
+    /// runs one fsync for everything appended so far; waiters arriving during
+    /// that fsync sleep, and one of them leads the next. There is no timer: a
+    /// group is simply whatever was appended while the previous fsync ran.
+    fn wait_durable(&self, target: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.durable.mx >= target {
+                return Ok(());
+            }
+            if st.sync_failed {
+                return Err(Error::Poisoned);
+            }
+            if st.syncing {
+                st = self.durable_cv.wait(st).unwrap();
+                continue;
+            }
+            st.syncing = true;
+            // Fixed BEFORE the fsync starts: frames appended while it runs may
+            // or may not be included, so they wait for the next one.
+            let goal = Snapshot {
+                mx: st.mx,
+                db_size: st.db_size,
+            };
+            drop(st);
+            let synced = sync_traced(&self.wal_sync, &self.wal_path, true);
+            st = self.state.lock().unwrap();
+            st.syncing = false;
+            self.durable_cv.notify_all();
+            if let Err(e) = synced {
+                // We cannot know what reached the disk, and retrying is unsafe
+                // (the kernel may have dropped the dirty pages): fail the whole
+                // group and refuse further writes.
+                st.sync_failed = true;
+                self.poisoned.store(true, Ordering::SeqCst);
+                return Err(e.into());
+            }
+            st.durable = goal;
+            self.commit_fsyncs.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Read the version of `id` visible to `snap`.
@@ -366,7 +453,11 @@ impl Inner {
         let (limit, todo) = {
             let st = self.state.lock().unwrap();
             let oldest_reader = st.readers.keys().next().copied();
-            let limit = oldest_reader.map_or(st.mx, |r| r.min(st.mx));
+            // Write-ahead rule: never copy a frame into the main file before
+            // the WAL holding it is on disk. Callers wait for durability first;
+            // the bound keeps the rule true here regardless.
+            let newest = st.durable.mx;
+            let limit = oldest_reader.map_or(newest, |r| r.min(newest));
             let mut todo: Vec<(PageId, u64)> = st
                 .index
                 .iter()
@@ -465,10 +556,20 @@ impl WriteTxn {
         self.dirty.len()
     }
 
-    /// Make every change durable, then visible to new snapshots.
+    /// Make every change durable, then visible to new readers.
+    ///
+    /// On an I/O error the outcome is unknown until the database is reopened:
+    /// the transaction was not acknowledged, but recovery may still find it.
     pub fn commit(mut self) -> Result<()> {
         let inner = self.inner.clone();
-        if !self.dirty.is_empty() {
+        // Even a transaction that changed nothing may have read frames of a
+        // predecessor that are not durable yet; it must not outrun them.
+        let mut target = self.snap.mx;
+        let wrote = !self.dirty.is_empty();
+        if wrote {
+            if inner.poisoned.load(Ordering::SeqCst) {
+                return Err(Error::Poisoned); // failed while we were running
+            }
             let mut pages: Vec<(PageId, Page)> = self.dirty.drain().collect();
             pages.sort_unstable_by_key(|(id, _)| *id);
             for (_, p) in pages.iter_mut() {
@@ -478,11 +579,11 @@ impl WriteTxn {
 
             let first = {
                 let mut wal = inner.wal.lock().unwrap();
-                match wal.append_commit(&refs, self.db_size) {
+                match wal.append_txn(&refs, self.db_size) {
                     Ok(first) => first,
                     Err(e) => {
-                        // After a failed write or fsync we cannot know what
-                        // reached the disk; refuse further writes.
+                        // After a failed write we cannot know what reached
+                        // the file; refuse further writes.
                         inner.poisoned.store(true, Ordering::SeqCst);
                         return Err(e);
                     }
@@ -497,29 +598,54 @@ impl WriteTxn {
                     st.index.entry(*pid).or_default().push(g);
                     frames.push(g);
                 }
+                // Visible to the next writer, not yet to readers.
                 st.mx = *frames.last().unwrap();
                 st.db_size = self.db_size;
+                target = st.mx;
             }
             for ((pid, page), g) in pages.into_iter().zip(frames) {
                 inner.cache.insert((pid, g), Arc::new(page));
             }
-            inner.commits.fetch_add(1, Ordering::Relaxed);
         }
 
         self.finish_snapshot();
         let wal_frames = inner.wal.lock().unwrap().frames();
         if wal_frames >= inner.opts.checkpoint_after_frames {
+            // Checkpointing needs the writer slot AND a durable WAL, so this
+            // one commit waits for its fsync before letting the next writer in.
+            inner.wait_durable(target)?;
             // The commit is already durable; a failed checkpoint is retried
             // by the next one and does not change the commit's outcome.
             let _ = inner.checkpoint_locked();
+            self.release_slot();
+        } else {
+            // Let the next writer append while we wait: that is what fills the
+            // next group.
+            self.release_slot();
+            inner.wait_durable(target)?;
         }
-        self.finished = true;
-        inner.release_writer();
+        if wrote {
+            inner.commits.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    /// Explicit rollback (same as dropping the transaction).
-    pub fn rollback(self) {}
+    /// Discard the changes, release the writer slot, then wait until what this
+    /// transaction *read* is durable. Use it whenever the caller will act on
+    /// something learned inside the transaction (a duplicate-key error, say):
+    /// the row it collided with may belong to a commit still being fsynced.
+    /// Dropping the transaction also rolls back, without the wait.
+    pub fn rollback(mut self) -> Result<()> {
+        let target = self.snap.mx;
+        self.finish_snapshot();
+        self.release_slot();
+        self.inner.wait_durable(target)
+    }
+
+    fn release_slot(&mut self) {
+        self.finished = true;
+        self.inner.release_writer();
+    }
 
     fn finish_snapshot(&mut self) {
         if !self.finished && self.snap.mx != u64::MAX {

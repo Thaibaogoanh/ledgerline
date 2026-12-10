@@ -28,22 +28,23 @@ ledger.db-wal
 - **CRC của frame** tính trên 16 byte đầu của header cộng toàn bộ ảnh trang. Frame rách (ghi dở) gần như chắc chắn sai CRC.
 - **Salt** là giá trị ngẫu nhiên mới cho mỗi *thế hệ* WAL (mỗi lần reset). Sau khi reset, file bị cắt và ghi lại từ đầu, nhưng nếu việc cắt chưa kịp bền thì có thể còn sót frame của thế hệ cũ phía sau. Các frame đó mang salt cũ nên không bao giờ bị nhầm là hợp lệ.
 
-## 3. Giao thức commit (`wal.rs::append_commit`, `db.rs::commit`)
+## 3. Giao thức commit (`wal.rs::append_txn`, `db.rs::commit`)
 
 ```
 1. seal mọi trang bẩn (CRC trong trang)
 2. dựng buffer: frame_1 … frame_n (frame_n mang dấu commit)
 3. pwrite(buffer, offset = header + số_frame × FRAME_SIZE)   ← 1 syscall
-4. fdatasync(wal)                                             ← điểm bền
-5. công bố: WAL index += các frame mới, mx = frame cuối
-6. trả Ok cho người gọi
+4. WAL index += các frame mới, mx = frame cuối; nhả writer slot (chỉ writer kế tiếp thấy)
+5. fdatasync(wal), dùng chung với các giao dịch khác          ← điểm bền
+6. durable = frame cuối đã fsync (từ đây reader mới thấy)
+7. trả Ok cho người gọi
 ```
 
 **Vì sao đúng:**
 
-- Trước bước 4, chết ở đâu cũng không sao: frame commit chưa chắc nằm bền trên đĩa, nên khôi phục sẽ bỏ cả giao dịch → atomicity.
-- Sau bước 4, mọi frame của giao dịch đã bền → khôi phục sẽ nhận → durability.
-- Bước 5 sau bước 4, nên **không ai đọc thấy dữ liệu chưa bền**. Nếu đảo thứ tự, một reader có thể thấy giao dịch rồi giao dịch đó lại mất sau sự cố (lỗi kiểu "dirty read qua crash").
+- Trước bước 5, chết ở đâu cũng không sao: frame commit chưa chắc nằm bền trên đĩa, nên khôi phục sẽ bỏ cả giao dịch → atomicity.
+- Sau bước 5, mọi frame của giao dịch đã bền → khôi phục sẽ nhận → durability.
+- Bước 6 sau bước 5, nên **không reader nào thấy dữ liệu chưa bền**. Writer kế tiếp thì được xây trên dữ liệu đó, vì nó cũng chỉ ACK sau một fsync phủ cả hai ([loopdb 11](11-group-commit.md)). Nếu đảo thứ tự, một reader có thể thấy giao dịch rồi giao dịch đó lại mất sau sự cố (lỗi kiểu "dirty read qua crash").
 
 **Vì sao không cần UNDO.** Trang chưa commit chỉ sống trong `WriteTxn.dirty` (RAM) và không bao giờ được ghi vào WAL trước bước commit, cũng không vào file chính. Đây là chính sách **no-steal**: buffer pool không được "đánh cắp" trang của giao dịch chưa commit để ghi xuống đĩa. Không có gì chưa commit trên đĩa thì không có gì phải hoàn tác. Cái giá là giao dịch ghi phải vừa RAM.
 
@@ -58,7 +59,7 @@ for i = 0, 1, 2, ...:
     pending += frame i
     frame i là frame commit?               có → committed += pending; pending = []
 cắt file về: header + |committed| × FRAME_SIZE   (bỏ pending và phần rác)
-fsync
+fsync   ← kể cả khi không cắt gì: frame vừa nhận có thể chỉ nằm trong page cache (loopdb 11 §5)
 ```
 
 Sau đó `Database::open` dựng WAL index (trang → các số frame), đặt `mx` = frame cuối, `db_size` = giá trị trong frame commit cuối, rồi **checkpoint ngay** để file chính bắt kịp và WAL trở lại rỗng.
@@ -71,7 +72,7 @@ Sau đó `Database::open` dựng WAL index (trang → các số frame), đặt `
 
 WAL không thể dài mãi: khôi phục chậm dần, và đọc một trang phải tra WAL index. Checkpoint (`db.rs::checkpoint_locked`):
 
-1. `limit = min(snapshot của reader cũ nhất, mx)`. Không chép phiên bản mà một reader cũ hơn không được thấy;
+1. `limit = min(snapshot của reader cũ nhất, durable.mx)`: không chép frame chưa fsync. Không chép phiên bản mà một reader cũ hơn không được thấy;
 2. với mỗi trang, lấy phiên bản mới nhất có frame ≤ `limit` mà chưa chép, đọc từ WAL rồi `pwrite` vào `ledger.db` tại `id × 8192`;
 3. **fsync `ledger.db`**;
 4. xóa bản cũ `(id, 0)` của các trang đó khỏi cache;
@@ -113,7 +114,7 @@ ARIES (Mohan et al., 1992) là thuật toán tổng quát mà PostgreSQL và Inn
 
 ## 8. Câu hỏi tự kiểm tra
 
-1. Vì sao công bố frame vào WAL index **sau** fsync? Đảo lại thì lỗi gì xuất hiện?
+1. Vì sao chỉ cho reader thấy frame mới **sau** fsync? Đảo lại thì lỗi gì xuất hiện?
 2. Salt bảo vệ khỏi kịch bản nào cụ thể?
 3. Vì sao reset WAL phải chờ tới khi không reader nào giữ snapshot cũ?
 4. Group commit (một fsync cho nhiều giao dịch) thay đổi bước nào trong giao thức commit, và ảnh hưởng tới latency của từng giao dịch thế nào?

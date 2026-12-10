@@ -33,6 +33,10 @@ pub const SERVER_VERSION: &str = "16.0 (loopdb 0.2)";
 
 enum TxnState {
     Idle,
+    /// After BEGIN, before the first statement that touches data. The snapshot
+    /// is taken by that statement, as in PostgreSQL: a transaction that starts
+    /// with a write has read nothing and cannot conflict with anyone.
+    Begun,
     InRead(ReadTxn),
     InWrite(WriteTxn),
     Failed,
@@ -110,7 +114,7 @@ impl Session {
     pub fn status(&self) -> u8 {
         match self.state {
             TxnState::Idle => b'I',
-            TxnState::InRead(_) | TxnState::InWrite(_) => b'T',
+            TxnState::Begun | TxnState::InRead(_) | TxnState::InWrite(_) => b'T',
             TxnState::Failed => b'E',
         }
     }
@@ -156,7 +160,9 @@ impl Session {
                 let p = match &self.state {
                     TxnState::InRead(r) => plan(r, stmt),
                     TxnState::InWrite(w) => plan(w, stmt),
-                    TxnState::Idle | TxnState::Failed => plan(&self.db.begin_read(), stmt),
+                    TxnState::Idle | TxnState::Begun | TxnState::Failed => {
+                        plan(&self.db.begin_read(), stmt)
+                    }
                 }?;
                 Ok(Description {
                     params: p.params,
@@ -183,7 +189,7 @@ impl Session {
                 // by keeping the current transaction.
                 match self.state {
                     TxnState::Failed => return Err(aborted()),
-                    TxnState::Idle => self.state = TxnState::InRead(self.db.begin_read()),
+                    TxnState::Idle => self.state = TxnState::Begun,
                     _ => {}
                 }
                 return Ok(Outcome::Command("BEGIN".into()));
@@ -198,7 +204,10 @@ impl Session {
                 };
             }
             Statement::Rollback => {
-                self.state = TxnState::Idle; // dropping the txn discards its pages
+                let state = std::mem::replace(&mut self.state, TxnState::Idle);
+                if let TxnState::InWrite(w) = state {
+                    w.rollback()?; // discards its pages
+                }
                 return Ok(Outcome::Command("ROLLBACK".into()));
             }
             _ => {}
@@ -210,7 +219,12 @@ impl Session {
         if result.is_err() && !matches!(self.state, TxnState::Idle) {
             // Any error inside an explicit transaction aborts it; the writer
             // slot and private pages are released right away.
-            self.state = TxnState::Failed;
+            let state = std::mem::replace(&mut self.state, TxnState::Failed);
+            if let TxnState::InWrite(w) = state {
+                // The client may act on this error (a duplicate key means
+                // "already done"), so what caused it must be durable first.
+                w.rollback()?;
+            }
         }
         result
     }
@@ -238,10 +252,15 @@ impl Session {
         }
 
         if is_write(stmt) {
+            if matches!(self.state, TxnState::Begun) {
+                self.state = TxnState::InWrite(self.db.begin_write()?);
+            }
             // Upgrade an explicit read transaction to the writer.
             if let TxnState::InRead(r) = &self.state {
                 let w = self.db.begin_write()?;
                 if w.snapshot().mx != r.snapshot().mx {
+                    // Wait for the other commit, so that a retry sees it.
+                    w.rollback()?;
                     return Err(Error::sql(
                         "40001",
                         "could not serialize access due to concurrent update",
@@ -257,22 +276,31 @@ impl Session {
                 }
                 TxnState::Idle => {
                     let mut w = self.db.begin_write()?;
-                    let p = plan(&w, stmt)?;
-                    on_columns(&p.columns)?;
-                    let out = run_write(&mut w, &p, params, sink)?;
-                    w.commit()?;
-                    Ok(out)
+                    let result = plan(&w, stmt).and_then(|p| {
+                        on_columns(&p.columns)?;
+                        run_write(&mut w, &p, params, sink)
+                    });
+                    match result {
+                        Ok(out) => w.commit().map(|()| out),
+                        Err(e) => {
+                            w.rollback()?; // see execute(): errors wait too
+                            Err(e)
+                        }
+                    }
                 }
                 _ => unreachable!(),
             }
         } else {
+            if matches!(self.state, TxnState::Begun) {
+                self.state = TxnState::InRead(self.db.begin_read());
+            }
             match &self.state {
                 TxnState::InRead(r) => run_read_stmt(r, stmt, params, on_columns, sink),
                 TxnState::InWrite(w) => run_read_stmt(w, stmt, params, on_columns, sink),
                 TxnState::Idle => {
                     run_read_stmt(&self.db.begin_read(), stmt, params, on_columns, sink)
                 }
-                TxnState::Failed => unreachable!(),
+                TxnState::Begun | TxnState::Failed => unreachable!(),
             }
         }
     }

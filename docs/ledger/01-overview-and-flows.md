@@ -107,7 +107,7 @@ Thứ tự **DB commit rồi mới offset commit** là quyết định quan tr�
 | Ràng buộc DB | `CHECK (balance >= 0)` | loopdb chưa có `CHECK` |
 | **SERIALIZABLE + retry** | DB phát hiện xung đột, hủy một bên với `40001` | **Chọn cách này**, chạy được trên cả hai DB |
 
-Trên loopdb, giao dịch bắt đầu bằng snapshot đọc. Khi gặp lệnh ghi đầu tiên, session xin quyền writer. Nếu trong lúc đó đã có ai commit (`mx` của snapshot khác `mx` hiện tại), loopdb trả `40001`. Đây chính là luật `SQLITE_BUSY_SNAPSHOT` (xem [loopdb 07](../loopdb/07-sql-layer.md)). Trên PostgreSQL, `setTransactionIsolation(SERIALIZABLE)` bật SSI (Serializable Snapshot Isolation). SSI theo dõi phụ thuộc đọc-ghi giữa các giao dịch và hủy một bên khi có chu trình nguy hiểm.
+Trên loopdb, giao dịch lấy snapshot đọc ở câu SELECT đầu tiên. Khi gặp lệnh ghi đầu tiên, session xin quyền writer. Nếu trong lúc đó đã có ai commit (`mx` của snapshot khác `mx` hiện tại), loopdb trả `40001`. Đây chính là luật `SQLITE_BUSY_SNAPSHOT` (xem [loopdb 07](../loopdb/07-sql-layer.md)). Trên PostgreSQL, `setTransactionIsolation(SERIALIZABLE)` bật SSI (Serializable Snapshot Isolation). SSI theo dõi phụ thuộc đọc-ghi giữa các giao dịch và hủy một bên khi có chu trình nguy hiểm.
 
 `Ledger.inTx` chạy lại giao dịch khi gặp:
 
@@ -159,7 +159,7 @@ Vì sao chững lại ở khoảng 350/s: sau khi chia fsync, mỗi settlement v
 
 `transactionPerBatch(false)` quay về một giao dịch mỗi bản ghi. Test `one_transaction_per_record_gives_the_same_balances...` chứng minh hai chế độ cho cùng số dư.
 
-Hướng tăng tiếp (giai đoạn 5): đọc số dư của cả batch bằng một câu `WHERE (account, asset) IN (...)`; pipeline nhiều batch; group commit trong loopdb.
+Hướng tăng tiếp (giai đoạn 5): đọc số dư của cả batch bằng một câu `WHERE (account, asset) IN (...)`; pipeline nhiều batch trên nhiều kết nối, để tận dụng [group commit của loopdb](../loopdb/11-group-commit.md) (một kết nối thì không có gì để gom).
 
 ## 6. Bất biến được kiểm sau mọi test
 

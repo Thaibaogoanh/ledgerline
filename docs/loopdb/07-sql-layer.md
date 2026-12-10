@@ -301,8 +301,9 @@ Câu lệnh nhiều dòng lỗi giữa chừng (dòng thứ 2 trùng khóa) khô
 ## 7. Session: máy trạng thái giao dịch
 
 ```
-            BEGIN                       ghi lần đầu
-   Idle ───────────► InRead ─────────────────────────► InWrite
+   Idle ──BEGIN──► Begun ──ghi ngay──► InWrite   (chưa đọc gì nên không thể 40001)
+                     │ đọc lần đầu      ghi lần đầu
+                     └──► InRead ─────────────────────────► InWrite
     ▲  ◄───────────    │   (snapshot vẫn mới nhất?       │
     │ COMMIT/ROLLBACK  │    không → 40001, Failed)       │
     │                  │ lỗi                             │ lỗi
@@ -312,8 +313,8 @@ Câu lệnh nhiều dòng lỗi giữa chừng (dòng thứ 2 trùng khóa) khô
 ```
 
 - **Autocommit:** SELECT lấy một snapshot đọc; câu ghi lấy writer slot, chạy, commit (fsync) rồi trả lời.
-- **`BEGIN`** chỉ lấy snapshot đọc, chưa chiếm writer. Hai session BEGIN rồi chỉ đọc thì không chặn nhau và không chặn ai.
-- **Ghi lần đầu trong BEGIN:** xin writer slot. Nếu từ lúc lấy snapshot đã có ai commit (`mx` khác), giao dịch đọc dữ liệu cũ rồi ghi lên sẽ tạo bất thường (write skew, lost update), nên loopdb **từ chối bằng `40001 serialization_failure`** và client chạy lại. Đây là đúng quy tắc `SQLITE_BUSY_SNAPSHOT` của SQLite.
+- **`BEGIN`** chưa lấy snapshot, chưa chiếm writer; câu lệnh đầu tiên chạm dữ liệu mới lấy, giống PostgreSQL ([loopdb 11 §4](11-group-commit.md#4-những-chỗ-dễ-sai)). Hai session BEGIN rồi chỉ đọc thì không chặn nhau và không chặn ai.
+- **Ghi sau khi đã đọc trong BEGIN:** xin writer slot. Nếu từ lúc lấy snapshot đã có ai commit (`mx` khác), giao dịch đọc dữ liệu cũ rồi ghi lên sẽ tạo bất thường (write skew, lost update), nên loopdb **từ chối bằng `40001 serialization_failure`** và client chạy lại. Đây là đúng quy tắc `SQLITE_BUSY_SNAPSHOT` của SQLite.
 - **Lỗi trong giao dịch** → `Failed`. Mọi lệnh tiếp theo bị từ chối với `25P02` cho tới ROLLBACK; COMMIT ở trạng thái này thực chất là ROLLBACK (tag trả về là `ROLLBACK`), giống PostgreSQL.
 
 **Vì sao mọi giao dịch loopdb đều serializable.** Mọi giao dịch ghi xếp hàng qua một writer. Giao dịch ghi chỉ thấy snapshot mới nhất, vì ghi trên snapshot cũ thì bị 40001. Giao dịch chỉ đọc thấy một snapshot nhất quán. Thứ tự commit vì thế chính là một lịch tuần tự tương đương. PostgreSQL đạt mức SERIALIZABLE bằng SSI (theo dõi phụ thuộc rw giữa các giao dịch chạy song song); loopdb đạt được bằng cách không cho hai writer chạy song song.

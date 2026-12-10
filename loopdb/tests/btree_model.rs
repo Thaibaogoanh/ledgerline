@@ -91,7 +91,7 @@ fn random_operations_match_btreemap() {
             }
 
             if rng.chance(20) {
-                tx.rollback();
+                tx.rollback().unwrap();
                 model = before;
             } else {
                 tx.commit().unwrap();

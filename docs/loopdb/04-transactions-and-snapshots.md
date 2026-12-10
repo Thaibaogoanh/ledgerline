@@ -15,7 +15,7 @@
 
 - Lịch sử ghi luôn tuần tự, nên mức cô lập đạt được là **serializable** cho mọi giao dịch: reader đọc một snapshot nhất quán, còn writer không bao giờ chạy chồng lên nhau. Không có write skew, lost update hay deadlock giữa các writer.
 - B+tree không cần latch (khóa nhẹ trên trang), vì không có hai luồng cùng sửa một trang.
-- Với workload sổ cái, mỗi giao dịch ghi ngắn (vài trang). Throughput bị giới hạn bởi fsync, không phải bởi việc chỉ có một writer. Muốn tăng throughput thì làm group commit, không cần nhiều writer.
+- Với workload sổ cái, mỗi giao dịch ghi ngắn (vài trang). Throughput bị giới hạn bởi fsync, không phải bởi việc chỉ có một writer. Muốn tăng throughput thì làm group commit ([loopdb 11](11-group-commit.md)), không cần nhiều writer.
 
 **Cái giá:** giao dịch ghi chạy lâu sẽ chặn mọi writer khác. Client JDBC nên giữ giao dịch ngắn; `writer_wait` (mặc định 5 giây) giới hạn thời gian chờ và trả lỗi SQLSTATE `55P03` để client retry.
 
@@ -25,7 +25,7 @@
 struct Snapshot { mx: u64, db_size: u32 }
 ```
 
-- `mx`: số thứ tự toàn cục của frame cuối cùng đã commit lúc snapshot bắt đầu. Mọi frame đều có số toàn cục tăng dần **không bao giờ quay lại**, kể cả sau khi WAL reset (`frame_base` cộng dồn).
+- `mx`: số thứ tự toàn cục của frame cuối cùng mà snapshot được thấy: với reader là frame đã **fsync** (`durable`), với writer là frame đã **append** ([loopdb 11 §3](11-group-commit.md#3-hai-mốc-thay-cho-một)). Mọi frame đều có số toàn cục tăng dần **không bao giờ quay lại**, kể cả sau khi WAL reset (`frame_base` cộng dồn).
 - Đọc trang `p` ở snapshot `S`: tìm trong WAL index phiên bản của `p` có số frame lớn nhất mà ≤ `S.mx`. Không có thì lấy bản trong file chính.
 
 ```
@@ -79,9 +79,9 @@ PostgreSQL có đúng vấn đề này: transaction mở lâu giữ `xmin` cũ n
 
 | Khóa | Bảo vệ | Giữ trong bao lâu |
 |---|---|---|
-| `writer_busy` + `Condvar` | Slot writer duy nhất | Suốt giao dịch ghi |
+| `writer_busy` + `Condvar` | Slot writer duy nhất | Từ `begin_write` tới khi append xong WAL (không gồm fsync) |
 | `wal_gen` (RwLock) | Không cho reset WAL khi có người đang đọc frame | Đọc: một lần đọc trang. Ghi: lúc reset |
-| `state` (Mutex) | WAL index, `mx`, `db_size`, danh sách reader | Vài trăm ns |
+| `state` (Mutex) | WAL index, `mx`, `db_size`, `durable`, danh sách reader; đi cùng `durable_cv` | Vài trăm ns, được nhả trong lúc fsync |
 | `wal` (Mutex) | Handle ghi WAL | Một lần append hoặc reset |
 | `cache` (Mutex) | Bảng cache | Một lần get/insert |
 

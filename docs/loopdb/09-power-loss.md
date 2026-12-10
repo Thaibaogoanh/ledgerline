@@ -40,6 +40,8 @@ Workload: 40 giao dịch, mỗi giao dịch chèn 3 khóa (value 300 byte, đủ
 222 op: 97 write, 70 fsync (14 trên file main), 15 lần reset WAL
 ```
 
+Từ khi có group commit, test này còn một bản nhiều luồng, và mỗi `Sync` chỉ tính những op xảy ra trước khi nó bắt đầu; xem [loopdb 11 §6](11-group-commit.md#6-kiểm-chứng).
+
 ## 3. Phát lại: dựng đĩa sau khi cắt điện
 
 Với điểm cắt `c` (cắt điện ngay sau `ops[c-1]`), nội dung mỗi file được tính như sau:
@@ -66,7 +68,7 @@ Mỗi điểm cắt được thử với:
 
 | Mutation | Kết quả |
 |---|---|
-| `append_commit` bỏ `fdatasync` (ACK trước khi WAL bền) | **đỏ**: `cut 6/181 AllLost: acked txn 1 lost` |
+| Commit bỏ `fdatasync` (ACK trước khi WAL bền) | **đỏ**: `cut 6/181 AllLost: acked txn 1 lost` |
 | Checkpoint bỏ `fsync` file main rồi vẫn reset WAL | **đỏ**: `cut 21/208 AllLost: acked txn 3 lost`. Trang chỉ còn trong page cache, còn bản trong WAL đã bị xoá |
 | Code đúng | xanh: 1.115 trạng thái |
 

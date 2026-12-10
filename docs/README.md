@@ -31,6 +31,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 21. [loopdb 09 — Mô phỏng mất điện: ghi lại I/O, dựng lại đĩa sau khi cắt điện](loopdb/09-power-loss.md)
 22. [loopdb 10 — Fuzz parser và giao thức: hai lỗi hạ được server](loopdb/10-fuzzing.md)
 23. [loopdb 11 — Group commit: nhiều giao dịch, một lần fsync](loopdb/11-group-commit.md)
+24. [loopdb 12 — Đăng nhập bằng SCRAM-SHA-256](loopdb/12-scram-authentication.md)
 
 ## Theo thành phần
 

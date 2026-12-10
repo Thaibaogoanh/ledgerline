@@ -10,8 +10,8 @@
 //! └──────┴──────────────────┴───────────────────────┘
 //! ```
 //!
-//! Supported: startup (SSL/GSS refused with 'N', trust authentication),
-//! simple query, extended query (Parse/Bind/Describe/Execute/Close/Sync/
+//! Supported: startup (SSL/GSS refused with 'N'), trust or
+//! SCRAM-SHA-256 authentication, simple query, extended query (Parse/Bind/Describe/Execute/Close/Sync/
 //! Flush), text and binary formats for bigint/boolean/text, ErrorResponse
 //! with SQLSTATE, transaction status in ReadyForQuery.
 
@@ -21,8 +21,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::auth::{self, Exchange, Failure, Users};
 use crate::db::Database;
 use crate::error::Error;
 use crate::sql::ast::Statement;
@@ -34,6 +35,9 @@ use crate::sql::{ColumnInfo, DataType, Value};
 /// a cap, one bogus header makes us allocate gigabytes.
 const MAX_MESSAGE: usize = 64 << 20;
 
+/// The same cap before login, when the sender is nobody yet.
+const MAX_AUTH_MESSAGE: usize = 8 << 10;
+
 const SSL_REQUEST: i32 = 80877103;
 const GSSENC_REQUEST: i32 = 80877104;
 const CANCEL_REQUEST: i32 = 80877102;
@@ -42,10 +46,15 @@ const PROTOCOL_3: i32 = 196608;
 /// Default for `Server::idle_in_transaction_timeout`.
 pub const DEFAULT_IDLE_IN_TRANSACTION: Duration = Duration::from_secs(30);
 
+/// Default for `Server::login_timeout`.
+pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Server {
     db: Database,
     max_connections: usize,
     idle_in_transaction: Duration,
+    login_timeout: Duration,
+    users: Option<Arc<Users>>,
     active: Arc<AtomicUsize>,
     next_pid: AtomicU32,
 }
@@ -56,6 +65,8 @@ impl Server {
             db,
             max_connections,
             idle_in_transaction: DEFAULT_IDLE_IN_TRANSACTION,
+            login_timeout: DEFAULT_LOGIN_TIMEOUT,
+            users: None,
             active: Arc::new(AtomicUsize::new(0)),
             next_pid: AtomicU32::new(1),
         }
@@ -67,6 +78,20 @@ impl Server {
     /// `idle_in_transaction_session_timeout`.
     pub fn idle_in_transaction_timeout(mut self, d: Duration) -> Server {
         self.idle_in_transaction = d;
+        self
+    }
+
+    /// Require SCRAM-SHA-256 logins. Without this, anyone who can connect is
+    /// accepted ("trust").
+    pub fn users(mut self, users: Users) -> Server {
+        self.users = Some(Arc::new(users));
+        self
+    }
+
+    /// Total time a connection may take to finish startup and login. It holds
+    /// a connection slot meanwhile, so strangers must not be able to linger.
+    pub fn login_timeout(mut self, d: Duration) -> Server {
+        self.login_timeout = d;
         self
     }
 
@@ -87,6 +112,7 @@ impl Server {
             let over = active.fetch_add(1, Ordering::SeqCst) >= self.max_connections;
             let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
             let idle = self.idle_in_transaction;
+            let login = (self.users.clone(), self.login_timeout);
             std::thread::Builder::new()
                 .name(format!("conn-{pid}"))
                 .spawn(move || {
@@ -95,7 +121,7 @@ impl Server {
                     // until the server refuses everyone ("too many clients").
                     let _slot = SlotGuard(active);
                     let peer = stream.peer_addr().ok();
-                    if let Err(e) = Connection::run(db, stream, pid, over, idle) {
+                    if let Err(e) = Connection::run(db, stream, pid, over, idle, login) {
                         if e.kind() != io::ErrorKind::UnexpectedEof {
                             eprintln!("connection {pid} ({peer:?}): {e}");
                         }
@@ -148,6 +174,7 @@ impl Connection {
         pid: u32,
         over_limit: bool,
         idle_in_transaction: Duration,
+        (users, login_timeout): (Option<Arc<Users>>, Duration),
     ) -> io::Result<()> {
         // Small request/response messages: disable Nagle so a reply is not
         // held back waiting for the client's delayed ACK (the 40 ms stall).
@@ -162,14 +189,25 @@ impl Connection {
             idle_in_transaction,
             timeout_armed: false,
         };
-        if !c.startup()? {
+        let deadline = Instant::now() + login_timeout;
+        let Some(params) = c.startup(deadline)? else {
             return Ok(());
-        }
+        };
         if over_limit {
             c.error(&Error::sql("53300", "sorry, too many clients already"))?;
             return c.wr.flush();
         }
-        c.send(b'R', &0i32.to_be_bytes())?; // AuthenticationOk (trust)
+        if let Some(users) = &users {
+            if let Err(e) = c.authenticate(users, &params, deadline) {
+                if let Error::Io(io) = e {
+                    return Err(io);
+                }
+                c.fatal(&e)?;
+                return c.wr.flush();
+            }
+        }
+        c.rd.get_ref().set_read_timeout(None)?; // was set by read_before
+        c.send(b'R', &0i32.to_be_bytes())?; // AuthenticationOk
         for (k, v) in [
             ("server_version", SERVER_VERSION),
             ("server_encoding", "UTF8"),
@@ -194,10 +232,12 @@ impl Connection {
     }
 
     /// Handle SSLRequest/GSSENCRequest and the StartupMessage.
-    /// Returns false if the client only wanted to cancel.
-    fn startup(&mut self) -> io::Result<bool> {
+    /// Returns its parameters, or None if the client only wanted to cancel.
+    fn startup(&mut self, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
         loop {
-            let len = read_i32(&mut self.rd)? as usize;
+            let mut len = [0; 4];
+            self.read_before(deadline, &mut len)?;
+            let len = i32::from_be_bytes(len) as usize;
             if !(8..=10_000).contains(&len) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -205,7 +245,7 @@ impl Connection {
                 ));
             }
             let mut body = vec![0; len - 4];
-            self.rd.read_exact(&mut body)?;
+            self.read_before(deadline, &mut body)?;
             let code = i32::from_be_bytes(body[0..4].try_into().unwrap());
             match code {
                 SSL_REQUEST | GSSENC_REQUEST => {
@@ -214,8 +254,8 @@ impl Connection {
                     self.wr.write_all(b"N")?;
                     self.wr.flush()?;
                 }
-                CANCEL_REQUEST => return Ok(false), // not supported; just close
-                PROTOCOL_3 => return Ok(true),      // user/database params ignored
+                CANCEL_REQUEST => return Ok(None), // not supported; just close
+                PROTOCOL_3 => return Ok(Some(body.split_off(4))),
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -224,6 +264,108 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// `read_exact` that gives up at `deadline`, however slowly bytes trickle in.
+    fn read_before(&mut self, deadline: Instant, mut buf: &mut [u8]) -> io::Result<()> {
+        let late = || io::Error::new(io::ErrorKind::TimedOut, "login timed out");
+        while !buf.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            // Windows counts milliseconds, and 0 would mean "forever".
+            let left = left.max(Duration::from_millis(1));
+            self.rd.get_ref().set_read_timeout(Some(left))?;
+            match self.rd.read(buf) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(late())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// SASL exchange with SCRAM-SHA-256; Ok means the client knew the password.
+    fn authenticate(
+        &mut self,
+        users: &Users,
+        params: &[u8],
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut m = Msg { b: params, pos: 0 };
+        let mut user = String::new();
+        loop {
+            let key = m.cstr()?;
+            if key.is_empty() {
+                break;
+            }
+            let value = m.cstr()?;
+            if key == "user" {
+                user = value;
+            }
+        }
+        if user.is_empty() {
+            return Err(Error::sql("28000", "no user name in startup packet"));
+        }
+        let refuse = |f: Failure| match f {
+            Failure::Malformed(why) => {
+                Error::sql("08P01", format!("malformed SCRAM message: {why}"))
+            }
+            Failure::Denied => Error::sql(
+                "28P01",
+                format!("password authentication failed for user \"{user}\""),
+            ),
+        };
+
+        let mut offer = Vec::new();
+        cstr(&mut offer, auth::MECHANISM);
+        offer.push(0); // end of the mechanism list
+        self.send_auth(10, &offer)?; // AuthenticationSASL
+
+        let body = self.read_password_message(deadline)?;
+        let mut m = Msg { b: &body, pos: 0 };
+        if m.cstr()? != auth::MECHANISM {
+            return Err(Error::sql("08P01", "unsupported SASL mechanism"));
+        }
+        let len = usize::try_from(m.i32()?)
+            .map_err(|_| Error::sql("08P01", "missing SASL initial response"))?;
+        let first = utf8(m.bytes(len)?)?;
+        let (exchange, server_first) = Exchange::start(users, &user, first).map_err(refuse)?;
+        self.send_auth(11, server_first.as_bytes())?; // AuthenticationSASLContinue
+
+        let body = self.read_password_message(deadline)?;
+        let server_final = exchange.finish(utf8(&body)?).map_err(refuse)?;
+        self.send_auth(12, server_final.as_bytes())?; // AuthenticationSASLFinal
+        Ok(())
+    }
+
+    fn send_auth(&mut self, code: i32, data: &[u8]) -> io::Result<()> {
+        let mut b = code.to_be_bytes().to_vec();
+        b.extend_from_slice(data);
+        self.send(b'R', &b)?;
+        self.wr.flush()
+    }
+
+    fn read_password_message(&mut self, deadline: Instant) -> Result<Vec<u8>, Error> {
+        let mut head = [0; 5];
+        self.read_before(deadline, &mut head)?;
+        let len = i32::from_be_bytes(head[1..].try_into().unwrap());
+        if head[0] != b'p' || len < 4 || len as usize - 4 > MAX_AUTH_MESSAGE {
+            return Err(Error::sql("08P01", "expected a SASL response"));
+        }
+        let mut body = vec![0; len as usize - 4];
+        self.read_before(deadline, &mut body)?;
+        Ok(body)
     }
 
     fn message_loop(&mut self) -> io::Result<()> {
@@ -592,6 +734,10 @@ impl Connection {
         b.push(0);
         self.send(b'E', &b)
     }
+}
+
+fn utf8(b: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(b).map_err(|_| Error::sql("08P01", "invalid UTF-8 in SASL message"))
 }
 
 fn send(wr: &mut BufWriter<TcpStream>, tag: u8, body: &[u8]) -> io::Result<()> {

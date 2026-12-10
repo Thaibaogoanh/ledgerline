@@ -1,13 +1,15 @@
 //! loopdb server: speaks the PostgreSQL wire protocol.
 //!
 //! ```text
-//! loopdb-server --data ./ledger.db [--listen 127.0.0.1:5433] [--max-connections 64]
-//! psql -h 127.0.0.1 -p 5433 -U any
+//! loopdb-passwd ./users.auth alice          # reads the password from stdin
+//! loopdb-server --data ./ledger.db --auth-file ./users.auth [--listen 127.0.0.1:5433]
+//! psql -h 127.0.0.1 -p 5433 -U alice
 //! ```
 //!
-//! Authentication is "trust" (anyone who can connect is accepted), so the
-//! default listen address is loopback only. Do not expose it on a network
-//! until password authentication and TLS exist (see ROADMAP.md).
+//! Without --auth-file, anyone who can connect is accepted ("trust"), and the
+//! server refuses to listen on anything but loopback. With it, clients log in
+//! with SCRAM-SHA-256. There is no TLS: passwords are safe from eavesdroppers,
+//! queries and results are not. The auth file is read once, at startup.
 //!
 //! There is no shutdown procedure: killing the process at any time is safe,
 //! because every acknowledged commit is already in the fsynced WAL.
@@ -15,11 +17,13 @@
 use std::net::TcpListener;
 use std::process::ExitCode;
 
+use loopdb::auth::{self, Users};
 use loopdb::pgwire::Server;
 use loopdb::{Database, Options};
 
 fn main() -> ExitCode {
     let mut data = None;
+    let mut auth_file: Option<String> = None;
     let mut listen = "127.0.0.1:5433".to_string();
     let mut max_connections = 64usize;
     let mut idle_secs = loopdb::pgwire::DEFAULT_IDLE_IN_TRANSACTION.as_secs();
@@ -31,6 +35,7 @@ fn main() -> ExitCode {
         };
         match a.as_str() {
             "--data" => data = Some(value("--data")),
+            "--auth-file" => auth_file = Some(value("--auth-file")),
             "--listen" => listen = value("--listen"),
             "--max-connections" => {
                 max_connections = value("--max-connections")
@@ -48,6 +53,32 @@ fn main() -> ExitCode {
     }
     let data = data.unwrap_or_else(|| usage("--data is required"));
 
+    let users = match &auth_file {
+        None => None,
+        Some(path) => match Users::load(path.as_ref()) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                eprintln!("cannot use auth file {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let listener = match TcpListener::bind(&listen) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen on {listen}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Judge the address actually bound, not the text: names resolve to anything.
+    if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
+        if users.is_none() {
+            eprintln!("refusing to listen on {listen} without --auth-file: anyone could log in");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("warning: no TLS, so queries and results cross the network in clear text");
+    }
+
     let db = match Database::open(&data, Options::default()) {
         Ok(db) => db,
         Err(e) => {
@@ -56,24 +87,25 @@ fn main() -> ExitCode {
         }
     };
     let st = db.stats();
-    let listener = match TcpListener::bind(&listen) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen on {listen}: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     println!(
-        "loopdb listening on {} (data {data}, {} pages, {} WAL bytes discarded at open)",
+        "loopdb listening on {} (data {data}, {} pages, {} WAL bytes discarded at open, auth {})",
         listener
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or(listen),
         st.db_size_pages,
-        st.wal_bytes_discarded_at_open
+        st.wal_bytes_discarded_at_open,
+        if users.is_some() {
+            auth::MECHANISM
+        } else {
+            "trust"
+        }
     );
-    let server = Server::new(db, max_connections)
+    let mut server = Server::new(db, max_connections)
         .idle_in_transaction_timeout(std::time::Duration::from_secs(idle_secs.max(1)));
+    if let Some(u) = users {
+        server = server.users(u);
+    }
     match server.serve(listener) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -88,7 +120,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("error: {msg}");
     }
     eprintln!(
-        "usage: loopdb-server --data <file> [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30]"
+        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30]"
     );
     std::process::exit(2)
 }

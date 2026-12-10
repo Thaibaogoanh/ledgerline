@@ -37,7 +37,7 @@ client                                      server (một thread mới)
   │── SSLRequest (8 byte, mã 80877103) ──────►│
   │◄──────────────────────────────── 'N' ────│  không có TLS, client tiếp tục dạng rõ
   │── StartupMessage (3.0, user, database) ──►│
-  │◄── R AuthenticationOk ───────────────────│  xác thực "trust"
+  │◄── R AuthenticationOk ───────────────────│  sau SCRAM nếu có --auth-file (loopdb 12)
   │◄── S ParameterStatus × 8 ────────────────│  server_version=16.0, client_encoding=UTF8,
   │                                           │  standard_conforming_strings=on, TimeZone=UTC...
   │◄── K BackendKeyData (pid, secret) ───────│  dùng cho CancelRequest (chưa hỗ trợ)
@@ -210,7 +210,7 @@ PostgreSQL có cùng cơ chế: `idle_in_transaction_session_timeout`.
 
 | Mặt | Hiện tại | Rủi ro | Kế hoạch |
 |---|---|---|---|
-| Xác thực | `trust`: ai kết nối được là vào được | Lộ toàn bộ dữ liệu nếu cổng mở ra mạng | **Mặc định chỉ nghe `127.0.0.1`**; SCRAM-SHA-256 (RFC 5802/7677, như PostgreSQL ≥ 10) trước khi chạy ngoài máy |
+| Xác thực | `--auth-file`: SCRAM-SHA-256 ([loopdb 12](12-scram-authentication.md)). Không có file: `trust`, và server **từ chối nghe ngoài loopback** | Chưa có phân quyền: đăng nhập được là toàn quyền | Quyền theo user |
 | Mã hóa đường truyền | Từ chối TLS (`N`) | Nghe lén, sửa gói trên mạng | TLS ngay tại server hoặc qua proxy kết thúc TLS |
 | Từ chối dịch vụ | Giới hạn độ dài message, giới hạn số kết nối, timeout khi giữ writer | Truy vấn nặng không giới hạn thời gian | `statement_timeout`, giới hạn bộ nhớ sort/aggregate |
 | Injection | Driver dùng tham số `$n` (extended protocol): giá trị không bao giờ đi qua parser SQL | App ghép chuỗi SQL bằng tay | Back-office chỉ dùng PreparedStatement |

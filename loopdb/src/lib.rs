@@ -12,14 +12,20 @@
 //! | `store`  | the page interface transactions offer to data structures |
 //! | `btree`  | ordered key/value B+tree |
 //! | `sql`    | SQL: parser, planner, executor, sessions |
+//! | `crypto` | SHA-256, HMAC, PBKDF2, Base64, OS randomness |
+//! | `auth`   | SCRAM-SHA-256 logins and the account file |
 //! | `pgwire` | PostgreSQL wire protocol server |
 
+pub mod auth;
 pub mod btree;
 mod cache;
 mod crc32;
+mod crypto;
 pub mod db;
 pub mod error;
 pub mod fileio;
+#[cfg(test)]
+mod login_tests;
 pub mod page;
 pub mod pgwire;
 pub mod sql;

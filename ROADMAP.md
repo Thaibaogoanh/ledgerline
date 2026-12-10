@@ -47,10 +47,11 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 - [x] Client treo khi giữ writer → `FATAL 25P03` sau timeout, rollback, writer khác chạy tiếp
 - [x] JDBC thật (pgjdbc 42.7.7): batch, tham số có kiểu, kết quả binary, giao dịch, mã lỗi, NULL → 23/23
 - [x] Tối ưu có đo: B+tree đọc zero-copy + chèn tại chỗ → INSERT 165 → 17,6 µs, SELECT theo khóa 79 → 27 µs
-- [ ] `psql` thật (máy hiện chưa cài; đã dùng `tools/pgclient.py`): kiểm thử ở CI hoặc giai đoạn 5
+- [x] `psql` thật: xong ở giai đoạn 5 ([smoke.sh](loopdb/tests/psql/smoke.sh))
 - [ ] Fuzz parser (input ngẫu nhiên không được panic): giai đoạn 5
 - [x] Group commit: xong ở giai đoạn 5
-- [ ] Xác thực SCRAM-SHA-256, TLS: trước khi chạy ngoài localhost
+- [x] Xác thực SCRAM-SHA-256: xong ở giai đoạn 5
+- [ ] TLS: trước khi chạy ngoài localhost
 
 ### loopmq — đã làm trước giai đoạn 0 ✅
 
@@ -111,7 +112,9 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Fuzz loopdb ([loopdb 10](docs/loopdb/10-fuzzing.md)): đột biến có seed trong `cargo test` (parser 30.000 câu, thực thi 3.000 câu, giao thức 400 kết nối TCP). **Hai lỗi hạ được server**: (1) `SELECT ((((…1))))` 100.000 tầng làm tràn stack và abort cả process → giới hạn chiều cao cây biểu thức 1.000 (`54001`), kèm test 998 tầng phải chạy đúng trên stack 2 MiB; (2) số phần tử `-1` trong Bind/Parse → `Vec::with_capacity` panic, rò slot kết nối → `08P01` + `SlotGuard` trả slot trong `Drop`. SQLite diff vẫn khớp 4.803 truy vấn
 - [x] loopdb group commit ([loopdb 11](docs/loopdb/11-group-commit.md)): leader/follower, reader chỉ thấy dữ liệu đã fsync; 16 thread 1.226 → 4.648 commit/s, p99 350 → 11 ms, 1 thread không đổi. 7/7 mutation bị bắt, mất điện mô phỏng nhiều luồng, crash harness 4 writer
 - [x] Lỗi có sẵn, tìm ra khi thiết kế: khôi phục checkpoint các frame chỉ nằm trong page cache mà chưa fsync WAL; `BEGIN; INSERT` song song nhận `40001` dù chưa đọc gì
-- [ ] loopdb: `psql` thật, SCRAM/TLS; panic khi giữ mutex vẫn poison database
+- [x] loopdb SCRAM-SHA-256 ([loopdb 12](docs/loopdb/12-scram-authentication.md)): mật mã tự viết khớp vector RFC; verifier dùng chung được với PostgreSQL 16 cả hai chiều; `psql` 16 thật và pgjdbc đăng nhập được; 8/8 mutation bị bắt
+- [x] Hạn giờ đăng nhập 10 giây: trước đây một kết nối im lặng chiếm slot vô thời hạn. Không có `--auth-file` thì từ chối nghe ngoài loopback
+- [ ] loopdb: TLS, phân quyền theo user; panic khi giữ mutex vẫn poison database
 
 ## Nhật ký
 
@@ -120,6 +123,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-10 | Giai đoạn 5 (phần 7): đăng nhập SCRAM-SHA-256 cho loopdb, `loopdb-passwd`, test với psql thật, docs loopdb 12 |
 | 2026-12-10 | Giai đoạn 5 (phần 6): group commit cho loopdb, sửa thứ tự fsync khi khôi phục, snapshot lấy ở câu lệnh đầu, docs loopdb 11 |
 | 2026-12-08 | Giai đoạn 5 (phần 5): fuzz loopdb, sửa tràn stack do biểu thức lồng sâu và panic do số phần tử âm trong giao thức, docs loopdb 10 |
 | 2026-12-08 | Giai đoạn 5 (phần 4): mô phỏng mất điện cho loopdb (trace I/O + dựng lại đĩa), docs loopdb 09 |

@@ -225,7 +225,7 @@ java ... dev.ledgerline.Main settle --bus kafka://localhost:9092 --db jdbc:postg
 | loopmq không có long-poll | Consumer rỗi vẫn hỏi lặp, sleep tối đa 50 ms | Fetch chờ trên broker (`fetch.max.wait.ms`), cần event loop của giai đoạn 4 |
 | Gateway của `exchange` publish fire-and-forget (`send()` không chờ, lỗi chỉ log) | Mất execution nếu broker lỗi, **trước** cả bus | Transactional outbox ở phía engine/gateway |
 | Không có `CHECK (balance >= 0)` trong DB | Chặn âm nằm ở ứng dụng + bất biến kiểm sau | Thêm `CHECK` cho loopdb |
-| Không có xác thực DB (loopdb trust) | Chỉ chạy localhost | SCRAM-SHA-256 + TLS (ROADMAP giai đoạn 5) |
+| Ledger chưa bật xác thực DB (loopdb `trust`) | Chỉ chạy localhost | loopdb đã có [SCRAM-SHA-256](../loopdb/12-scram-authentication.md); còn thiếu TLS |
 
 ## Câu hỏi tự kiểm tra
 

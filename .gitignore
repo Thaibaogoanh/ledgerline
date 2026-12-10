@@ -12,3 +12,7 @@ __pycache__/
 
 # exchange gateway outbox (runtime data)
 **/data/outbox/
+
+# loopdb account files (SCRAM verifiers)
+*.auth
+*.auth.tmp

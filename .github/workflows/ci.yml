@@ -57,9 +57,16 @@ jobs:
         run: cargo build --release --bin loopdb-server
       - name: Differential test vs SQLite (20 seeds)
         run: python3 tests/diff/sqlite_diff.py --server target/release/loopdb-server --seeds 20
+      - name: Cache pgjdbc
+        # Maven Central rate-limits shared runners (HTTP 429).
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: loopdb/pgjdbc.jar
+          key: pgjdbc-${{ env.PGJDBC_SHA256 }}
       - name: Fetch pgjdbc (checksum-pinned)
+        # The checksum runs on a cached jar too. --retry covers 429 and backs off.
         run: |
-          curl -fsSL -o pgjdbc.jar \
+          [ -f pgjdbc.jar ] || curl -fsSL --retry 8 --retry-max-time 300 -o pgjdbc.jar \
             "https://repo1.maven.org/maven2/org/postgresql/postgresql/${PGJDBC_VERSION}/postgresql-${PGJDBC_VERSION}.jar"
           echo "${PGJDBC_SHA256}  pgjdbc.jar" | sha256sum --check
       - name: JDBC smoke test
@@ -162,6 +169,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Cache Maven repository
+        # Maven Central rate-limits shared runners (HTTP 429). Saved only when
+        # the job succeeds, so a half-filled repository is never cached.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('ledger/pom.xml', 'exchange/**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-
       - name: Start Redpanda
         # Service containers cannot take a command line, so plain docker run.
         run: |

@@ -93,12 +93,15 @@ Lời giải nằm ở **đầu nhận**: ledger loại trùng bằng khóa `exe
 Khi mở (`new FileOutbox(dir, …)`):
 
 1. Đọc `cursor` (không có → 0).
-2. Quét `outbox.log` từ đầu: mỗi bản ghi kiểm `len` hợp lệ, đủ byte, CRC khớp. Bản ghi đầu tiên hỏng → **dừng**, `truncate` phần sau, fsync. Lý do dừng thay vì nhảy qua: sau một bản ghi rách, ranh giới bản ghi không còn tin được.
+2. Quét `outbox.log` từ đầu: mỗi bản ghi kiểm `len` hợp lệ, đủ byte, CRC khớp. Bản ghi đầu tiên hỏng → **dừng**. Lý do dừng thay vì nhảy qua: sau một bản ghi rách, ranh giới bản ghi không còn tin được.
 3. Bản ghi có `seq ≥ cursor` → nạp lại vào hàng chờ.
+4. fsync thư mục (để cursor vừa đọc chắc chắn bền), rồi **`rebuild()`**: ghi hàng chờ ra file mới, fsync, rename đè lên `outbox.log`, fsync thư mục.
 
-Dọn log: khi mọi entry đã được ACK và file > 64 MiB, relay `truncate(0)`. `seq` **không** reset: cursor (đã bền) giữ số tiếp theo, bản ghi mới bắt đầu từ đó. Nhờ vậy không có lúc nào hai bản ghi khác nhau mang cùng `seq`.
+Bước 4 không có ở bản đầu. Vì sao cần nó, xem [§9](#9-mô-phỏng-mất-điện-bốn-lỗi-trong-bản-đầu).
 
-**fsync thư mục:** trên Linux, `rename` chỉ bền khi thư mục chứa nó được fsync. Java mở được thư mục bằng `FileChannel` trên Linux/macOS, không được trên Windows (NTFS tự ghi rename vào journal), nên `syncDirectory` là best-effort.
+Dọn log: khi mọi entry đã được ACK và file > 64 MiB, relay cũng gọi `rebuild()`, lúc này hàng chờ rỗng nên log mới rỗng. `seq` **không** reset: cursor (đã bền) giữ số tiếp theo, bản ghi mới bắt đầu từ đó.
+
+**fsync thư mục:** trên Linux, tạo file hay `rename` chỉ bền khi thư mục chứa nó được fsync. Java không mở được thư mục trên Windows (NTFS tự ghi metadata vào journal), nên ở đó bước này được bỏ qua. Ở hệ khác, fsync thư mục lỗi là lỗi thật và được ném ra; bản đầu nuốt nó.
 
 ## 5. Khi Kafka chết
 
@@ -204,13 +207,68 @@ Sửa: engine nhận `executionIdBase`. Gateway truyền `thời điểm khởi 
 
 Trong demo, hai đời gateway sinh 40 id khác nhau và ledger có đủ 40 dòng TRADE. Nếu không sửa, đời thứ hai sẽ phát lại id 1–20 và 20 giao dịch sẽ thành `DUPLICATE`. Điều này **suy ra từ code** và được kiểm bằng unit test `executionIdsStartAfterTheGivenBase…`; demo chưa được chạy với bản engine cũ.
 
+## 9. Mô phỏng mất điện: bốn lỗi trong bản đầu
+
+kill -9 không kiểm được fsync, vì page cache thuộc kernel và vẫn còn sau khi process chết. [OutboxPowerLossTest](../../exchange/gateway-quarkus/src/test/java/dev/stockexchange/gateway/outbound/OutboxPowerLossTest.java) chạy outbox trên một đĩa giả trong RAM ([SimDisk](../../exchange/gateway-quarkus/src/test/java/dev/stockexchange/gateway/outbound/SimDisk.java)), cắt điện sau **từng** thao tác đĩa rồi mở lại. Cùng ý tưởng với [loopdb 09](../loopdb/09-power-loss.md), thêm ba thứ:
+
+| Đĩa giả mô hình hóa | Vì sao |
+|---|---|
+| Tên file tách khỏi nội dung (create, rename, fsync thư mục) | file đã fsync vẫn biến mất nếu tên của nó chưa bền |
+| fsync **thất bại** làm mất trang bẩn | Linux đánh dấu trang là sạch sau lỗi ghi; fsync lần sau trả về thành công mà không ghi gì |
+| kill -9 ở giữa một thao tác, rồi **sau đó** mới mất điện | process mới đọc được dữ liệu chỉ có trong page cache |
+
+Thao tác chưa fsync bị mất, giữ, rách theo sector 512 byte, hoặc chỉ có kích thước mà nội dung là 0. Mỗi trạng thái còn bị cắt điện lần hai, trong lúc khôi phục.
+
+Hợp đồng được kiểm: entry mà `pending()` đã đưa ra thì không mất (trừ khi bus đã ACK), cursor không lùi và không vượt qua entry chưa ACK, `seq` không có lỗ.
+
+### 9.1 Bốn lỗi
+
+Cả bốn được xác nhận bằng cách chạy **logic cũ** trên cùng đĩa giả:
+
+| # | Lỗi | Kịch bản |
+|---|---|---|
+| 1 | Không fsync thư mục sau khi tạo `outbox.log` | lần chạy đầu tiên, `sync()` thành công, mất điện: cả file biến mất |
+| 2 | Recovery coi mọi thứ đọc được là đã bền | `append`, kill -9 trước `sync`, mở lại: entry hiện ra như đã bền và `sync()` trả về ngay; mất điện thì mất entry |
+| 3 | `append` lỗi giữa chừng (đĩa đầy) để lại nửa bản ghi | các entry sau nằm sau đống rác đó; recovery dừng ở rác và bỏ hết, **dù chúng đã fsync**. Chỉ cần khởi động lại là mất, không cần mất điện |
+| 4 | Gọi lại `sync()` sau khi fsync lỗi | lần hai báo thành công, đĩa không có dữ liệu |
+
+Lỗi 3 nặng nhất: đĩa đầy trong chốc lát là chuyện thường, và không có gì báo rằng các entry sau đó sẽ mất.
+
+### 9.2 Cách sửa
+
+Cách sửa hiển nhiên cho lỗi 2 là fsync file lúc mở. Cách đó **chưa đủ** khi gặp cùng lỗi 4: fsync lỗi → process chết → process mới đọc page cache, thấy dữ liệu (trang được đánh dấu sạch), fsync "thành công", và đĩa vẫn không có gì. Test `a_restart_after_a_failed_sync_does_not_lie_either` đỏ với cách sửa đó.
+
+Vì vậy outbox không bao giờ cứu một file đáng ngờ. Nó **ghi lại** từ bản trong RAM ra file mới:
+
+```
+rebuild():
+  tạo outbox.log.tmp, ghi mọi entry đang chờ
+  fsync file           nội dung bền trước
+  rename → outbox.log  rồi mới đổi tên (atomic)
+  fsync thư mục        rồi tên mới bền
+```
+
+Một hàm dùng cho ba việc: mở file, sau khi fsync lỗi, và dọn log. Nếu `rebuild()` lỗi, entry vẫn còn trong RAM và lần `append`/`sync` sau thử lại, nên outbox tự hồi phục khi đĩa hết lỗi.
+
+Lỗi 3 được sửa bằng cách ghi ở **vị trí tường minh** (`write(b, size)`): lần ghi lỗi không làm `size` tăng, nên lần sau ghi đè lên rác. Lần ghi lỗi cũng không dùng mất số `seq`. Bản nháp còn `truncate` phần rác, nhưng mutation bỏ nó đi mà test vẫn xanh. Lý do là ghi đè đã đủ, nên đoạn đó bị xóa.
+
+**Giá phải trả:** mỗi lần mở ghi lại toàn bộ hàng chờ, và cần chỗ trống trên đĩa để làm việc đó. Nếu đĩa đầy, gateway từ chối khởi động thay vì chạy với một outbox không ghi được.
+
+### 9.3 Kết quả
+
+103.264 trạng thái đĩa từ 60 chuỗi thao tác ngẫu nhiên có seed và 4 kịch bản riêng, chạy trong khoảng 6 giây, trong `mvn test`. 10/10 mutation bị bắt: bỏ từng fsync (log, cursor, thư mục × 3), rename trước fsync, fsync lại file cũ, bỏ kiểm CRC, ghi sau đống rác, `append` lỗi dùng mất `seq`.
+
+**Chưa chứng minh:** đĩa giả là mô hình, không phải ổ cứng thật. Việc tạo thư mục cha và fsync thư mục bị lỗi không nằm trong mô hình. Cửa sổ trước `sync()` ở [§2.2](#22-cái-giá-cửa-sổ-trước-fsync) vẫn còn.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao request thread chỉ `write()` mà không `fsync()`? Cửa sổ rủi ro chính xác là gì, và nó khác nhau thế nào giữa kill -9 và mất điện?
 2. Nếu relay gửi entry **chưa** fsync, rồi mất điện, điều gì xảy ra với `seq`? Vì sao đó là vấn đề dù bus chỉ "thừa" bản ghi?
 3. Vì sao không thể đạt exactly-once chỉ bằng phía gửi? Ai chịu trách nhiệm loại trùng trong Ledgerline?
 4. Vì sao recovery dừng ở bản ghi hỏng đầu tiên thay vì bỏ qua nó và đọc tiếp?
-5. Khi truncate log về 0, điều gì đảm bảo `seq` không bị dùng lại?
+5. Khi dọn log về rỗng, điều gì đảm bảo `seq` không bị dùng lại?
 6. Giải thích lỗi 205 giây. Vì sao unit test với `Sender` giả không thể bắt được nó?
 7. Vì sao lỗi thiếu lz4 tồn tại lâu mà không ai thấy với code fire-and-forget, nhưng lộ ra ngay với outbox?
 8. Idempotency key `exec:<executionId>` cần tính chất gì của `executionId`? Kể một cách khác (ngoài thời điểm khởi động) để đảm bảo tính chất đó.
+9. fsync file lúc mở đã đủ để coi dữ liệu đọc được là bền chưa? Kể kịch bản làm nó sai.
+10. Trong `rebuild()`, đổi chỗ `fsync file` và `rename` thì hỏng thế nào?

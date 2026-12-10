@@ -169,10 +169,8 @@ public final class Main {
 
     private static void usage() {
         System.err.println("usage: (settle|simulate) --bus inmemory:|loopmq://h:p|kafka://h:p "
-                + "--db jdbc:postgresql://h:p/db [--group G] [--topic T] [--accounts N] [--trades N] [--seed S]
-"
-                + "       fund --db URL --accounts 1-4 [--usd N] [--asset SYM:N]
-"
+                + "--db jdbc:postgresql://h:p/db [--group G] [--topic T] [--accounts N] [--trades N] [--seed S]\n"
+                + "       fund --db URL --accounts 1-4 [--usd N] [--asset SYM:N]\n"
                 + "       report --db URL --accounts 1-4 [--asset SYM]");
         System.exit(2);
     }

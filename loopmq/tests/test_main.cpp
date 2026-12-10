@@ -1013,6 +1013,99 @@ TEST(broker_concurrent_offset_commits_share_file_writes) {
     CleanTestDir(dir);
 }
 
+// Names come from the network and end up in a path and in a '|'-separated file.
+TEST(broker_names_from_clients_cannot_escape_or_break_the_data_dir) {
+    const std::string root = "test_data_names";
+    const std::string dir = root + "/data";
+    CleanTestDir(root);
+    const int port = 19398;
+    mq::NetInit();
+    auto with_broker = [&](auto&& body) {
+        mq::BrokerConfig cfg;
+        cfg.data_dir = dir;
+        cfg.port = port;
+        mq::Broker broker(cfg);
+        ASSERT_TRUE(broker.Start());
+        mq::TcpClient c;
+        ASSERT_TRUE(c.Connect("127.0.0.1", port));
+        body(c);
+        c.Close();
+        broker.Stop();
+    };
+    auto produce = [](mq::TcpClient& c, const std::string& topic, int partition) {
+        mq::ProduceRequest req;
+        req.header.api_key = mq::ApiKey::Produce;
+        req.topic = topic;
+        req.partition = partition;
+        req.messages.push_back(MakeMsg("k", "v", topic));
+        auto raw = RoundTrip(c, mq::SerializeProduceRequest(req));
+        mq::ProduceResponse resp;
+        ASSERT_TRUE(mq::DeserializeProduceResponse(raw.data(), raw.size(), resp));
+        return resp.header.error;
+    };
+    auto fetch = [](mq::TcpClient& c, const std::string& topic) {
+        mq::FetchRequest req;
+        req.header.api_key = mq::ApiKey::Fetch;
+        req.topic = topic;
+        req.max_records = 1;
+        auto raw = RoundTrip(c, mq::SerializeFetchRequest(req));
+        mq::FetchResponse resp;
+        ASSERT_TRUE(mq::DeserializeFetchResponse(raw.data(), raw.size(), resp));
+        return resp.header.error;
+    };
+    auto commit = [](mq::TcpClient& c, const std::string& group, const std::string& topic) {
+        mq::CommitOffsetRequest req;
+        req.header.api_key = mq::ApiKey::CommitOffset;
+        req.group_id = group;
+        req.topic = topic;
+        req.offset = 5;
+        auto raw = RoundTrip(c, mq::SerializeCommitOffsetRequest(req));
+        mq::CommitOffsetResponse resp;
+        ASSERT_TRUE(mq::DeserializeCommitOffsetResponse(raw.data(), raw.size(), resp));
+        return resp.header.error;
+    };
+    const auto ok = mq::ErrorCode::Ok;
+    const auto invalid = mq::ErrorCode::InvalidRequest;
+
+    with_broker([&](mq::TcpClient& c) {
+        ASSERT_TRUE(commit(c, "team|ledger", "t") == ok);  // legal, and must survive a restart
+        ASSERT_TRUE(produce(c, "Orders.v1_a-b", 0) == ok);
+    });
+    with_broker([&](mq::TcpClient& c) {
+        for (const std::string topic : {"../escaped", "a/b", "a\\b", "c:x", "a|b", "a\nb", "", "..", "."}) {
+            ASSERT_TRUE(produce(c, topic, 0) == invalid);
+            ASSERT_TRUE(fetch(c, topic) == invalid);
+            ASSERT_TRUE(commit(c, "g", topic) == invalid);
+        }
+        ASSERT_TRUE(produce(c, std::string(250, 'a'), 0) == invalid);
+        ASSERT_TRUE(produce(c, "t", -1) == invalid);  // "t" + "-" + "-1" is also topic "t-", partition 1
+        ASSERT_TRUE(commit(c, "g\ng|t|0|999", "t") == invalid);  // would add a line of its own
+        ASSERT_TRUE(commit(c, "", "t") == invalid);
+    });
+    ASSERT_TRUE(!fs::exists(root + "/escaped-0"));
+    mq::StateStore st(dir + "/offsets.dat");
+    ASSERT_EQ(st.LoadOffset("team|ledger", "t", 0), 5);
+    CleanTestDir(root);
+}
+
+// A file damaged by hand (or by an older broker) must not stop the broker.
+TEST(state_store_skips_lines_it_cannot_parse) {
+    const std::string dir = "test_data_bad_offsets";
+    CleanTestDir(dir);
+    fs::create_directories(dir);
+    {
+        std::ofstream out(dir + "/offsets.dat", std::ios::binary);
+        out << "g|t|0|1\n" << "g|t|zero|1\n" << "g|t|1|99999999999999999999\n" << "no separators\n"
+            << "|\n" << "g|t|2x|1\n" << "g|t|3|7\n";
+    }
+    mq::StateStore st(dir + "/offsets.dat");
+    ASSERT_EQ(st.LoadOffset("g", "t", 0), 1);
+    ASSERT_EQ(st.LoadOffset("g", "t", 1), -1);
+    ASSERT_EQ(st.LoadOffset("g", "t", 2), -1);
+    ASSERT_EQ(st.LoadOffset("g", "t", 3), 7);
+    CleanTestDir(dir);
+}
+
 int main() {
     int tests_run = 0;
     int tests_passed = 0;

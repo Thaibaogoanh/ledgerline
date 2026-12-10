@@ -106,6 +106,22 @@ Phải cắt thật, không chỉ ghi đè. Nếu bản ghi sau **ngắn hơn**,
 cd loopmq && cmake -B build && cmake --build build --target mq_tests && ./build/mq_tests
 ```
 
+## 8. Tên do client gửi lên
+
+Hai lỗi khác lộ ra khi đọc cùng đoạn code. Chúng không liên quan tới mất điện:
+
+| Client gửi | Trước đây |
+|---|---|
+| commit với group `team\|ledger` | `offsets.dat` dùng `\|` để tách cột, nên lần khởi động sau đọc lệch cột, `std::stoi` ném exception và broker **chết ở mọi lần khởi động** |
+| topic `../x` | topic được ghép thẳng vào đường dẫn, nên broker ghi ra ngoài thư mục dữ liệu |
+
+Broker không có đăng nhập, nên ai tới được cổng đều làm được cả hai. Cách sửa:
+
+- Topic chỉ gồm `a-z A-Z 0-9 . _ -`, tối đa 249 ký tự, giống Kafka. Partition không âm. Sai thì trả `InvalidRequest`.
+- Group được chứa `|` nhưng không chứa ký tự điều khiển: ký tự xuống dòng sẽ chèn được một dòng giả vào file.
+- `offsets.dat` được tách cột từ **bên phải**, vì topic không thể chứa `|`. Nhờ vậy file đã ghi bởi broker cũ đọc lại được.
+- Dòng hỏng bị bỏ qua kèm log lỗi. Group của dòng đó sẽ như chưa từng commit.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao bỏ hết fsync mà chaos test kill -9 vẫn có thể xanh?

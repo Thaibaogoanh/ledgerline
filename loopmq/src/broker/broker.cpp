@@ -26,6 +26,23 @@ bool AckAfterGroupSync(const BrokerConfig& c) {
     return c.fsync_policy == FsyncPolicy::EveryAppend && c.group_commit;
 }
 
+/// Names come from the network. A topic becomes a directory name, so only
+/// Kafka's characters are allowed: no separators, no "..", no drive letters.
+bool ValidPartition(const TopicName& topic, PartitionId partition) {
+    return partition >= 0 && !topic.empty() && topic.size() <= 249 && topic != "." && topic != ".." &&
+           std::all_of(topic.begin(), topic.end(), [](char c) {
+               return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '-';
+           });
+}
+
+/// A group is one field of a line in offsets.dat: no control characters.
+bool ValidGroup(const ConsumerGroupId& group) {
+    return !group.empty() && std::all_of(group.begin(), group.end(), [](char c) {
+        return static_cast<unsigned char>(c) >= 0x20 && c != 0x7F;
+    });
+}
+
 std::vector<uint8_t> ProduceError(int32_t corr, ErrorCode e) {
     ProduceResponse resp;
     resp.header.correlation_id = corr;
@@ -221,8 +238,8 @@ void Broker::HandleProduce(ConnId conn, const uint8_t* data, std::size_t len) {
     stat_produce_.fetch_add(1, std::memory_order_relaxed);
     const int32_t corr = BufGetI32(data + 4);
     ProduceRequest req;
-    if (!DeserializeProduceRequest(data, len, req)) {
-        MQ_LOG_ERROR("Failed to deserialize ProduceRequest");
+    if (!DeserializeProduceRequest(data, len, req) || !ValidPartition(req.topic, req.partition)) {
+        MQ_LOG_ERROR("Invalid ProduceRequest");
         server_.Respond(conn, ProduceError(corr, ErrorCode::InvalidRequest));
         return;
     }
@@ -315,8 +332,9 @@ std::vector<uint8_t> Broker::FetchNow(const FetchRequest& req, Partition* p) {
 void Broker::HandleFetch(ConnId conn, const uint8_t* data, std::size_t len) {
     FetchRequest req;
     if (!DeserializeFetchRequest(data, len, req) || req.offset < 0 ||
-        req.max_records < 0 || req.max_wait_ms < 0) {
-        MQ_LOG_ERROR("Failed to deserialize FetchRequest");
+        req.max_records < 0 || req.max_wait_ms < 0 ||
+        !ValidPartition(req.topic, req.partition)) {
+        MQ_LOG_ERROR("Invalid FetchRequest");
         FetchResponse resp;
         resp.header.correlation_id = BufGetI32(data + 4);
         resp.header.error = ErrorCode::InvalidRequest;
@@ -393,7 +411,8 @@ void Broker::HandleMetadata(ConnId conn, const uint8_t* data, std::size_t len) {
 
 void Broker::HandleCommitOffset(ConnId conn, const uint8_t* data, std::size_t len) {
     CommitOffsetRequest req;
-    if (!DeserializeCommitOffsetRequest(data, len, req)) {
+    if (!DeserializeCommitOffsetRequest(data, len, req) || !ValidGroup(req.group_id) ||
+        !ValidPartition(req.topic, req.partition)) {
         CommitOffsetResponse resp;
         resp.header.correlation_id = BufGetI32(data + 4);
         resp.header.error = ErrorCode::InvalidRequest;

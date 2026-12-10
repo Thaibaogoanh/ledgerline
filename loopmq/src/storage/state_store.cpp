@@ -1,10 +1,23 @@
 #include "storage/state_store.hpp"
 
+#include <charconv>
 #include <sstream>
+#include <system_error>
 
 #include "common/logger.hpp"
 
 namespace mq {
+
+namespace {
+
+/// The whole range [first, last) must be one integer that fits.
+template <typename Int>
+bool ParseInt(const char* first, const char* last, Int& out) {
+    const auto r = std::from_chars(first, last, out);
+    return r.ec == std::errc() && r.ptr == last;
+}
+
+}  // namespace
 
 bool StateStore::Key::operator<(const Key& o) const {
     if (group != o.group) return group < o.group;
@@ -115,18 +128,21 @@ void StateStore::LoadFromDisk() {
 
     std::string line;
     while (std::getline(in, line)) {
-        std::istringstream ss(line);
-        std::string group, topic, part_str, off_str;
-        if (std::getline(ss, group, '|') &&
-            std::getline(ss, topic, '|') &&
-            std::getline(ss, part_str, '|') &&
-            std::getline(ss, off_str)) {
-            Key k;
-            k.group = group;
-            k.topic = topic;
-            k.partition = std::stoi(part_str);
-            offsets_[k] = std::stoll(off_str);
+        // From the right: a topic cannot contain '|', a group can.
+        const auto c = line.rfind('|');
+        const auto b = c == std::string::npos || c == 0 ? std::string::npos : line.rfind('|', c - 1);
+        const auto a = b == std::string::npos || b == 0 ? std::string::npos : line.rfind('|', b - 1);
+        Key k;
+        Offset offset = 0;
+        if (a == std::string::npos ||
+            !ParseInt(line.data() + b + 1, line.data() + c, k.partition) ||
+            !ParseInt(line.data() + c + 1, line.data() + line.size(), offset)) {
+            MQ_LOG_ERROR("Ignoring a malformed line in %s", filepath_.c_str());
+            continue;
         }
+        k.group = line.substr(0, a);
+        k.topic = line.substr(a + 1, b - a - 1);
+        offsets_[k] = offset;
     }
     MQ_LOG_INFO("Loaded %zu offsets from %s", offsets_.size(), filepath_.c_str());
 }

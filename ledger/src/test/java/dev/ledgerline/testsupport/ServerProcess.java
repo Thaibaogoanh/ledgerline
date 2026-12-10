@@ -33,6 +33,7 @@ public final class ServerProcess implements AutoCloseable {
     private final Function<Integer, List<String>> command;
     private final String readyMarker;
     private final int port;
+    private Path dataDir;   // a directory only this process writes to, or null
     private Process process;
     private final List<String> output = new ArrayList<>();
 
@@ -58,9 +59,11 @@ public final class ServerProcess implements AutoCloseable {
         Path bin = locate("loopmq", "LOOPMQ_BROKER", "../loopmq/build/loopmq-broker");
         Path data = dir.resolve("mq-data");
         int port = freePort();
-        return new ServerProcess("loopmq", p -> List.of(bin.toString(), "--data", data.toString(),
+        ServerProcess broker = new ServerProcess("loopmq", p -> List.of(bin.toString(), "--data", data.toString(),
                 "--port", Integer.toString(p), "--fsync", "every"),
-                "loopmq-broker listening on", port).start();
+                "loopmq-broker listening on", port);
+        broker.dataDir = data;
+        return broker.start();
     }
 
     /**
@@ -184,6 +187,35 @@ public final class ServerProcess implements AutoCloseable {
     public void close() {
         if (process != null) {
             kill();
+            awaitRelease();
+        }
+    }
+
+    /**
+     * Windows can report a killed process as gone while its file handles are
+     * still being torn down; JUnit then fails to delete the @TempDir. A
+     * directory with open files in it cannot be renamed there, so renaming
+     * tells when they are closed. Elsewhere the first rename succeeds. If it
+     * never does, JUnit's own cleanup reports the file that is still in use.
+     */
+    private void awaitRelease() {
+        if (dataDir == null || !Files.isDirectory(dataDir)) {
+            return;
+        }
+        Path released = dataDir.resolveSibling(dataDir.getFileName() + "-closed");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            try {
+                Files.move(dataDir, released);
+                return;
+            } catch (IOException stillOpen) {
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
         }
     }
 

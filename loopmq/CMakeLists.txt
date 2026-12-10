@@ -10,6 +10,7 @@ add_library(mqcore
     src/message/message.cpp
     src/message/batch.cpp
     src/message/serialization.cpp
+    src/storage/disk.cpp
     src/storage/segment.cpp
     src/storage/partition.cpp
     src/storage/state_store.cpp
@@ -45,5 +46,5 @@ add_executable(loopmq-bench src/bench_main.cpp)
 target_link_libraries(loopmq-bench PRIVATE mqcore)
 
 # ---- Unit Tests ----
-add_executable(mq_tests tests/test_main.cpp)
+add_executable(mq_tests tests/test_main.cpp tests/power_loss_tests.cpp)
 target_link_libraries(mq_tests PRIVATE mqcore)

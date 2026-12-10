@@ -102,7 +102,8 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] `SettlementWorker.runResilient`: mất bus/DB → bỏ consumer, chờ lùi 0,1 → 2 s, subscribe lại từ offset đã commit; subscribe lười (worker khởi động được khi broker đang chết)
 - [x] Mất điện mô phỏng cho loopdb ([loopdb 09](docs/loopdb/09-power-loss.md)): trace write/truncate/fsync trong `fileio`, dựng lại đĩa ở **mọi** điểm cắt (mất / giữ / rách 512 B phần chưa fsync) → 1.115 trạng thái, mọi giao dịch đã ACK còn, nguyên tử, không lỗ hổng. Mutation: bỏ fsync commit → đỏ; bỏ fsync checkpoint → đỏ (cả hai đều lọt qua chaos test và crash harness); dùng lại salt WAL → xanh, đã giải thích
 - [x] Mất điện mô phỏng cho outbox gateway ([exchange 01 §9](docs/exchange/01-outbox.md#9-mô-phỏng-mất-điện-bốn-lỗi-trong-bản-đầu)): 103.264 trạng thái đĩa, có cả fsync lỗi và tên file chưa bền. **Bốn lỗi có sẵn** được xác nhận trên logic cũ và sửa (nặng nhất: đĩa đầy giữa một `append` làm mất mọi entry sau đó ở lần khởi động lại); 10/10 mutation bị bắt
-- [ ] Mất điện mô phỏng cho loopmq; reset cứng VM / LazyFS
+- [x] Mất điện mô phỏng cho loopmq ([loopmq 03](docs/loopmq/03-power-loss.md)): lớp `Disk` dưới segment và offsets, 117.978 trạng thái đĩa, 21/21 mutation bị bắt. **Bảy lỗi có sẵn** được sửa, gồm: ACK bản ghi chưa bền khi fsync lúc roll lỗi; bản ghi chỉ ở page cache được coi là bền sau restart; retention tạo lỗ offset khi producer lệch giờ (workload ngẫu nhiên tìm ra)
+- [ ] Reset cứng VM / LazyFS
 - [x] Outbox phía exchange ([exchange 01](docs/exchange/01-outbox.md)): thay queue RAM + `send` fire-and-forget bằng log file (CRC, cắt đuôi rách) + cursor bền + relay một thread chờ đủ ACK; at-least-once, ledger loại trùng. 7 unit test + `OutboxKafkaIT` với Redpanda thật (sinh 300 kết quả lúc broker chết → khởi động lại → 300/300 trên topic, đúng thứ tự); 2 mutation bị bắt
 - [x] Lỗi tìm ra nhờ IT: `send()` chặn `max.block.ms` cho **từng** bản ghi khi broker chết (205 s → 5 s sau khi bỏ batch ở future thất bại đầu tiên)
 - [x] Test gateway vào CI; sửa `OrderResourceTest` đỏ sẵn từ khi import (`jwt-public-key=""` không inject được vào `String`)
@@ -124,6 +125,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-10 | Giai đoạn 5 (phần 9): mô phỏng mất điện cho loopmq, sửa bảy lỗi lưu trữ, docs loopmq 03 |
 | 2026-12-10 | Giai đoạn 5 (phần 8): mô phỏng mất điện cho outbox gateway, sửa bốn lỗi về độ bền, docs exchange 01 §9 |
 | 2026-12-10 | Giai đoạn 5 (phần 7): đăng nhập SCRAM-SHA-256 cho loopdb, `loopdb-passwd`, test với psql thật, docs loopdb 12 |
 | 2026-12-10 | Giai đoạn 5 (phần 6): group commit cho loopdb, sửa thứ tự fsync khi khôi phục, snapshot lấy ở câu lệnh đầu, docs loopdb 11 |

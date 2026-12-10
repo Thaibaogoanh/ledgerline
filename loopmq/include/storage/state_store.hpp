@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common/types.hpp"
+#include "storage/disk.hpp"
 
 namespace mq {
 
@@ -13,7 +14,8 @@ namespace mq {
 /// Key: {group_id, topic, partition} → Value: committed offset.
 class StateStore {
   public:
-    explicit StateStore(std::string filepath = "data/offsets.dat");
+    explicit StateStore(std::string filepath = "data/offsets.dat",
+                        Disk& disk = Disk::Real());
 
     struct Entry {
         ConsumerGroupId group;
@@ -53,6 +55,7 @@ class StateStore {
     };
 
     std::string filepath_;
+    Disk& disk_;
     mutable std::mutex mu_;        // guards offsets_ and flush_count_; never held across I/O
     std::mutex write_mu_;          // serializes writers (they rewrite the whole file)
     std::map<Key, Offset> offsets_;

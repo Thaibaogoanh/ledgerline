@@ -25,11 +25,13 @@ class PartitionLog {
     ///
     /// On construction every `<base_offset>.log` file in the partition
     /// directory is loaded in offset order, so a restart continues exactly
-    /// where the log ended, even after rolling or retention.
+    /// where the log ended, even after rolling or retention. Unless the
+    /// policy is Never, what was recovered is durable when this returns.
     PartitionLog(TopicName topic, PartitionId partition,
                  std::string base_dir = "data",
                  std::size_t segment_max_bytes = 64 * 1024 * 1024,
-                 FsyncPolicy fsync_policy = FsyncPolicy::EveryAppend);
+                 FsyncPolicy fsync_policy = FsyncPolicy::EveryAppend,
+                 Disk& disk = Disk::Real());
 
     /// Append a message. Rolls segment if needed. Returns assigned offset.
     Offset Append(Message msg);
@@ -41,6 +43,10 @@ class PartitionLog {
 
     /// Offset the next appended message will get (= high watermark).
     Offset NextOffset() const;
+
+    /// Offsets below this are on stable storage, as far as recovery and
+    /// Sync() know (with policy Never: simply written).
+    Offset DurableEnd() const;
 
     /// Fetch messages starting from `start`, up to `max_records`, and only
     /// offsets below `end` (the broker passes its visibility watermark so a
@@ -83,16 +89,16 @@ class PartitionLog {
 
   private:
     Offset AppendLocked(Message msg);
-    void EnsureDir();
-    void RollSegment();
+    bool RollSegment();
     std::string SegmentFilePath(Offset base_offset) const;
-    void LoadExistingSegments();
+    bool LoadExistingSegments();
 
     TopicName topic_;
     PartitionId partition_;
     std::string dir_path_;
     std::size_t segment_max_bytes_;
     FsyncPolicy fsync_policy_;
+    Disk& disk_;
     std::vector<std::unique_ptr<Segment>> segments_;
     Offset synced_end_ = 0;      // offsets below this are known durable
     std::size_t sync_calls_ = 0;

@@ -25,50 +25,11 @@
 #include "message/serialization.hpp"
 #include "storage/partition.hpp"
 #include "storage/segment.hpp"
+#include "test_framework.hpp"
 
 namespace fs = std::filesystem;
 
 // ---------- helpers ----------
-
-static int tests_run = 0;
-static int tests_passed = 0;
-
-// Tests register themselves in a list; main() runs them in order.
-// (They used to RUN inside the static constructors. That breaks as soon as a
-// test starts a thread: with MinGW the new thread blocks in the CRT startup
-// lock until static initialization is over, i.e. forever.)
-struct TestCase {
-    const char* name;
-    void (*fn)();
-};
-static std::vector<TestCase>& Registry() {
-    static std::vector<TestCase> r;
-    return r;
-}
-
-#define TEST(name)                                             static void test_##name();                                 struct Register_##name {                                       Register_##name() {                                            Registry().push_back({#name, &test_##name});           }                                                      } register_##name;                                         static void test_##name()
-
-#define ASSERT_EQ(a, b)                                    \
-    do {                                                   \
-        if ((a) != (b)) {                                  \
-            std::fprintf(stderr,                           \
-                "  ASSERT_EQ failed: %s:%d\n"              \
-                "    LHS: %s\n    RHS: %s\n",              \
-                __FILE__, __LINE__, #a, #b);               \
-            std::abort();                                  \
-        }                                                  \
-    } while (0)
-
-#define ASSERT_TRUE(cond)                                  \
-    do {                                                   \
-        if (!(cond)) {                                     \
-            std::fprintf(stderr,                           \
-                "  ASSERT_TRUE failed: %s:%d\n"            \
-                "    condition: %s\n",                      \
-                __FILE__, __LINE__, #cond);                \
-            std::abort();                                  \
-        }                                                  \
-    } while (0)
 
 static mq::Message MakeMsg(const std::string& key_str,
                             const std::string& val_str,
@@ -1053,6 +1014,8 @@ TEST(broker_concurrent_offset_commits_share_file_writes) {
 }
 
 int main() {
+    int tests_run = 0;
+    int tests_passed = 0;
     mq::Logger::Instance().SetLevel(mq::LogLevel::Warn);  // quiet during tests
     std::printf("\n========================================\n");
     std::printf("  MQ Unit Tests\n");

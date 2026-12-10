@@ -1,65 +1,38 @@
 #include "storage/partition.hpp"
 
 #include <algorithm>
-#include <filesystem>
 #include <chrono>
-#include <cstdio>
 #include <iomanip>
 #include <sstream>
 
 #include "common/logger.hpp"
 
-// Platform-specific directory creation
-#ifdef _WIN32
-#include <direct.h>
-#define MKDIR(path) _mkdir(path)
-#else
-#include <sys/stat.h>
-#define MKDIR(path) mkdir(path, 0755)
-#endif
-
 namespace mq {
-
-namespace {
-
-void MakeDirRecursive(const std::string& path) {
-    std::string current;
-    for (std::size_t i = 0; i < path.size(); ++i) {
-        current += path[i];
-        if (path[i] == '/' || path[i] == '\\' || i == path.size() - 1) {
-            MKDIR(current.c_str());
-        }
-    }
-}
-
-}  // anonymous namespace
 
 PartitionLog::PartitionLog(TopicName topic, PartitionId partition,
                            std::string base_dir,
                            std::size_t segment_max_bytes,
-                           FsyncPolicy fsync_policy)
+                           FsyncPolicy fsync_policy, Disk& disk)
     : topic_(std::move(topic)),
       partition_(partition),
       segment_max_bytes_(segment_max_bytes),
-      fsync_policy_(fsync_policy) {
+      fsync_policy_(fsync_policy),
+      disk_(disk) {
     // Build directory: data/{topic}-{partition}/
     dir_path_ = base_dir + "/" + topic_ + "-" + std::to_string(partition_);
-    EnsureDir();
-    LoadExistingSegments();
-
+    if (!disk_.CreateDirs(dir_path_) || !LoadExistingSegments()) {
+        MQ_LOG_ERROR("Cannot open the data directory of %s-%d", topic_.c_str(), partition_);
+        failed_ = true;
+    }
     if (segments_.empty()) {
         // Create the first segment
-        segments_.push_back(
-            std::make_unique<Segment>(SegmentFilePath(0), 0, fsync_policy_));
-        MQ_LOG_INFO("Created initial segment for %s-%d",
-                    topic_.c_str(), partition_);
+        segments_.push_back(std::make_unique<Segment>(SegmentFilePath(0), 0, fsync_policy_, disk_));
     }
-    // What recovery found on disk counts as durable.
-    synced_end_ = segments_.back()->NextOffset();
-}
-
-void PartitionLog::EnsureDir() {
-    MakeDirRecursive(dir_path_);
+    // Reading a record back does not prove it is on the device: after a kill
+    // it may exist only in the page cache. Only the last segment can hold such
+    // records, because a roll fsyncs the old segment first.
+    if (!failed_ && !segments_.back()->PrepareAppend()) failed_ = true;
+    synced_end_ = failed_ ? segments_.back()->BaseOffset() : segments_.back()->NextOffset();
 }
 
 std::string PartitionLog::SegmentFilePath(Offset base_offset) const {
@@ -70,16 +43,14 @@ std::string PartitionLog::SegmentFilePath(Offset base_offset) const {
     return oss.str();
 }
 
-void PartitionLog::LoadExistingSegments() {
+bool PartitionLog::LoadExistingSegments() {
     // Every segment is named by its base offset: 20 digits + ".log".
     // Load all of them in offset order; segment 0 may already be gone
     // because of retention.
-    namespace fs = std::filesystem;
+    std::vector<std::string> names;
+    if (!disk_.List(dir_path_, names)) return false;
     std::vector<Offset> bases;
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir_path_, ec)) {
-        if (!entry.is_regular_file()) continue;
-        const std::string name = entry.path().filename().string();
+    for (const auto& name : names) {
         if (name.size() != 24 || name.substr(20) != ".log") continue;
         const std::string digits = name.substr(0, 20);
         if (!std::all_of(digits.begin(), digits.end(),
@@ -88,16 +59,11 @@ void PartitionLog::LoadExistingSegments() {
         }
         bases.push_back(static_cast<Offset>(std::stoll(digits)));
     }
-    if (ec) {
-        MQ_LOG_ERROR("Cannot list %s: %s", dir_path_.c_str(),
-                     ec.message().c_str());
-        return;
-    }
     std::sort(bases.begin(), bases.end());
 
     for (Offset base : bases) {
         auto seg = std::make_unique<Segment>(SegmentFilePath(base), base,
-                                             fsync_policy_);
+                                             fsync_policy_, disk_);
         if (!segments_.empty() &&
             segments_.back()->NextOffset() != seg->BaseOffset()) {
             MQ_LOG_WARN("Offset gap in %s-%d: segment ends at %lld, next starts at %lld",
@@ -105,6 +71,7 @@ void PartitionLog::LoadExistingSegments() {
                         static_cast<long long>(segments_.back()->NextOffset()),
                         static_cast<long long>(seg->BaseOffset()));
         }
+        if (!segments_.empty()) segments_.back()->Close();  // sealed: reads reopen it
         segments_.push_back(std::move(seg));
     }
 
@@ -113,6 +80,7 @@ void PartitionLog::LoadExistingSegments() {
                     segments_.size(), topic_.c_str(), partition_,
                     static_cast<long long>(segments_.back()->NextOffset()));
     }
+    return true;
 }
 
 Offset PartitionLog::Append(Message msg) {
@@ -136,6 +104,11 @@ Offset PartitionLog::NextOffset() const {
     return segments_.empty() ? 0 : segments_.back()->NextOffset();
 }
 
+Offset PartitionLog::DurableEnd() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return synced_end_;
+}
+
 Offset PartitionLog::AppendLocked(Message msg) {
     if (failed_) return -1;
     msg.topic = topic_;
@@ -144,45 +117,56 @@ Offset PartitionLog::AppendLocked(Message msg) {
     // Check if we need to roll to a new segment
     Segment* active = segments_.back().get();
     if (active->FileSize() >= segment_max_bytes_) {
-        RollSegment();
+        if (!RollSegment()) return -1;
         active = segments_.back().get();
     }
 
     return active->Append(msg);
 }
 
-void PartitionLog::RollSegment() {
+bool PartitionLog::RollSegment() {
     Segment* old = segments_.back().get();
-    Offset new_base = old->NextOffset();
-    old->Close();
-
+    const Offset new_base = old->NextOffset();
     MQ_LOG_INFO("Rolling segment for %s-%d: new base_offset=%lld",
                 topic_.c_str(), partition_,
                 static_cast<long long>(new_base));
 
-    segments_.push_back(
-        std::make_unique<Segment>(SegmentFilePath(new_base), new_base,
-                                  fsync_policy_));
+    // Sync() and recovery both rely on every segment but the last being
+    // durable, so a new one must not exist before the old one is.
+    if (!old->Flush()) {
+        failed_ = true;
+        return false;
+    }
+    auto next = std::make_unique<Segment>(SegmentFilePath(new_base), new_base,
+                                          fsync_policy_, disk_);
+    if (!next->PrepareAppend()) return false;  // the next append tries again
+    old->Close();
+    segments_.push_back(std::move(next));
+    return true;
 }
 
 PartitionLog::SyncResult PartitionLog::Sync() {
-    std::shared_ptr<SyncHandle> handle;
+    std::shared_ptr<DiskFile> file;
     Offset target = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (failed_) return {false, synced_end_};
         target = segments_.back()->NextOffset();
         if (target <= synced_end_) return {true, synced_end_};
+        if (fsync_policy_ == FsyncPolicy::Never) {
+            synced_end_ = target;
+            return {true, synced_end_};
+        }
         // Every byte of offsets < target has been write()n to the OS already
-        // (Segment::Append flushes the stream before bumping NextOffset), so
-        // one fsync of this handle covers all of them. Segments rolled since
-        // the last Sync were fsynced by Segment::Close during the roll.
-        handle = segments_.back()->SyncRef();
+        // (Segment::Append writes before bumping NextOffset), so one fsync of
+        // this file covers all of them. Segments rolled since the last Sync
+        // were fsynced by the roll.
+        file = segments_.back()->SyncRef();
     }
 
     // The slow part, WITHOUT the lock: producers keep appending meanwhile
     // and their records will ride the next fsync (natural group commit).
-    const bool ok = handle == nullptr || handle->Sync();
+    const bool ok = file != nullptr && file->Sync();
 
     std::lock_guard<std::mutex> lock(mu_);
     if (!ok) {
@@ -191,10 +175,9 @@ PartitionLog::SyncResult PartitionLog::Sync() {
         MQ_LOG_ERROR("fsync failed for %s-%d; partition is now read-only",
                      topic_.c_str(), partition_);
         failed_ = true;
-        segments_.back()->MarkIoFailed();
         return {false, synced_end_};
     }
-    if (handle) ++sync_calls_;
+    ++sync_calls_;
     if (target > synced_end_) synced_end_ = target;
     return {true, synced_end_};
 }
@@ -254,11 +237,16 @@ int PartitionLog::CleanExpiredSegments(TimestampMs retention_ms) {
             MQ_LOG_INFO("Removing expired segment: base_offset=%lld, age=%lld ms",
                         static_cast<long long>((*it)->BaseOffset()),
                         static_cast<long long>(now_ms - (*it)->LastTimestamp()));
-            (*it)->Remove();
+            // One directory fsync per file, oldest first: if the power fails,
+            // what is left must still be one contiguous range of offsets.
+            if (!(*it)->Remove()) break;
             it = segments_.erase(it);
             ++removed;
+            if (!disk_.SyncDir(dir_path_)) break;
         } else {
-            ++it;
+            // Timestamps come from producers, so a later segment can look
+            // older than this one. Removing it would punch a hole in the log.
+            break;
         }
     }
 

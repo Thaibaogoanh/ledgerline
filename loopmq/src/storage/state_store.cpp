@@ -1,25 +1,8 @@
 #include "storage/state_store.hpp"
 
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <sstream>
 
 #include "common/logger.hpp"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <io.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace mq {
 
@@ -29,13 +12,14 @@ bool StateStore::Key::operator<(const Key& o) const {
     return partition < o.partition;
 }
 
-StateStore::StateStore(std::string filepath)
-    : filepath_(std::move(filepath)) {
+StateStore::StateStore(std::string filepath, Disk& disk)
+    : filepath_(std::move(filepath)), disk_(disk) {
     // A commit can arrive before any partition created the data directory.
-    auto dir = std::filesystem::path(filepath_).parent_path();
-    if (!dir.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
+    // SyncDir: the file found here may be a rename whose directory fsync never
+    // ran, and these offsets are about to be reported as committed.
+    const std::string dir = ParentDir(filepath_);
+    if (!disk_.CreateDirs(dir) || !disk_.SyncDir(dir)) {
+        MQ_LOG_ERROR("Cannot open the directory of %s", filepath_.c_str());
     }
     LoadFromDisk();
 }
@@ -97,56 +81,37 @@ Offset StateStore::LoadOffset(const ConsumerGroupId& group, const TopicName& top
 // truncate and write left an EMPTY file, i.e. every group forgot its position
 // and re-consumed the topic from offset 0.
 bool StateStore::FlushToDisk(const std::map<Key, Offset>& offsets) const {
-    const std::string tmp = filepath_ + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (f == nullptr) {
-        MQ_LOG_WARN("Cannot write offset file: %s", tmp.c_str());
-        return false;
-    }
+    std::ostringstream text;
     for (const auto& [key, offset] : offsets) {
-        std::fprintf(f, "%s|%s|%d|%lld\n", key.group.c_str(), key.topic.c_str(),
-                     key.partition, static_cast<long long>(offset));
+        text << key.group << '|' << key.topic << '|' << key.partition << '|' << offset << '\n';
     }
-    bool ok = std::fflush(f) == 0;  // stdio buffer -> kernel page cache
-#ifdef _WIN32
-    ok = ok && ::_commit(::_fileno(f)) == 0;  // FlushFileBuffers
-#else
-    ok = ok && ::fsync(::fileno(f)) == 0;     // page cache -> device
-#endif
-    ok = (std::fclose(f) == 0) && ok;
+    const std::string content = text.str();
+
+    const std::string tmp = filepath_ + ".tmp";
+    auto f = disk_.Open(tmp, true);
+    const bool ok = f && f->Truncate(0) &&
+                    f->WriteAt(0, reinterpret_cast<const uint8_t*>(content.data()), content.size()) &&
+                    f->Sync();
+    f.reset();  // Windows cannot rename an open file
     if (!ok) {
         MQ_LOG_ERROR("Writing %s failed", tmp.c_str());
-        std::remove(tmp.c_str());
+        disk_.Remove(tmp);
         return false;
     }
-#ifdef _WIN32
-    // MoveFileEx with REPLACE_EXISTING is the atomic-replace primitive on NTFS;
-    // WRITE_THROUGH returns only after the rename is flushed.
-    if (!::MoveFileExA(tmp.c_str(), filepath_.c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        MQ_LOG_ERROR("MoveFileEx(%s) failed: %lu", tmp.c_str(), ::GetLastError());
+    if (!disk_.Rename(tmp, filepath_) || !disk_.SyncDir(ParentDir(filepath_))) {
+        MQ_LOG_ERROR("Replacing %s failed", filepath_.c_str());
         return false;
     }
-#else
-    if (std::rename(tmp.c_str(), filepath_.c_str()) != 0) {
-        MQ_LOG_ERROR("rename(%s) failed", tmp.c_str());
-        return false;
-    }
-    auto dir = std::filesystem::path(filepath_).parent_path();
-    if (dir.empty()) dir = ".";
-    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        ::fsync(dfd);
-        ::close(dfd);
-    }
-#endif
     MQ_LOG_DEBUG("Flushed %zu offsets to %s", offsets.size(), filepath_.c_str());
     return true;
 }
 
 void StateStore::LoadFromDisk() {
-    std::ifstream in(filepath_);
-    if (!in.is_open()) return;
+    auto f = disk_.Exists(filepath_) ? disk_.Open(filepath_, false) : nullptr;
+    if (!f) return;
+    std::string content(static_cast<std::size_t>(f->Size()), '\0');
+    content.resize(f->ReadAt(0, reinterpret_cast<uint8_t*>(content.data()), content.size()));
+    std::istringstream in(content);
 
     std::string line;
     while (std::getline(in, line)) {

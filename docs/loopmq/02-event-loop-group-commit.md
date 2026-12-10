@@ -65,9 +65,9 @@ handle->Sync();                       // fsync KHÔNG giữ khóa: producer vẫ
 { lock;  synced_end = max(synced_end, target); }
 ```
 
-- Mọi byte của offset `< target` đã được `write()` xuống OS **trước khi** `NextOffset` tăng (Segment::Append flush stream rồi mới tăng). Vì vậy một fsync trên handle chụp lúc đó phủ đủ.
-- Handle là `shared_ptr<SyncHandle>`. Nếu loop **roll** segment (đóng file cũ) đúng lúc thread lưu trữ đang fsync, fd chỉ bị đóng khi người giữ cuối cùng nhả ra. Nhờ vậy không có chuyện fsync một số fd đã bị cấp lại cho file khác (lỗi tái dùng fd, [OS 05 §2](../os/05-atomic-replace-and-socket-teardown.md#2-đóng-socket-close-shutdown-fin-rst)).
-- Segment cũ khi roll được `Close()`, và `Close()` fsync luôn, nên `target` của segment mới không bỏ sót dữ liệu segment cũ. (Cái giá: fsync lúc roll chạy trên loop, mỗi 64 MiB một lần. Chấp nhận được, ghi lại để biết.)
+- Mọi byte của offset `< target` đã được `write()` xuống OS **trước khi** `NextOffset` tăng (Segment::Append ghi xong rồi mới tăng). Vì vậy một fsync trên handle chụp lúc đó phủ đủ.
+- Handle là `shared_ptr<DiskFile>`. Nếu loop **roll** segment (đóng file cũ) đúng lúc thread lưu trữ đang fsync, fd chỉ bị đóng khi người giữ cuối cùng nhả ra. Nhờ vậy không có chuyện fsync một số fd đã bị cấp lại cho file khác (lỗi tái dùng fd, [OS 05 §2](../os/05-atomic-replace-and-socket-teardown.md#2-đóng-socket-close-shutdown-fin-rst)).
+- Roll fsync segment cũ trước khi tạo segment mới, và dừng partition nếu fsync đó lỗi, nên `target` của segment mới không bỏ sót dữ liệu segment cũ. Bản đầu bỏ qua lỗi này, xem [loopmq 03](03-power-loss.md#3-các-lỗi-trong-bản-cũ). (Cái giá: fsync lúc roll chạy trên loop, mỗi 64 MiB một lần. Chấp nhận được, ghi lại để biết.)
 - **fsync lỗi thì không thử lại.** Kernel có thể đã bỏ trang bẩn và xóa cờ lỗi, nên lần fsync sau "thành công" giả (vụ fsyncgate của PostgreSQL, 2018; xem [OS 02](../os/02-page-cache-and-fsync.md)). Partition chuyển sang chỉ-đọc, và mọi ACK đang chờ nhận `InternalError`.
 
 ### Ablation: event loop mà không group commit

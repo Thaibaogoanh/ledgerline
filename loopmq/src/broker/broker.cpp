@@ -126,8 +126,8 @@ Broker::Partition* Broker::GetOrCreate(const TopicName& topic, PartitionId parti
     p->log = std::make_unique<PartitionLog>(topic, partition, config_.data_dir,
                                             config_.segment_max_bytes,
                                             SegmentPolicy(config_));
-    // Whatever recovery found on disk is readable.
-    p->visible_end = p->log->NextOffset();
+    // Whatever recovery found on disk, and made durable, is readable.
+    p->visible_end = p->log->DurableEnd();
     auto* ptr = p.get();
     partitions_[key] = std::move(p);
     int& count = topic_partition_counts_[topic];

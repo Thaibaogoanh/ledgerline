@@ -15,9 +15,16 @@ pub enum Error {
     Busy,
     /// A previous fsync failed; the database refuses further writes.
     Poisoned,
+    /// A thread panicked while changing shared state: memory can no longer be
+    /// trusted. Reopening the database recovers from the files.
+    Broken,
     /// SQL parse, bind or execution error, with a PostgreSQL SQLSTATE code.
     Sql { code: &'static str, message: String },
 }
+
+/// Why a broken database refuses work, and what to do about it.
+pub const BROKEN: &str = "database must be restarted: a thread panicked while changing \
+shared state (reopening recovers every acknowledged commit from the WAL)";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -37,6 +44,7 @@ impl Error {
             Error::TooLarge { .. } => "54000",         // program_limit_exceeded
             Error::Corrupt(_) => "XX001",              // data_corrupted
             Error::Poisoned | Error::Io(_) => "58030", // io_error
+            Error::Broken => "57P02",                  // crash_shutdown
         }
     }
 }
@@ -51,6 +59,7 @@ impl fmt::Display for Error {
             }
             Error::Busy => write!(f, "timed out waiting for the write lock"),
             Error::Poisoned => write!(f, "database is read-only after a failed fsync"),
+            Error::Broken => f.write_str(BROKEN),
             Error::Sql { message, .. } => write!(f, "{message}"),
         }
     }

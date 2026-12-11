@@ -18,14 +18,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::auth::{self, Exchange, Failure, Users};
 use crate::db::Database;
-use crate::error::Error;
+use crate::error::{Error, BROKEN};
 use crate::sql::ast::Statement;
 use crate::sql::session::{Outcome, Session, SERVER_VERSION};
 use crate::sql::value::parse_bool;
@@ -95,9 +96,16 @@ impl Server {
         self
     }
 
-    /// Accept connections forever, one thread each.
+    /// Accept connections, one thread each, until the database breaks (a
+    /// thread panicked while changing shared state). Then this returns an
+    /// error, and the process should exit: whoever restarts it gets a
+    /// database rebuilt from its files, as after `kill -9`.
     pub fn serve(&self, listener: TcpListener) -> io::Result<()> {
+        let wake = wake_address(listener.local_addr()?);
         for stream in listener.incoming() {
+            if self.db.is_broken() {
+                return Err(io::Error::other(BROKEN));
+            }
             let stream = match stream {
                 Ok(s) => s,
                 // EMFILE/ENFILE (out of file descriptors) or a connection
@@ -121,15 +129,39 @@ impl Server {
                     // until the server refuses everyone ("too many clients").
                     let _slot = SlotGuard(active);
                     let peer = stream.peer_addr().ok();
-                    if let Err(e) = Connection::run(db, stream, pid, over, idle, login) {
-                        if e.kind() != io::ErrorKind::UnexpectedEof {
-                            eprintln!("connection {pid} ({peer:?}): {e}");
-                        }
+                    let shared = db.clone();
+                    // A panic ends this connection only. The default hook has
+                    // already printed it; whether the others can go on depends
+                    // on where it happened (Database::is_broken).
+                    let run = catch_unwind(AssertUnwindSafe(|| {
+                        Connection::run(db, stream, pid, over, idle, login)
+                    }));
+                    match run {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                        Ok(Err(e)) => eprintln!("connection {pid} ({peer:?}): {e}"),
+                        Err(_) => eprintln!("connection {pid} ({peer:?}) panicked and was closed"),
+                    }
+                    if shared.is_broken() {
+                        // `accept` only looks at the flag when a connection
+                        // arrives: be that connection.
+                        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
                     }
                 })?;
         }
         Ok(())
     }
+}
+
+/// Where to connect to reach our own listener (a wildcard address is not
+/// something one can connect to on every OS).
+fn wake_address(listening: SocketAddr) -> SocketAddr {
+    let ip = match listening.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listening.port())
 }
 
 struct SlotGuard(Arc<AtomicUsize>);

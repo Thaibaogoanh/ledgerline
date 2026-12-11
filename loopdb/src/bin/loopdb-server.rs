@@ -14,7 +14,10 @@
 //! was granted (docs/loopdb/13-privileges.md).
 //!
 //! There is no shutdown procedure: killing the process at any time is safe,
-//! because every acknowledged commit is already in the fsynced WAL.
+//! because every acknowledged commit is already in the fsynced WAL. For the
+//! same reason the server exits (non-zero) if a thread panics while changing
+//! shared state: run it under a supervisor that restarts it, and recovery
+//! rebuilds memory from the files (docs/loopdb/14-panic-safety.md).
 
 use std::net::TcpListener;
 use std::process::ExitCode;

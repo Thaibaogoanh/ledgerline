@@ -160,6 +160,9 @@ impl Session {
 
     /// Parameter and result column types, without executing.
     pub fn describe(&mut self, stmt: &Statement) -> Result<Description> {
+        if self.db.is_broken() {
+            return Err(Error::Broken);
+        }
         match stmt {
             Statement::Show { name } => Ok(Description {
                 params: Vec::new(),
@@ -201,6 +204,10 @@ impl Session {
         on_columns: &mut dyn FnMut(&[ColumnInfo]) -> Result<()>,
         sink: exec::Sink,
     ) -> Result<Outcome> {
+        // A thread panicked mid-change: answer nothing from that memory.
+        if self.db.is_broken() {
+            return Err(Error::Broken);
+        }
         // Transaction control first.
         match stmt {
             Statement::Begin => {

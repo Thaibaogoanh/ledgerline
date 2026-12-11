@@ -25,11 +25,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::cache::{CacheStats, PageCache};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, BROKEN};
 use crate::fileio::{read_exact_at, sync_parent_dir, sync_traced, write_all_at_traced};
 use crate::page::{Page, PageId, PAGE_SIZE, PAGE_TYPE_META};
 use crate::store::{PageRead, PageRef, PageWrite};
@@ -137,6 +137,8 @@ struct Inner {
     writer_cv: Condvar,
     cache: PageCache,
     poisoned: AtomicBool,
+    /// A thread panicked in the middle of changing shared state.
+    broken: AtomicBool,
     commits: AtomicU64,
     commit_fsyncs: AtomicU64,
     checkpoints: AtomicU64,
@@ -204,6 +206,7 @@ impl Database {
             writer_cv: Condvar::new(),
             cache: PageCache::new(opts.cache_pages),
             poisoned: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
             commits: AtomicU64::new(0),
             commit_fsyncs: AtomicU64::new(0),
             checkpoints: AtomicU64::new(0),
@@ -259,6 +262,21 @@ impl Database {
         Ok(())
     }
 
+    /// True once a thread panicked while changing shared state (holding one
+    /// of its mutexes, or between the steps of a commit or checkpoint). From
+    /// then on writes fail with `Error::Broken` and anything that touches the
+    /// poisoned state panics: memory no longer matches what the files say.
+    /// Drop every handle and reopen; recovery rebuilds memory from the files.
+    pub fn is_broken(&self) -> bool {
+        let i = &self.inner;
+        i.broken.load(Ordering::SeqCst)
+            || i.state.is_poisoned()
+            || i.wal.is_poisoned()
+            || i.writer_busy.is_poisoned()
+            || i.wal_gen.is_poisoned()
+            || i.cache.is_poisoned()
+    }
+
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
@@ -272,12 +290,18 @@ impl Database {
     }
 
     pub fn begin_write(&self) -> Result<WriteTxn> {
+        if self.is_broken() {
+            return Err(Error::Broken);
+        }
         if self.inner.poisoned.load(Ordering::SeqCst) {
             return Err(Error::Poisoned);
         }
         let deadline = Instant::now() + self.inner.opts.writer_wait;
-        let mut busy = self.inner.writer_busy.lock().unwrap();
+        let mut busy = lock(&self.inner.writer_busy);
         while *busy {
+            if self.inner.broken.load(Ordering::SeqCst) {
+                return Err(Error::Broken);
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(Error::Busy);
@@ -285,8 +309,8 @@ impl Database {
             busy = self
                 .inner
                 .writer_cv
-                .wait_timeout(busy, deadline - now)
-                .unwrap()
+                .wait_timeout(busy, (deadline - now).min(BROKEN_POLL))
+                .unwrap_or_else(|_| panic!("{BROKEN}"))
                 .0;
         }
         *busy = true;
@@ -318,8 +342,8 @@ impl Database {
     }
 
     pub fn stats(&self) -> Stats {
-        let st = self.inner.state.lock().unwrap();
-        let wal_frames = self.inner.wal.lock().unwrap().frames();
+        let st = lock(&self.inner.state);
+        let wal_frames = lock(&self.inner.wal).frames();
         Stats {
             db_size_pages: st.db_size,
             wal_frames,
@@ -339,7 +363,7 @@ impl Database {
 
 impl Inner {
     fn register_snapshot(&self, for_writer: bool) -> Snapshot {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         let snap = if for_writer {
             Snapshot {
                 mx: st.mx,
@@ -352,8 +376,12 @@ impl Inner {
         snap
     }
 
+    // Called from Drop, maybe while unwinding: panicking on a poisoned mutex
+    // here would be a panic during a panic, which aborts the process.
     fn unregister_snapshot(&self, snap: Snapshot) {
-        let mut st = self.state.lock().unwrap();
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
         if let Some(n) = st.readers.get_mut(&snap.mx) {
             *n -= 1;
             if *n == 0 {
@@ -363,7 +391,9 @@ impl Inner {
     }
 
     fn release_writer(&self) {
-        *self.writer_busy.lock().unwrap() = false;
+        if let Ok(mut busy) = self.writer_busy.lock() {
+            *busy = false;
+        }
         self.writer_cv.notify_one();
     }
 
@@ -374,7 +404,7 @@ impl Inner {
     /// that fsync sleep, and one of them leads the next. There is no timer: a
     /// group is simply whatever was appended while the previous fsync ran.
     fn wait_durable(&self, target: u64) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = lock(&self.state);
         loop {
             if st.durable.mx >= target {
                 return Ok(());
@@ -382,8 +412,15 @@ impl Inner {
             if st.sync_failed {
                 return Err(Error::Poisoned);
             }
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(Error::Broken); // the leader died: no fsync is coming
+            }
             if st.syncing {
-                st = self.durable_cv.wait(st).unwrap();
+                st = self
+                    .durable_cv
+                    .wait_timeout(st, BROKEN_POLL)
+                    .unwrap_or_else(|_| panic!("{BROKEN}"))
+                    .0;
                 continue;
             }
             st.syncing = true;
@@ -394,9 +431,13 @@ impl Inner {
                 db_size: st.db_size,
             };
             drop(st);
+            // `syncing` stays true if this fsync panics: without the guard,
+            // every later commit would wait for it forever.
+            let critical = Critical(self);
             let synced = sync_traced(&self.wal_sync, &self.wal_path, true);
-            st = self.state.lock().unwrap();
+            st = lock(&self.state);
             st.syncing = false;
+            drop(critical);
             self.durable_cv.notify_all();
             if let Err(e) = synced {
                 // We cannot know what reached the disk, and retrying is unsafe
@@ -419,9 +460,9 @@ impl Inner {
                 snap.db_size
             )));
         }
-        let _gen = self.wal_gen.read().unwrap();
+        let _gen = self.wal_gen.read().unwrap_or_else(|_| panic!("{BROKEN}"));
         let (key, wal_index) = {
-            let st = self.state.lock().unwrap();
+            let st = lock(&self.state);
             match st
                 .index
                 .get(&id)
@@ -451,7 +492,7 @@ impl Inner {
     /// Must be called while holding the writer slot.
     fn checkpoint_locked(&self) -> Result<()> {
         let (limit, todo) = {
-            let st = self.state.lock().unwrap();
+            let st = lock(&self.state);
             let oldest_reader = st.readers.keys().next().copied();
             // Write-ahead rule: never copy a frame into the main file before
             // the WAL holding it is on disk. Callers wait for durability first;
@@ -494,17 +535,44 @@ impl Inner {
 
         // Reset the WAL if everything is backfilled and no reader can still
         // resolve a page to a WAL frame.
-        let _gen = self.wal_gen.write().unwrap();
-        let mut st = self.state.lock().unwrap();
+        let _gen = self.wal_gen.write().unwrap_or_else(|_| panic!("{BROKEN}"));
+        let mut st = lock(&self.state);
         st.backfilled = st.backfilled.max(limit);
         let no_old_readers = st.readers.keys().next().map_or(true, |&r| r >= st.mx);
         if st.backfilled == st.mx && no_old_readers && st.mx > st.frame_base {
-            self.wal.lock().unwrap().reset()?;
+            lock(&self.wal).reset()?;
             st.index.clear();
             st.frame_base = st.mx;
             self.wal_resets.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+/// How often a waiter re-checks for a broken database, in case it started
+/// waiting just after the wake-up.
+const BROKEN_POLL: Duration = Duration::from_millis(100);
+
+/// Lock one of the shared-state mutexes. Poisoned means a thread panicked
+/// halfway through changing what it guards: acting on it could serve wrong
+/// rows or write a wrong WAL, so this thread stops too.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|_| panic!("{BROKEN}"))
+}
+
+/// Marks the database broken if dropped while its thread unwinds from a
+/// panic. Every other change to shared state happens under a mutex, and a
+/// panic there poisons it; the one flag that stays set outside a mutex is
+/// `syncing`, for the whole group-commit fsync.
+struct Critical<'a>(&'a Inner);
+
+impl Drop for Critical<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.broken.store(true, Ordering::SeqCst);
+            self.0.durable_cv.notify_all();
+            self.0.writer_cv.notify_all();
+        }
     }
 }
 
@@ -570,6 +638,9 @@ impl WriteTxn {
             if inner.poisoned.load(Ordering::SeqCst) {
                 return Err(Error::Poisoned); // failed while we were running
             }
+            if inner.broken.load(Ordering::SeqCst) {
+                return Err(Error::Broken);
+            }
             let mut pages: Vec<(PageId, Page)> = self.dirty.drain().collect();
             pages.sort_unstable_by_key(|(id, _)| *id);
             for (_, p) in pages.iter_mut() {
@@ -578,7 +649,7 @@ impl WriteTxn {
             let refs: Vec<(PageId, &Page)> = pages.iter().map(|(id, p)| (*id, p)).collect();
 
             let first = {
-                let mut wal = inner.wal.lock().unwrap();
+                let mut wal = lock(&inner.wal);
                 match wal.append_txn(&refs, self.db_size) {
                     Ok(first) => first,
                     Err(e) => {
@@ -592,7 +663,7 @@ impl WriteTxn {
 
             let mut frames = Vec::with_capacity(pages.len());
             {
-                let mut st = inner.state.lock().unwrap();
+                let mut st = lock(&inner.state);
                 for (i, (pid, _)) in pages.iter().enumerate() {
                     let g = st.frame_base + first + i as u64 + 1;
                     st.index.entry(*pid).or_default().push(g);
@@ -609,7 +680,7 @@ impl WriteTxn {
         }
 
         self.finish_snapshot();
-        let wal_frames = inner.wal.lock().unwrap().frames();
+        let wal_frames = lock(&inner.wal).frames();
         if wal_frames >= inner.opts.checkpoint_after_frames {
             // Checkpointing needs the writer slot AND a durable WAL, so this
             // one commit waits for its fsync before letting the next writer in.

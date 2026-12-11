@@ -67,7 +67,7 @@ Sửa, theo ba lớp:
 2. `Msg::bytes()` dùng `checked_add` khi tính `pos + n`.
 3. **Phòng thủ chiều sâu**: slot kết nối được trả trong `Drop` của `SlotGuard`, và `Drop` chạy cả khi thread unwind vì panic. Một lỗi chưa biết trong tương lai sẽ chỉ hỏng **một** kết nối, không làm cạn slot của cả server.
 
-Rủi ro còn lại, ghi rõ: panic khi đang giữ mutex của database vẫn sẽ poison nó. Cách xử lý triệt để là bắt panic ở ranh giới kết nối và đánh dấu database cần khởi động lại, hoặc dùng lock không poison. Việc này chưa làm.
+Panic khi đang giữ mutex của database (rủi ro bài này từng ghi là chưa xử lý) được xử lý ở [loopdb 14](14-panic-safety.md): database đánh dấu là hỏng, server dừng để được khởi động lại và khôi phục.
 
 ## 5. Chạy
 

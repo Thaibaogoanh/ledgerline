@@ -34,6 +34,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 24. [loopdb 12 — Đăng nhập bằng SCRAM-SHA-256](loopdb/12-scram-authentication.md)
 25. [loopmq 03 — Mô phỏng mất điện: khi nào một bản ghi thật sự bền](loopmq/03-power-loss.md)
 26. [loopdb 13 — Phân quyền theo user: owner, GRANT, REVOKE](loopdb/13-privileges.md)
+27. [loopdb 14 — Panic khi đang giữ khóa: dừng hẳn, khởi động lại, khôi phục](loopdb/14-panic-safety.md)
 
 ## Theo thành phần
 

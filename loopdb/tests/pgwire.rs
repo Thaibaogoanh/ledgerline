@@ -328,3 +328,57 @@ fn idle_writer_is_disconnected_and_releases_the_lock() {
     assert_eq!(tags(&r), "TDCZ");
     assert_eq!(r[1].data_row(), vec![Some("2".into())]);
 }
+
+/// A connection thread panics while holding the database's locks. The
+/// server must stop accepting (so a supervisor restarts it and recovery
+/// runs) instead of staying up with every query panicking.
+/// See docs/loopdb/14-panic-safety.md.
+#[test]
+fn server_stops_when_the_database_breaks() {
+    use loopdb::fileio::trace;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = TempDir::new("pgwire-broken");
+    let opts = Options {
+        checkpoint_after_frames: 1, // every commit checkpoints
+        ..Options::default()
+    };
+    let db = Database::open(dir.path().join("w.db"), opts).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(Server::new(db, 8).serve(listener)));
+    let (mut victim, _) = Client::connect(port, false);
+    let (mut other, _) = Client::connect(port, false);
+
+    // Panic in the checkpoint's WAL reset: state, wal and wal_gen are held.
+    let main_synced = Arc::new(AtomicBool::new(false));
+    trace::set_sync_hook(
+        dir.path(),
+        Arc::new(move |path| {
+            if !path.to_string_lossy().ends_with("-wal") {
+                main_synced.store(true, Ordering::SeqCst);
+            } else if main_synced.load(Ordering::SeqCst) {
+                panic!("injected panic in the WAL reset");
+            }
+            Ok(())
+        }),
+    );
+    let mut q = Vec::new();
+    cstr(&mut q, "CREATE TABLE t (a BIGINT)");
+    victim.send(b'Q', &q);
+    let mut byte = [0u8; 1];
+    let closed = matches!(victim.s.read(&mut byte), Ok(0) | Err(_));
+    trace::clear_sync_hook(dir.path());
+    assert!(closed, "the panicking connection should be closed");
+
+    let served = done
+        .recv_timeout(Duration::from_secs(20))
+        .expect("server kept accepting on a broken database");
+    let e = served.unwrap_err().to_string();
+    assert!(e.contains("must be restarted"), "{e}");
+    // A connection that was already open gets an error, not a panic.
+    let r = other.query("SELECT 1");
+    assert_eq!(r[0].error_code(), "57P02");
+}

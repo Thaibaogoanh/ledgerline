@@ -59,7 +59,7 @@ impl PageCache {
     }
 
     pub fn get(&self, key: CacheKey) -> Option<Arc<Page>> {
-        let mut c = self.inner.lock().unwrap();
+        let mut c = crate::db::lock(&self.inner);
         match c.map.get(&key).copied() {
             Some(i) => {
                 c.hits += 1;
@@ -75,7 +75,7 @@ impl PageCache {
     }
 
     pub fn insert(&self, key: CacheKey, page: Arc<Page>) {
-        let mut c = self.inner.lock().unwrap();
+        let mut c = crate::db::lock(&self.inner);
         if let Some(&i) = c.map.get(&key) {
             c.slots[i] = Some(Slot {
                 key,
@@ -118,14 +118,19 @@ impl PageCache {
     }
 
     pub fn invalidate(&self, key: CacheKey) {
-        let mut c = self.inner.lock().unwrap();
+        let mut c = crate::db::lock(&self.inner);
         if let Some(i) = c.map.remove(&key) {
             c.slots[i] = None;
         }
     }
 
+    /// A thread panicked while changing the cache.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     pub fn stats(&self) -> CacheStats {
-        let c = self.inner.lock().unwrap();
+        let c = crate::db::lock(&self.inner);
         CacheStats {
             hits: c.hits,
             misses: c.misses,

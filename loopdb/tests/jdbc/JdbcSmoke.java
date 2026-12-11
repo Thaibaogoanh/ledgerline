@@ -22,7 +22,10 @@ public class JdbcSmoke {
         String port = args.length > 0 ? args[0] : "5433";
         // prepareThreshold=1: switch to server-side named statements (and
         // binary results for int8/bool) right away instead of after 5 runs.
-        String url = "jdbc:postgresql://127.0.0.1:" + port + "/ledger?prepareThreshold=1";
+        // LOOPDB_JDBC_PARAMS: more URL parameters, e.g. "&sslmode=verify-full&sslrootcert=ca.crt"
+        // through loopdb-tls (tests/psql/tls_smoke.sh).
+        String url = "jdbc:postgresql://127.0.0.1:" + port + "/ledger?prepareThreshold=1"
+                + System.getenv().getOrDefault("LOOPDB_JDBC_PARAMS", "");
         // Against a server with --auth-file, set LOOPDB_USER and LOOPDB_PASSWORD.
         String user = System.getenv().getOrDefault("LOOPDB_USER", "app");
         String password = System.getenv().getOrDefault("LOOPDB_PASSWORD", "unused");

@@ -84,6 +84,20 @@ jobs:
           java -cp pgjdbc.jar tests/jdbc/JdbcSmoke.java 5435
       - name: Real psql, SCRAM login
         run: bash tests/psql/smoke.sh
+      - name: Go toolchain (loopdb-tls)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: loopdb/tls-proxy/go.mod
+          cache: false # standard library only: nothing to cache
+      - name: loopdb-tls unit tests
+        working-directory: loopdb/tls-proxy
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race -count=1 ./...
+          go build -o "$RUNNER_TEMP/loopdb-tls" .
+      - name: Real psql and pgjdbc through loopdb-tls (verified TLS, then SCRAM)
+        run: PGJDBC_JAR=pgjdbc.jar bash tests/psql/tls_smoke.sh target/release "$RUNNER_TEMP/loopdb-tls"
 
   loopmq:
     name: loopmq / ${{ matrix.os }} / ${{ matrix.sanitize }}

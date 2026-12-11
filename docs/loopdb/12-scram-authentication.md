@@ -17,7 +17,7 @@ psql "host=127.0.0.1 port=5433 user=app require_auth=scram-sha-256"
 | Không có `--auth-file`, nghe loopback | `trust`: ai kết nối được là vào được, như trước |
 | Không có `--auth-file`, nghe địa chỉ khác | **Từ chối khởi động** |
 | `--auth-file` thiếu, rỗng hoặc sai định dạng | **Từ chối khởi động**, không bao giờ lùi về `trust` |
-| Có `--auth-file`, nghe địa chỉ khác | Chạy, kèm cảnh báo chưa có TLS |
+| Có `--auth-file`, nghe địa chỉ khác | Chạy, kèm cảnh báo không có TLS; muốn TLS thì đặt [loopdb-tls](15-tls.md) phía trước |
 
 Mật khẩu được đọc từ stdin. Tham số dòng lệnh thì người dùng khác trên máy xem được qua danh sách tiến trình, và shell lưu lại trong history.
 
@@ -81,7 +81,7 @@ File tài khoản dùng đúng định dạng `rolpassword` của PostgreSQL: `S
 
 ## 6. Giới hạn
 
-- **Chưa có TLS.** Mật khẩu an toàn trước kẻ nghe lén, nhưng câu SQL và kết quả vẫn đi dạng rõ, và kẻ đứng giữa có thể chèn lệnh sau khi đăng nhập xong. Đừng mở cổng ra mạng không tin cậy; dùng SSH tunnel hoặc proxy TLS.
+- **Bản thân loopdb không có TLS.** Nếu kết nối thẳng, mật khẩu an toàn trước kẻ nghe lén, nhưng câu SQL và kết quả vẫn đi dạng rõ, và kẻ đứng giữa có thể chèn lệnh sau khi đăng nhập xong. Đặt [loopdb-tls](15-tls.md) phía trước, và để loopdb chỉ nghe trên loopback.
 - **Mật mã tự viết** để học và giữ đúng nguyên tắc không phụ thuộc thư viện. Nó đúng với vector chuẩn nhưng chưa được ai kiểm định độc lập. Sản phẩm thật nên dùng thư viện đã được kiểm định. Đây cũng là lý do **không** tự viết TLS.
 - Phân quyền (ai được làm gì sau khi đăng nhập) ở [loopdb 13](13-privileges.md).
 - **Chưa giới hạn số lần thử sai.** Chỉ có giới hạn số kết nối.

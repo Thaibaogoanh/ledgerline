@@ -309,7 +309,8 @@ impl Connection {
             match code {
                 SSL_REQUEST | GSSENC_REQUEST => {
                     // "N": no TLS. The client may continue in plain text.
-                    // Production would terminate TLS here (or at a proxy).
+                    // TLS is terminated in front of us by loopdb-tls
+                    // (docs/loopdb/15-tls.md).
                     self.wr.write_all(b"N")?;
                     self.wr.flush()?;
                 }

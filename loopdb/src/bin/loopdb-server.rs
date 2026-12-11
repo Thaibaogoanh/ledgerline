@@ -8,7 +8,8 @@
 //!
 //! Without --auth-file, anyone who can connect is accepted ("trust"), and the
 //! server refuses to listen on anything but loopback. With it, clients log in
-//! with SCRAM-SHA-256. There is no TLS: passwords are safe from eavesdroppers,
+//! with SCRAM-SHA-256. There is no TLS here (put loopdb-tls in front, see
+//! docs/loopdb/15-tls.md): passwords are safe from eavesdroppers,
 //! queries and results are not. The auth file is read once, at startup.
 //! Accounts marked `superuser` in it may do everything; the others only what
 //! was granted (docs/loopdb/13-privileges.md).
@@ -89,7 +90,10 @@ fn main() -> ExitCode {
             eprintln!("refusing to listen on {listen} without --auth-file: anyone could log in");
             return ExitCode::FAILURE;
         }
-        eprintln!("warning: no TLS, so queries and results cross the network in clear text");
+        eprintln!(
+            "warning: no TLS, so queries and results cross the network in clear text; \
+             listen on loopback and put loopdb-tls in front (docs/loopdb/15-tls.md)"
+        );
     }
 
     let db = match Database::open(&data, Options::default()) {

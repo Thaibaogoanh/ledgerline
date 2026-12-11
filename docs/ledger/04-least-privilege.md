@@ -70,7 +70,7 @@ Mật khẩu trong test sinh ngẫu nhiên mỗi lần chạy (`SecureRandom`), 
 
 - Biến môi trường vẫn có thể lộ: trên Linux, root hoặc chính user đó đọc được `/proc/<pid>/environ`. Nơi lưu tốt hơn là file chỉ chủ đọc được (`~/.pgpass`) hoặc secret của orchestrator (Kubernetes Secret gắn dạng file).
 - Ledger chưa yêu cầu SCRAM từ phía client. pgjdbc sẽ gửi mật khẩu cho bất kỳ server nào hỏi nó; server loopdb thật chỉ hỏi bằng SCRAM, nhưng một server giả có thể hỏi mật khẩu dạng rõ. psql thì có `require_auth=scram-sha-256` (CI dùng ở [loopdb 12](../loopdb/12-scram-authentication.md)).
-- Vẫn chưa có TLS: kẻ đứng giữa không lấy được mật khẩu nhưng đọc được dữ liệu.
+- TLS nằm ở [loopdb-tls](../loopdb/15-tls.md) (`sslmode=verify-full&sslrootcert=…` trong URL JDBC). Không có nó, kẻ đứng giữa không lấy được mật khẩu nhưng đọc được dữ liệu.
 - `scripts/demo-live.sh` vẫn chạy loopdb ở chế độ `trust` cho gọn.
 
 ## Câu hỏi tự kiểm tra

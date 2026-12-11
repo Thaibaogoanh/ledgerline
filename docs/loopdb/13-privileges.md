@@ -125,7 +125,7 @@ Danh tính lấy từ lúc đăng nhập: `pgwire` xác thực xong mới dựng
 
 ## 7. Giới hạn
 
-- **Chưa có TLS** ([loopdb 12](12-scram-authentication.md)): kẻ đứng giữa vẫn chèn được lệnh vào phiên của superuser.
+- Không có TLS thì kẻ đứng giữa chèn được lệnh vào phiên của superuser: hãy đặt [loopdb-tls](15-tls.md) phía trước.
 - Cờ superuser nằm trong file tài khoản, chỉ đọc lúc khởi động: đổi cờ phải khởi động lại server. Grant thì có hiệu lực ngay ở câu lệnh kế tiếp.
 - Xóa user khỏi file tài khoản không xóa grant của họ; tạo lại user cùng tên sẽ có lại các grant đó. PostgreSQL bắt `DROP ROLE` phải gỡ hết quyền trước.
 - Không có cách xem grant (`\dp`, `information_schema.table_privileges`).

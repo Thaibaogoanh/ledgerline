@@ -70,6 +70,8 @@ Lặp lại với nhiều ngưỡng là đọc ra cả cột. PostgreSQL chặn 
 
 **`IF NOT EXISTS` vẫn kiểm tra.** Nếu bảng đã có mà bỏ qua kiểm tra, user không có quyền tạo sẽ thấy `CREATE TABLE IF NOT EXISTS x` thành công hay `42501`, tức là dò được bảng nào tồn tại.
 
+PostgreSQL 17 làm y hệt: role không có `CREATE` nhận `42501 permission denied for schema public` cho cả bảng có lẫn bảng không có ([ledger 04 §3](../ledger/04-least-privilege.md)).
+
 Ngược lại, bảng **không** tồn tại thì bỏ qua kiểm tra để planner báo `42P01`. PostgreSQL cũng báo bảng không tồn tại trước khi báo thiếu quyền. Tên bảng thì `pg_catalog` của PostgreSQL vẫn cho xem, nên đây không phải chỗ rò mới.
 
 ## 4. Lưu ở đâu: trong catalog, nên có giao dịch

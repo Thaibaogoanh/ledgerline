@@ -67,6 +67,8 @@ public final class Ledger implements AutoCloseable {
             PRIMARY KEY (account, asset))""",
     };
 
+    private static final String[] TABLES = {"ledger_journal", "ledger_postings", "ledger_balances"};
+
     private final String url;
     private final Properties props;
     private final int feeBps;
@@ -92,6 +94,54 @@ public final class Ledger implements AutoCloseable {
                 for (String ddl : SCHEMA) {
                     s.execute(ddl);
                 }
+            }
+            return null;
+        });
+    }
+
+    /**
+     * {@link #migrate()} for an account that may not create tables, such as
+     * the settlement worker under {@link #grantWorker}: if CREATE is refused
+     * (42501) but the owner already made the tables and they are readable,
+     * carry on. Both databases check CREATE before IF NOT EXISTS (PostgreSQL
+     * 17: "permission denied for schema public" for existing and missing
+     * tables alike), so the refusal does not reveal which tables exist.
+     */
+    public void ensureSchema() {
+        try {
+            migrate();
+        } catch (LedgerException e) {
+            if (!(e.getCause() instanceof SQLException s) || !"42501".equals(s.getSQLState())) {
+                throw e;
+            }
+            inTx(c -> {
+                try (Statement st = c.createStatement()) {
+                    for (String t : TABLES) {
+                        st.executeQuery("SELECT 1 FROM " + t + " LIMIT 1").close();
+                    }
+                }
+                return null;
+            });
+        }
+    }
+
+    /**
+     * Least privilege for the settlement worker; run as the tables' owner.
+     * The worker may append journal entries and postings and move balances.
+     * It may not rewrite or delete history (no UPDATE or DELETE on the
+     * journal and postings), delete balances, or change the schema: a stolen
+     * worker password cannot erase what was settled. Same SQL on PostgreSQL.
+     */
+    public void grantWorker(String user) {
+        // Interpolated into SQL, so a strict shape. Lower case: PostgreSQL
+        // folds unquoted names, loopdb account names are case-sensitive.
+        if (!user.matches("[a-z_][a-z0-9_]{0,62}")) {
+            throw new IllegalArgumentException("worker account must match [a-z_][a-z0-9_]*: " + user);
+        }
+        inTx(c -> {
+            try (Statement st = c.createStatement()) {
+                st.execute("GRANT SELECT, INSERT ON ledger_journal, ledger_postings TO " + user);
+                st.execute("GRANT SELECT, INSERT, UPDATE ON ledger_balances TO " + user);
             }
             return null;
         });

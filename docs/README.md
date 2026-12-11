@@ -35,6 +35,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 25. [loopmq 03 — Mô phỏng mất điện: khi nào một bản ghi thật sự bền](loopmq/03-power-loss.md)
 26. [loopdb 13 — Phân quyền theo user: owner, GRANT, REVOKE](loopdb/13-privileges.md)
 27. [loopdb 14 — Panic khi đang giữ khóa: dừng hẳn, khởi động lại, khôi phục](loopdb/14-panic-safety.md)
+28. [ledger 04 — Worker đăng nhập bằng mật khẩu, chỉ với quyền tối thiểu](ledger/04-least-privilege.md)
 
 ## Theo thành phần
 

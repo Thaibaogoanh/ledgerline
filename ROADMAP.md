@@ -119,6 +119,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Hạn giờ đăng nhập 10 giây: trước đây một kết nối im lặng chiếm slot vô thời hạn. Không có `--auth-file` thì từ chối nghe ngoài loopback
 - [x] loopdb phân quyền theo user ([loopdb 13](docs/loopdb/13-privileges.md)): superuser trong file tài khoản, chủ bảng, `GRANT`/`REVOKE` `SELECT/INSERT/UPDATE/DELETE` trên bảng và `CREATE` trên database; ghi có đọc phải có `SELECT`; grant nằm trong catalog nên có giao dịch; `psql` 16 thật trong CI
 - [x] loopdb panic khi đang giữ khóa ([loopdb 14](docs/loopdb/14-panic-safety.md)): trước đây mọi câu lệnh sau đó đều panic mãi trong khi server vẫn sống. Giờ database đánh dấu hỏng (mutex poison hoặc leader chết giữa fsync), SQL nhận `57P02`, server thoát để supervisor khởi động lại và khôi phục; panic không để lại dữ liệu chung sửa dở thì chỉ rollback giao dịch đó. 10/10 mutation bị bắt
+- [x] Ledger đăng nhập loopdb bằng mật khẩu, quyền tối thiểu ([ledger 04](docs/ledger/04-least-privilege.md)): `PGUSER`/`PGPASSWORD`, từ chối mật khẩu trong URL; `migrate --grant-worker`; worker chỉ `INSERT`/`SELECT` nhật ký và bút toán (không sửa/xóa lịch sử). Contract chạy trên loopdb và PostgreSQL 17.12: 7 câu cấm đều `42501` ở cả hai; ChaosTest chạy bằng tài khoản worker; 5/5 mutation bị bắt
 - [ ] loopdb: TLS
 
 ## Nhật ký
@@ -128,6 +129,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |
 | 2026-12-02 | loopdb giai đoạn 2: SQL + giao thức PostgreSQL, JDBC chạy được, differential test với SQLite, tối ưu B+tree, docs 07–08 |
+| 2026-12-12 | Giai đoạn 5 (phần 12): ledger đăng nhập loopdb bằng SCRAM với quyền tối thiểu, contract quyền trên loopdb và PostgreSQL, chaos test có đăng nhập, docs ledger 04 |
 | 2026-12-11 | Giai đoạn 5 (phần 11): loopdb xử lý panic khi đang giữ khóa (dừng hẳn thay vì sống dở), docs loopdb 14 |
 | 2026-12-11 | Giai đoạn 5 (phần 10): phân quyền theo user cho loopdb (owner, GRANT/REVOKE, superuser), test với psql thật, docs loopdb 13 |
 | 2026-12-10 | Giai đoạn 5 (phần 9): mô phỏng mất điện cho loopmq, sửa bảy lỗi lưu trữ, docs loopmq 03 |

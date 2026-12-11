@@ -27,6 +27,7 @@ Every hop is **at-least-once**. Exactly-once **effect** comes from one idempoten
 | Gateway → bus | entry fsynced before it is sent; cursor moves only after every ack | crash / broker down → resend (duplicates possible, never loss) |
 | Broker | ack only after group-commit fsync; consumers never see un-fsynced records | broker kill -9 → no acked record lost |
 | Worker → ledger | DB commit **before** offset commit; key `exec:<executionId>` is the journal's primary key | crash between the two → batch redelivered → `DUPLICATE`, applied once |
+| Worker's database account | SCRAM login; only `INSERT`/`SELECT` on journal and postings, `UPDATE` only on balances (same GRANTs on PostgreSQL) | a stolen worker password cannot rewrite or delete settled history (7 forbidden statements → `42501` on both databases; chaos test runs as this account) |
 | Ledger DB | redo-only page WAL, commit record fsynced before ack | DB kill -9 mid-transaction → transaction absent, client retries whole batch |
 
 ## 2. Key decisions and trade-offs

@@ -10,7 +10,9 @@ import dev.ledgerline.settlement.SettlementWorker;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 
 /**
@@ -25,7 +27,12 @@ import java.util.Random;
  *            idempotent deposits (same arguments twice = no change), for a live demo
  *   report   --db JDBC_URL --accounts 1-4 [--asset ACME]
  *            balances, journal counts, invariants (exit 1 if violated)
+ *   migrate  --db JDBC_URL [--grant-worker USER]
+ *            create the tables (as their future owner); optionally give USER
+ *            only what the settlement worker needs (see Ledger#grantWorker)
  * </pre>
+ * The database account comes from PGUSER and PGPASSWORD, as for psql: a
+ * password on the command line or in the URL would show in the process list.
  * Example: {@code simulate --bus loopmq://127.0.0.1:9092 --db jdbc:postgresql://127.0.0.1:5433/ledger}
  */
 public final class Main {
@@ -44,6 +51,12 @@ public final class Main {
             }
             o.put(args[i].substring(2), args[i + 1]);
         }
+        String db = o.get("db");
+        if (db != null && db.toLowerCase(Locale.ROOT).contains("password=")) {
+            System.err.println("error: put the password in PGPASSWORD, not in the URL "
+                    + "(command lines are visible to other users of the machine)");
+            System.exit(2);
+        }
         boolean needsBus = args[0].equals("settle") || args[0].equals("simulate");
         if (!o.containsKey("db") || (needsBus && !o.containsKey("bus"))) {
             usage();
@@ -53,14 +66,15 @@ public final class Main {
             case "simulate" -> simulate(o);
             case "fund" -> fund(o);
             case "report" -> report(o);
+            case "migrate" -> migrate(o);
             default -> usage();
         }
     }
 
     private static void settle(Map<String, String> o) {
         try (EventBus bus = EventBuses.open(o.get("bus"));
-             Ledger ledger = new Ledger(o.get("db"))) {
-            ledger.migrate();
+             Ledger ledger = open(o)) {
+            ledger.ensureSchema();
             SettlementWorker w = new SettlementWorker(bus, ledger, o.get("group"), o.get("topic"),
                     Integer.parseInt(o.get("batch")));
             Runtime.getRuntime().addShutdownHook(new Thread(w::stop));
@@ -90,8 +104,8 @@ public final class Main {
         String runId = Long.toString(System.currentTimeMillis(), 36);
         String topic = o.get("topic") + "-" + runId;
         try (EventBus bus = EventBuses.open(o.get("bus"));
-             Ledger ledger = new Ledger(o.get("db"))) {
-            ledger.migrate();
+             Ledger ledger = open(o)) {
+            ledger.ensureSchema();
             for (int a = 1; a <= accounts; a++) {
                 ledger.deposit("dep:" + runId + ":usd:" + a, a, Posting.QUOTE, 10_000_000);
                 ledger.deposit("dep:" + runId + ":acme:" + a, a, "ACME", 1_000);
@@ -126,6 +140,31 @@ public final class Main {
         }
     }
 
+    /** The ledger as the account in PGUSER / PGPASSWORD (none: the driver's default). */
+    private static Ledger open(Map<String, String> o) {
+        Properties p = new Properties();
+        String user = System.getenv("PGUSER");
+        String password = System.getenv("PGPASSWORD");
+        if (user != null && !user.isBlank()) {
+            p.setProperty("user", user);
+        }
+        if (password != null && !password.isEmpty()) {
+            p.setProperty("password", password);
+        }
+        return new Ledger(o.get("db"), p, 10, 30);
+    }
+
+    private static void migrate(Map<String, String> o) {
+        try (Ledger ledger = open(o)) {
+            ledger.migrate();
+            String worker = o.get("grant-worker");
+            if (worker != null) {
+                ledger.grantWorker(worker);
+            }
+            System.out.println("schema ready" + (worker == null ? "" : "; worker account: " + worker));
+        }
+    }
+
     /** "3-6" -> [3, 6]; "4" -> [4, 4]. */
     private static long[] range(String s) {
         String[] p = s.split("-", 2);
@@ -137,8 +176,8 @@ public final class Main {
         long[] r = range(o.get("accounts"));
         long usd = Long.parseLong(o.getOrDefault("usd", "1000000"));
         String[] asset = o.getOrDefault("asset", "ACME:1000").split(":", 2);
-        try (Ledger ledger = new Ledger(o.get("db"))) {
-            ledger.migrate();
+        try (Ledger ledger = open(o)) {
+            ledger.ensureSchema();
             for (long a = r[0]; a <= r[1]; a++) {
                 // The key names the amount: re-running is a no-op, a different amount is a new deposit.
                 ledger.deposit("fund:" + a + ":" + Posting.QUOTE + ":" + usd, a, Posting.QUOTE, usd);
@@ -152,7 +191,7 @@ public final class Main {
     private static void report(Map<String, String> o) {
         long[] r = range(o.get("accounts"));
         String asset = o.getOrDefault("asset", "ACME");
-        try (Ledger ledger = new Ledger(o.get("db"))) {
+        try (Ledger ledger = open(o)) {
             System.out.printf("%-8s %14s %10s%n", "account", Posting.QUOTE, asset);
             for (long a = r[0]; a <= r[1]; a++) {
                 System.out.printf("%-8d %14d %10d%n", a, ledger.balance(a, Posting.QUOTE), ledger.balance(a, asset));
@@ -171,7 +210,9 @@ public final class Main {
         System.err.println("usage: (settle|simulate) --bus inmemory:|loopmq://h:p|kafka://h:p "
                 + "--db jdbc:postgresql://h:p/db [--group G] [--topic T] [--accounts N] [--trades N] [--seed S]\n"
                 + "       fund --db URL --accounts 1-4 [--usd N] [--asset SYM:N]\n"
-                + "       report --db URL --accounts 1-4 [--asset SYM]");
+                + "       report --db URL --accounts 1-4 [--asset SYM]\n"
+                + "       migrate --db URL [--grant-worker USER]\n"
+                + "account: PGUSER and PGPASSWORD environment variables");
         System.exit(2);
     }
 }

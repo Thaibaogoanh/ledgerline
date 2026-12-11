@@ -7,9 +7,14 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +39,8 @@ public final class ServerProcess implements AutoCloseable {
     private final String readyMarker;
     private final int port;
     private Path dataDir;   // a directory only this process writes to, or null
+    private Map<String, String> env = Map.of();
+    private Map<String, String> passwords = Map.of();
     private Process process;
     private final List<String> output = new ArrayList<>();
 
@@ -44,14 +51,85 @@ public final class ServerProcess implements AutoCloseable {
         this.port = port;
     }
 
-    /** loopdb-server on a fresh data file in {@code dir}. */
+    /** loopdb-server on a fresh data file in {@code dir}, without logins ("trust"). */
     public static ServerProcess loopdb(Path dir) {
+        return loopdb(dir, Map.of());
+    }
+
+    /**
+     * loopdb-server requiring SCRAM logins. {@code accounts}: name -> whether
+     * it is a superuser. Passwords are random per run, given to loopdb-passwd
+     * on stdin, and only ever handed out through {@link #login}.
+     */
+    public static ServerProcess loopdb(Path dir, Map<String, Boolean> accounts) {
         Path bin = locate("loopdb", "LOOPDB_SERVER", "../loopdb/target/release/loopdb-server");
         Path data = dir.resolve("ledger.db");
+        Path auth = dir.resolve("users.auth");
+        Map<String, String> passwords = new HashMap<>();
+        if (!accounts.isEmpty()) {
+            String exe = bin.getFileName().toString().endsWith(".exe") ? ".exe" : "";
+            Path passwd = bin.resolveSibling("loopdb-passwd" + exe);
+            need("loopdb", Files.isExecutable(passwd), "no loopdb-passwd next to " + bin);
+            SecureRandom rnd = new SecureRandom();
+            for (Map.Entry<String, Boolean> a : accounts.entrySet()) {
+                byte[] secret = new byte[16];
+                rnd.nextBytes(secret);
+                String pw = HexFormat.of().formatHex(secret);
+                List<String> cmd = new ArrayList<>(List.of(passwd.toString(), auth.toString(), a.getKey()));
+                if (a.getValue()) {
+                    cmd.add("--superuser");
+                }
+                runWithStdin(cmd, pw + "\n");
+                passwords.put(a.getKey(), pw);
+            }
+        }
         int port = freePort();
-        return new ServerProcess("loopdb", p -> List.of(bin.toString(), "--data", data.toString(),
-                "--listen", "127.0.0.1:" + p, "--idle-in-transaction-timeout-secs", "30"),
-                "loopdb listening on", port).start();
+        ServerProcess server = new ServerProcess("loopdb", p -> {
+            List<String> cmd = new ArrayList<>(List.of(bin.toString(), "--data", data.toString(),
+                    "--listen", "127.0.0.1:" + p, "--idle-in-transaction-timeout-secs", "30"));
+            if (!accounts.isEmpty()) {
+                cmd.addAll(List.of("--auth-file", auth.toString()));
+            }
+            return cmd;
+        }, "loopdb listening on", port);
+        server.passwords = Map.copyOf(passwords);
+        return server.start();
+    }
+
+    /** JDBC properties that log in as {@code user} (a loopdb started with accounts). */
+    public Properties login(String user) {
+        String pw = passwords.get(user);
+        if (pw == null) {
+            throw new IllegalArgumentException("no account " + user);
+        }
+        Properties p = new Properties();
+        p.setProperty("user", user);
+        p.setProperty("password", pw);
+        return p;
+    }
+
+    /** The environment variables psql and the ledger CLI read to log in as {@code user}. */
+    public Map<String, String> loginEnv(String user) {
+        Properties p = login(user);
+        return Map.of("PGUSER", user, "PGPASSWORD", p.getProperty("password"));
+    }
+
+    private static void runWithStdin(List<String> cmd, String stdin) {
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            try (var in = p.getOutputStream()) {
+                in.write(stdin.getBytes(StandardCharsets.UTF_8));
+            }
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!p.waitFor(30, TimeUnit.SECONDS) || p.exitValue() != 0) {
+                throw new IllegalStateException(cmd.get(0) + " failed: " + out);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("cannot run " + cmd.get(0), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     /** loopmq-broker on a fresh data directory in {@code dir}. */
@@ -71,13 +149,21 @@ public final class ServerProcess implements AutoCloseable {
      * settlement worker as its own process, so chaos tests can kill -9 it).
      */
     public static ServerProcess java(String name, String readyMarker, String mainClass, String... args) {
+        return java(name, readyMarker, Map.of(), mainClass, args);
+    }
+
+    /** As above, with extra environment variables (e.g. {@link #loginEnv}). */
+    public static ServerProcess java(String name, String readyMarker, Map<String, String> env,
+                                     String mainClass, String... args) {
         String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("java.class.path");
-        return new ServerProcess(name, p -> {
+        ServerProcess sp = new ServerProcess(name, p -> {
             List<String> cmd = new ArrayList<>(List.of(javaBin, "-cp", cp, mainClass));
             cmd.addAll(List.of(args));
             return cmd;
-        }, readyMarker, freePort()).start();
+        }, readyMarker, freePort());
+        sp.env = Map.copyOf(env);
+        return sp.start();
     }
 
     /** Every output line so far that contains {@code needle}. */
@@ -130,6 +216,7 @@ public final class ServerProcess implements AutoCloseable {
         for (int attempt = 0; attempt < 150; attempt++) {
             try {
                 ProcessBuilder pb = new ProcessBuilder(command.apply(port)).redirectErrorStream(true);
+                pb.environment().putAll(env);
                 process = pb.start();
             } catch (IOException e) {
                 throw new IllegalStateException("cannot start " + name, e);

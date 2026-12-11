@@ -16,7 +16,6 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -72,13 +71,16 @@ class ChaosTest {
         long base = System.nanoTime() % 1_000_000 * 1000 + 1_000_000_000L;
         String topic = "chaos-" + base;
 
-        try (ServerProcess db = ServerProcess.loopdb(dir);
+        // Logins as in production: the worker is not the tables' owner and
+        // holds only Ledger.grantWorker's privileges, through every restart.
+        try (ServerProcess db = ServerProcess.loopdb(dir, Map.of("ledger_owner", true, "ledger_worker", false));
              ServerProcess mq = ServerProcess.loopmq(dir)) {
 
             // ---- funding (before the chaos starts) -------------------------
             Map<String, Long> model = new HashMap<>();
-            try (Ledger setup = new Ledger(db.jdbcUrl(), new Properties(), FEE_BPS, 60)) {
+            try (Ledger setup = new Ledger(db.jdbcUrl(), db.login("ledger_owner"), FEE_BPS, 60)) {
                 setup.migrate();
+                setup.grantWorker("ledger_worker");
                 for (int a = 1; a <= ACCOUNTS; a++) {
                     setup.deposit("dep:usd:" + a, base + a, "USD", 600_000);
                     setup.deposit("dep:acme:" + a, base + a, "ACME", 120);
@@ -97,7 +99,8 @@ class ChaosTest {
             AtomicInteger workerKills = new AtomicInteger();
 
             // ---- settlement worker: its own JVM, the production entry point -
-            ServerProcess worker = ServerProcess.java("ledger-worker", "settling", "dev.ledgerline.Main",
+            ServerProcess worker = ServerProcess.java("ledger-worker", "settling", db.loginEnv("ledger_worker"),
+                    "dev.ledgerline.Main",
                     "settle", "--bus", "loopmq://127.0.0.1:" + mq.port(), "--db", db.jdbcUrl(),
                     "--topic", topic, "--group", "ledger", "--batch", "50");
 
@@ -181,7 +184,7 @@ class ChaosTest {
 
             // ---- let the worker drain everything ---------------------------
             int expected = trades.size();
-            try (worker; Ledger check = new Ledger(db.jdbcUrl(), new Properties(), FEE_BPS, 60)) {
+            try (worker; Ledger check = new Ledger(db.jdbcUrl(), db.login("ledger_owner"), FEE_BPS, 60)) {
                 long done = 0;
                 long lastProgress = System.nanoTime();
                 while (System.nanoTime() - lastProgress < Duration.ofSeconds(30).toNanos()) {

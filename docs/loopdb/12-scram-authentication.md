@@ -83,7 +83,7 @@ File tài khoản dùng đúng định dạng `rolpassword` của PostgreSQL: `S
 
 - **Chưa có TLS.** Mật khẩu an toàn trước kẻ nghe lén, nhưng câu SQL và kết quả vẫn đi dạng rõ, và kẻ đứng giữa có thể chèn lệnh sau khi đăng nhập xong. Đừng mở cổng ra mạng không tin cậy; dùng SSH tunnel hoặc proxy TLS.
 - **Mật mã tự viết** để học và giữ đúng nguyên tắc không phụ thuộc thư viện. Nó đúng với vector chuẩn nhưng chưa được ai kiểm định độc lập. Sản phẩm thật nên dùng thư viện đã được kiểm định. Đây cũng là lý do **không** tự viết TLS.
-- **Chỉ có xác thực, chưa có phân quyền:** ai đăng nhập được cũng có toàn quyền.
+- Phân quyền (ai được làm gì sau khi đăng nhập) ở [loopdb 13](13-privileges.md).
 - **Chưa giới hạn số lần thử sai.** Chỉ có giới hạn số kết nối.
 - **4.096 vòng PBKDF2** là mặc định của PostgreSQL, thấp so với khuyến nghị hiện nay cho mật khẩu do người đặt. Dùng mật khẩu ngẫu nhiên dài, hoặc tăng `--iterations`, với cái giá là mỗi lần kết nối chậm hơn ở phía client.
 - Mật khẩu chỉ gồm ASCII in được, vì ký tự khác cần SASLprep (chuẩn hóa Unicode).

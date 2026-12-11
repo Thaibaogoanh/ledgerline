@@ -95,10 +95,12 @@ impl Verifier {
     }
 }
 
-/// Accounts loaded from the auth file: one `user:verifier` per line, blank
-/// lines and lines starting with `#` ignored.
+/// Accounts loaded from the auth file: one `user:verifier` per line, with
+/// ` superuser` after the verifier for a superuser. Blank lines and lines
+/// starting with `#` are ignored.
 pub struct Users {
     users: HashMap<String, Verifier>,
+    superusers: std::collections::HashSet<String>,
     /// Per-process key for the made-up salts of unknown users.
     mock_key: Digest,
     mock_iterations: u32,
@@ -118,6 +120,7 @@ impl Users {
 
     pub fn parse(text: &str) -> io::Result<Users> {
         let mut users = HashMap::new();
+        let mut superusers = std::collections::HashSet::new();
         let mut mock_iterations = None;
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -128,9 +131,18 @@ impl Users {
             let bad = |why: &str| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("line {}: {why}", i + 1))
             };
-            let (name, verifier) = line.split_once(':').ok_or_else(|| bad("missing ':'"))?;
+            let (name, rest) = line.split_once(':').ok_or_else(|| bad("missing ':'"))?;
             if !valid_user(name) {
                 return Err(bad("invalid user name"));
+            }
+            let mut fields = rest.split_whitespace();
+            let verifier = fields.next().unwrap_or("");
+            match (fields.next(), fields.next()) {
+                (None, _) => {}
+                (Some("superuser"), None) => {
+                    superusers.insert(name.to_string());
+                }
+                _ => return Err(bad("unknown attribute after the verifier")),
             }
             let v = Verifier::parse(verifier).ok_or_else(|| bad("not a SCRAM-SHA-256 verifier"))?;
             mock_iterations.get_or_insert(v.iterations);
@@ -148,9 +160,22 @@ impl Users {
         random(&mut mock_key)?;
         Ok(Users {
             users,
+            superusers,
             mock_key,
             mock_iterations,
         })
+    }
+
+    pub fn contains(&self, user: &str) -> bool {
+        self.users.contains_key(user)
+    }
+
+    pub fn is_superuser(&self, user: &str) -> bool {
+        self.superusers.contains(user)
+    }
+
+    pub fn any_superuser(&self) -> bool {
+        !self.superusers.is_empty()
     }
 
     /// The verifier for `user`. An unknown user gets a made-up one, with a salt
@@ -171,19 +196,36 @@ impl Users {
     }
 }
 
-/// Add or replace one account in the auth file, atomically.
-pub fn set_password(path: &Path, user: &str, password: &str, iterations: u32) -> io::Result<()> {
+/// Add or replace one account in the auth file, atomically. `superuser`:
+/// `Some` sets the flag, `None` keeps what the account had (no for a new one).
+pub fn set_password(
+    path: &Path,
+    user: &str,
+    password: &str,
+    iterations: u32,
+    superuser: Option<bool>,
+) -> io::Result<()> {
     let invalid = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
     if !valid_user(user) {
         return Err(invalid("invalid user name".into()));
     }
     let verifier = Verifier::new(password, iterations).map_err(invalid)?;
-    let entry = format!("{user}:{}", verifier.encode());
     let old = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    let was_superuser = || {
+        old.lines().any(|l| {
+            l.trim().split_once(':').is_some_and(|(u, rest)| {
+                u == user && rest.split_whitespace().nth(1) == Some("superuser")
+            })
+        })
+    };
+    let mut entry = format!("{user}:{}", verifier.encode());
+    if superuser.unwrap_or_else(was_superuser) {
+        entry.push_str(" superuser");
+    }
     let mut lines: Vec<&str> = old
         .lines()
         .filter(|l| l.trim().split_once(':').map(|(u, _)| u) != Some(user))

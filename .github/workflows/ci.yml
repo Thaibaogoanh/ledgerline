@@ -78,7 +78,7 @@ jobs:
         # The password exists only for this step.
         run: |
           export LOOPDB_USER=app LOOPDB_PASSWORD="$(openssl rand -hex 16)"
-          printf '%s\n' "$LOOPDB_PASSWORD" | ./target/release/loopdb-passwd "$RUNNER_TEMP/users.auth" "$LOOPDB_USER"
+          printf '%s\n' "$LOOPDB_PASSWORD" | ./target/release/loopdb-passwd "$RUNNER_TEMP/users.auth" "$LOOPDB_USER" --superuser
           ./target/release/loopdb-server --data "$RUNNER_TEMP/scram.db" --auth-file "$RUNNER_TEMP/users.auth" --listen 127.0.0.1:5435 &
           for i in $(seq 50); do (echo > /dev/tcp/127.0.0.1/5435) 2>/dev/null && break; sleep 0.1; done
           java -cp pgjdbc.jar tests/jdbc/JdbcSmoke.java 5435

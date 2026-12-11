@@ -204,6 +204,96 @@ impl Parser {
 
     // ---------------------------------------------------------------- statements
 
+    /// `GRANT { priv [, ...] | ALL [PRIVILEGES] } ON { [TABLE] t [, ...] | DATABASE d }
+    /// TO user [, ...]`, and the same with `REVOKE ... FROM`.
+    fn grant(&mut self) -> Result<Statement> {
+        use super::authz::{ALL_TABLE, CREATE, DELETE, INSERT, SELECT, UPDATE};
+        let revoke = self.eat_kw("revoke");
+        if !revoke {
+            self.expect_kw("grant")?;
+        }
+        let mut privileges = 0u8;
+        let all = self.eat_kw("all");
+        if all {
+            self.eat_kw("privileges");
+        } else {
+            loop {
+                let bit = match self.peek() {
+                    Token::Ident {
+                        name,
+                        quoted: false,
+                    } => match name.as_str() {
+                        "select" => SELECT,
+                        "insert" => INSERT,
+                        "update" => UPDATE,
+                        "delete" => DELETE,
+                        "create" => CREATE,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if bit == 0 {
+                    return Err(self.unexpected("SELECT, INSERT, UPDATE, DELETE, CREATE or ALL"));
+                }
+                self.pos += 1;
+                privileges |= bit;
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_kw("on")?;
+        let target = if self.eat_kw("database") {
+            self.ident()?;
+            if all {
+                privileges = CREATE;
+            }
+            if privileges != CREATE {
+                return Err(crate::error::Error::sql(
+                    "0LP01",
+                    "invalid privilege type for database: only CREATE",
+                ));
+            }
+            GrantTarget::Database
+        } else {
+            self.eat_kw("table");
+            let mut tables = vec![self.ident()?];
+            while self.eat_sym(",") {
+                tables.push(self.ident()?);
+            }
+            if all {
+                privileges = ALL_TABLE;
+            }
+            if privileges & CREATE != 0 {
+                return Err(crate::error::Error::sql(
+                    "0LP01",
+                    "invalid privilege type CREATE for table",
+                ));
+            }
+            GrantTarget::Tables(tables)
+        };
+        self.expect_kw(if revoke { "from" } else { "to" })?;
+        let mut users = Vec::new();
+        loop {
+            if self.is_kw("public") {
+                return Err(crate::error::Error::sql(
+                    "0A000",
+                    "PUBLIC is not supported: grant to each user",
+                ));
+            }
+            users.push(self.ident()?);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(Statement::Grant {
+            revoke,
+            privileges,
+            target,
+            users,
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement> {
         if self.eat_kw("select") {
             return Ok(Statement::Select(Box::new(self.select_body()?)));
@@ -238,6 +328,9 @@ impl Parser {
                 name: self.ident()?,
                 if_exists,
             });
+        }
+        if self.is_kw("grant") || self.is_kw("revoke") {
+            return self.grant();
         }
         if self.eat_kw("explain") {
             return Ok(Statement::Explain(Box::new(self.statement()?)));

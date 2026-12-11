@@ -55,9 +55,24 @@ pub enum Statement {
     Show {
         name: String,
     },
+    /// `GRANT privileges ON ... TO users` / `REVOKE ... FROM users`.
+    /// `privileges` is a set of `authz` bits.
+    Grant {
+        revoke: bool,
+        privileges: u8,
+        target: GrantTarget,
+        users: Vec<String>,
+    },
     /// An empty statement (`""` or `";"`); PostgreSQL answers with
     /// EmptyQueryResponse. JDBC's `isValid()` sends one.
     Empty,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantTarget {
+    Tables(Vec<String>),
+    /// There is one database per server; its name is not checked.
+    Database,
 }
 
 #[derive(Debug, Clone, PartialEq)]

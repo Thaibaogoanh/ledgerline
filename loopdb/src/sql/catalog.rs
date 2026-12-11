@@ -5,6 +5,11 @@
 //! |--------------------|-------|
 //! | `"t" 0x00 <table>` | serialized `TableDef` |
 //! | `"i" 0x00 <index>` | owning table name |
+//! | `"p" 0x00 <len u16><table><user>` | privileges of `user` on `table` (one byte, see `authz`) |
+//! | `"d" 0x00 <user>`  | privileges of `user` on the database |
+//!
+//! Privilege keys carry the table name's length instead of a separator, so no
+//! table or user name, whatever it contains, can make two keys collide.
 //!
 //! The catalog is read through the same transaction as the data, so DDL is
 //! transactional for free: a `CREATE TABLE` inside a rolled-back
@@ -45,6 +50,9 @@ pub struct TableDef {
     pub indexes: Vec<IndexDef>,
     /// Next hidden row id (tables without a primary key).
     pub next_rowid: u64,
+    /// Who created the table. Empty for tables created before privileges
+    /// existed (format version 1): only superusers own those.
+    pub owner: String,
 }
 
 impl TableDef {
@@ -57,8 +65,9 @@ impl TableDef {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut out = vec![1u8]; // format version
+        let mut out = vec![2u8]; // format version
         put_str(&mut out, &self.name);
+        put_str(&mut out, &self.owner);
         out.extend_from_slice(&self.root.to_le_bytes());
         out.extend_from_slice(&self.next_rowid.to_le_bytes());
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
@@ -86,10 +95,16 @@ impl TableDef {
 
     fn decode(bytes: &[u8]) -> Result<TableDef> {
         let mut r = Reader::new(bytes);
-        if r.u8()? != 1 {
+        let version = r.u8()?;
+        if version != 1 && version != 2 {
             return Err(Error::Corrupt("unknown catalog entry version".into()));
         }
         let name = r.str()?;
+        let owner = if version == 2 {
+            r.str()?
+        } else {
+            String::new()
+        };
         let root = r.u32()?;
         let next_rowid = r.u64()?;
         let n = r.u16()?;
@@ -131,6 +146,7 @@ impl TableDef {
             root,
             indexes,
             next_rowid,
+            owner,
         })
     }
 }
@@ -174,8 +190,73 @@ pub fn drop_table(tx: &mut impl PageWrite, def: &TableDef) -> Result<()> {
     for ix in &def.indexes {
         catalog().delete(tx, &index_key(&ix.name))?;
     }
+    // The grants go with the table: a new table of the same name starts
+    // with none, instead of inheriting who could read the old one.
+    use std::ops::Bound;
+    let prefix = privilege_prefix(&def.name);
+    let mut end = prefix.clone();
+    end.push(0xFF); // user names are UTF-8: never a 0xFF byte
+    let mut keys = Vec::new();
+    for item in catalog().range(tx, Bound::Included(&prefix[..]), Bound::Excluded(&end[..]))? {
+        keys.push(item?.0);
+    }
+    for k in keys {
+        catalog().delete(tx, &k)?;
+    }
     catalog().delete(tx, &table_key(&def.name))?;
     Ok(())
+}
+
+fn privilege_prefix(table: &str) -> Vec<u8> {
+    let mut k = b"p\0".to_vec();
+    k.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    k.extend_from_slice(table.as_bytes());
+    k
+}
+
+fn privilege_key(table: &str, user: &str) -> Vec<u8> {
+    let mut k = privilege_prefix(table);
+    k.extend_from_slice(user.as_bytes());
+    k
+}
+
+fn database_privilege_key(user: &str) -> Vec<u8> {
+    let mut k = b"d\0".to_vec();
+    k.extend_from_slice(user.as_bytes());
+    k
+}
+
+fn get_bits(tx: &impl PageRead, key: &[u8]) -> Result<u8> {
+    Ok(catalog()
+        .get(tx, key)?
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0))
+}
+
+fn set_bits(tx: &mut impl PageWrite, key: &[u8], bits: u8) -> Result<()> {
+    if bits == 0 {
+        catalog().delete(tx, key)?;
+    } else {
+        catalog().insert(tx, key, &[bits])?;
+    }
+    Ok(())
+}
+
+/// What was granted to `user` on `table` (ownership not included).
+pub fn get_privileges(tx: &impl PageRead, table: &str, user: &str) -> Result<u8> {
+    get_bits(tx, &privilege_key(table, user))
+}
+
+pub fn set_privileges(tx: &mut impl PageWrite, table: &str, user: &str, bits: u8) -> Result<()> {
+    set_bits(tx, &privilege_key(table, user), bits)
+}
+
+pub fn get_database_privileges(tx: &impl PageRead, user: &str) -> Result<u8> {
+    get_bits(tx, &database_privilege_key(user))
+}
+
+pub fn set_database_privileges(tx: &mut impl PageWrite, user: &str, bits: u8) -> Result<()> {
+    set_bits(tx, &database_privilege_key(user), bits)
 }
 
 pub fn index_exists(tx: &impl PageRead, name: &str) -> Result<bool> {
@@ -226,7 +307,32 @@ mod tests {
                 root: 9,
             }],
             next_rowid: 3,
+            owner: "alice".into(),
         };
         assert_eq!(TableDef::decode(&def.encode()).unwrap(), def);
+    }
+
+    /// A catalog written before privileges existed still opens; its tables
+    /// have no owner.
+    #[test]
+    fn version_1_entries_decode_without_owner() {
+        let def = TableDef {
+            name: "old".into(),
+            columns: Vec::new(),
+            pk: Vec::new(),
+            root: 3,
+            indexes: Vec::new(),
+            next_rowid: 1,
+            owner: "bob".into(),
+        };
+        let v2 = def.encode();
+        // Version 1 is version 2 without the owner string (u16 length + bytes).
+        let owner_at = 1 + 2 + def.name.len();
+        let mut v1 = vec![1u8];
+        v1.extend_from_slice(&v2[1..owner_at]);
+        v1.extend_from_slice(&v2[owner_at + 2 + def.owner.len()..]);
+        let old = TableDef::decode(&v1).unwrap();
+        assert_eq!(old.owner, "");
+        assert_eq!(old.root, 3);
     }
 }

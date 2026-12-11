@@ -4,6 +4,7 @@
 //! |-----------|----------------|
 //! | `lexer`   | characters → tokens |
 //! | `parser`  | tokens → AST (recursive descent + Pratt) |
+//! | `authz`   | who may run a statement; GRANT / REVOKE |
 //! | `catalog` | table/index definitions in the catalog B+tree |
 //! | `plan`    | name resolution, parameter types, access paths |
 //! | `exec`    | expression evaluation, scans, joins, aggregates, DML |
@@ -12,6 +13,7 @@
 //! | `value`   | values, row encoding, memcomparable key encoding |
 
 pub mod ast;
+pub mod authz;
 pub mod catalog;
 pub mod exec;
 mod explain;
@@ -21,6 +23,7 @@ pub mod plan;
 pub mod session;
 pub mod value;
 
+pub use authz::Identity;
 pub use plan::ColumnInfo;
 pub use session::{Description, Outcome, QueryResult, Session};
 pub use value::{DataType, Value};

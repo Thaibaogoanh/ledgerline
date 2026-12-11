@@ -839,6 +839,7 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
                         root: 0, // allocated at execution
                         indexes: Vec::new(),
                         next_rowid: 1,
+                        owner: String::new(), // set by the session
                     },
                     if_not_exists: *if_not_exists,
                 },
@@ -897,6 +898,7 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
         | Statement::Set { .. }
         | Statement::Show { .. }
         | Statement::Empty => Err(Error::sql("XX000", "session statement reached the planner")),
+        Statement::Grant { .. } => Err(Error::sql("0A000", "EXPLAIN is not supported for GRANT")),
     }
 }
 

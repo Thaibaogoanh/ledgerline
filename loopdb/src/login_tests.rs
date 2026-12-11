@@ -26,10 +26,12 @@ fn start(tag: &str, max_connections: usize, login_timeout: Duration) -> Env {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("users.auth");
-    set_password(&file, "bob", "other", 4096).unwrap();
-    set_password(&file, "alice", "old password", 4096).unwrap();
-    set_password(&file, "alice", "s3cret, with = and ,p=", 4096).unwrap();
+    set_password(&file, "bob", "other", 4096, None).unwrap();
+    set_password(&file, "alice", "old password", 4096, Some(true)).unwrap();
+    // A new password without the flag keeps the superuser attribute.
+    set_password(&file, "alice", "s3cret, with = and ,p=", 4096, None).unwrap();
     let users = Users::load(&file).unwrap();
+    assert!(users.is_superuser("alice") && !users.is_superuser("bob"));
     let db = Database::open(dir.join("l.db"), Options::default()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -221,4 +223,74 @@ fn strangers_cannot_hold_connection_slots() {
     send(&mut second, b'Q', b"SELECT 1\0");
     assert_eq!(recv(&mut second).unwrap().0, b'T');
     drop((silent, drip, first));
+}
+
+/// Simple query; the SQLSTATE of the first error, if any.
+fn simple(s: &mut TcpStream, sql: &str) -> Option<String> {
+    send(s, b'Q', format!("{sql}\0").as_bytes());
+    let mut error = None;
+    loop {
+        let m = recv(s).unwrap();
+        match m.0 {
+            b'E' if error.is_none() => error = Some(sqlstate(&m)),
+            b'Z' => return error,
+            _ => {}
+        }
+    }
+}
+
+/// The login decides the identity: the auth file says who is a superuser,
+/// grants say what the others may do, and GRANT knows which accounts exist.
+#[test]
+fn privileges_follow_the_login() {
+    let env = start("privileges", 16, Duration::from_secs(10));
+    let mut alice = login(env.port, "alice", PASSWORD).0.unwrap();
+    let mut bob = login(env.port, "bob", "other").0.unwrap();
+    assert_eq!(
+        simple(
+            &mut alice,
+            "CREATE TABLE t (a BIGINT); INSERT INTO t VALUES (1)"
+        ),
+        None
+    );
+    assert_eq!(
+        simple(&mut bob, "SELECT * FROM t").as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        simple(&mut bob, "CREATE TABLE b (a BIGINT)").as_deref(),
+        Some("42501")
+    );
+    assert_eq!(simple(&mut alice, "GRANT SELECT ON t TO bob"), None);
+    assert_eq!(simple(&mut bob, "SELECT * FROM t"), None);
+    assert_eq!(
+        simple(&mut bob, "INSERT INTO t VALUES (2)").as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        simple(&mut alice, "GRANT SELECT ON t TO nobody").as_deref(),
+        Some("42704")
+    );
+}
+
+/// ParameterStatus `is_superuser`, sent right after login.
+#[test]
+fn is_superuser_is_reported_at_login() {
+    let env = start("superuser-flag", 16, Duration::from_secs(10));
+    for (user, password, want) in [("alice", PASSWORD, "on"), ("bob", "other", "off")] {
+        let mut s = login(env.port, user, password).0.unwrap();
+        send(&mut s, b'Q', b"SHOW is_superuser\0");
+        let mut got = None;
+        loop {
+            let m = recv(&mut s).unwrap();
+            if m.0 == b'D' {
+                // DataRow: u16 count, i32 length, bytes
+                got = Some(String::from_utf8(m.1[6..].to_vec()).unwrap());
+            }
+            if m.0 == b'Z' {
+                break;
+            }
+        }
+        assert_eq!(got.as_deref(), Some(want), "{user}");
+    }
 }

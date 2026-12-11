@@ -21,6 +21,7 @@
 //!   loopdb transaction serializable. See docs/loopdb/07-sql-layer.md §7.
 
 use super::ast::Statement;
+use super::authz::{self, Identity};
 use super::exec;
 use super::parser::parse_sql;
 use super::plan::{plan, ColumnInfo, Plan, PlanKind};
@@ -69,6 +70,7 @@ pub struct QueryResult {
 pub struct Session {
     db: Database,
     state: TxnState,
+    identity: Identity,
 }
 
 fn is_write(stmt: &Statement) -> bool {
@@ -80,6 +82,7 @@ fn is_write(stmt: &Statement) -> bool {
             | Statement::CreateTable { .. }
             | Statement::CreateIndex { .. }
             | Statement::DropTable { .. }
+            | Statement::Grant { .. }
     )
 }
 
@@ -92,7 +95,7 @@ fn show_value(name: &str) -> Result<&'static str> {
         "datestyle" => "ISO, MDY",
         "timezone" => "UTC",
         "max_identifier_length" => "63",
-        "transaction_read_only" | "is_superuser" => "off",
+        "transaction_read_only" => "off",
         _ => {
             return Err(Error::sql(
                 "42704",
@@ -103,11 +106,25 @@ fn show_value(name: &str) -> Result<&'static str> {
 }
 
 impl Session {
+    /// A session without authentication: a superuser (see `authz`).
     pub fn new(db: Database) -> Session {
+        Session::with_identity(db, Identity::trusted("loopdb"))
+    }
+
+    pub fn with_identity(db: Database, identity: Identity) -> Session {
         Session {
             db,
             state: TxnState::Idle,
+            identity,
         }
+    }
+
+    pub fn database(&self) -> Database {
+        self.db.clone()
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
     }
 
     /// ReadyForQuery status byte: `I` idle, `T` in transaction, `E` failed.
@@ -155,13 +172,15 @@ impl Session {
             | Statement::Commit
             | Statement::Rollback
             | Statement::Set { .. }
+            | Statement::Grant { .. }
             | Statement::Empty => Ok(Description::default()),
             _ => {
+                let id = &self.identity;
                 let p = match &self.state {
-                    TxnState::InRead(r) => plan(r, stmt),
-                    TxnState::InWrite(w) => plan(w, stmt),
+                    TxnState::InRead(r) => checked_plan(r, id, stmt),
+                    TxnState::InWrite(w) => checked_plan(w, id, stmt),
                     TxnState::Idle | TxnState::Begun | TxnState::Failed => {
-                        plan(&self.db.begin_read(), stmt)
+                        checked_plan(&self.db.begin_read(), id, stmt)
                     }
                 }?;
                 Ok(Description {
@@ -240,7 +259,15 @@ impl Session {
             Statement::Empty => return Ok(Outcome::Empty),
             Statement::Set { .. } => return Ok(Outcome::Command("SET".into())),
             Statement::Show { name } => {
-                let v = show_value(name)?;
+                let v = if name == "is_superuser" {
+                    if self.identity.superuser {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                } else {
+                    show_value(name)?
+                };
                 on_columns(&[ColumnInfo {
                     name: name.clone(),
                     ty: Some(DataType::Text),
@@ -268,18 +295,12 @@ impl Session {
                 }
                 self.state = TxnState::InWrite(w);
             }
+            let id = &self.identity;
             match &mut self.state {
-                TxnState::InWrite(w) => {
-                    let p = plan(w, stmt)?;
-                    on_columns(&p.columns)?;
-                    run_write(w, &p, params, sink)
-                }
+                TxnState::InWrite(w) => run_write_stmt(w, id, stmt, params, on_columns, sink),
                 TxnState::Idle => {
                     let mut w = self.db.begin_write()?;
-                    let result = plan(&w, stmt).and_then(|p| {
-                        on_columns(&p.columns)?;
-                        run_write(&mut w, &p, params, sink)
-                    });
+                    let result = run_write_stmt(&mut w, id, stmt, params, on_columns, sink);
                     match result {
                         Ok(out) => w.commit().map(|()| out),
                         Err(e) => {
@@ -294,11 +315,12 @@ impl Session {
             if matches!(self.state, TxnState::Begun) {
                 self.state = TxnState::InRead(self.db.begin_read());
             }
+            let id = &self.identity;
             match &self.state {
-                TxnState::InRead(r) => run_read_stmt(r, stmt, params, on_columns, sink),
-                TxnState::InWrite(w) => run_read_stmt(w, stmt, params, on_columns, sink),
+                TxnState::InRead(r) => run_read_stmt(r, id, stmt, params, on_columns, sink),
+                TxnState::InWrite(w) => run_read_stmt(w, id, stmt, params, on_columns, sink),
                 TxnState::Idle => {
-                    run_read_stmt(&self.db.begin_read(), stmt, params, on_columns, sink)
+                    run_read_stmt(&self.db.begin_read(), id, stmt, params, on_columns, sink)
                 }
                 TxnState::Begun | TxnState::Failed => unreachable!(),
             }
@@ -341,14 +363,44 @@ fn aborted() -> Error {
     )
 }
 
-fn run_read_stmt<T: PageRead>(
-    tx: &T,
+/// Plan `stmt` if `id` may run it. The check comes first, in the same
+/// transaction: a denied statement learns nothing from the planner.
+fn checked_plan<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<Plan> {
+    authz::check(tx, id, stmt)?;
+    let mut p = plan(tx, stmt)?;
+    if let PlanKind::CreateTable { def, .. } = &mut p.kind {
+        def.owner = id.name.clone();
+    }
+    Ok(p)
+}
+
+fn run_write_stmt<T: PageWrite>(
+    tx: &mut T,
+    id: &Identity,
     stmt: &Statement,
     params: &[Value],
     on_columns: &mut dyn FnMut(&[ColumnInfo]) -> Result<()>,
     sink: exec::Sink,
 ) -> Result<Outcome> {
-    let p = plan(tx, stmt)?;
+    if let Statement::Grant { .. } = stmt {
+        authz::check(tx, id, stmt)?;
+        on_columns(&[])?;
+        return authz::execute_grant(tx, id, stmt).map(Outcome::Command);
+    }
+    let p = checked_plan(tx, id, stmt)?;
+    on_columns(&p.columns)?;
+    run_write(tx, &p, params, sink)
+}
+
+fn run_read_stmt<T: PageRead>(
+    tx: &T,
+    id: &Identity,
+    stmt: &Statement,
+    params: &[Value],
+    on_columns: &mut dyn FnMut(&[ColumnInfo]) -> Result<()>,
+    sink: exec::Sink,
+) -> Result<Outcome> {
+    let p = checked_plan(tx, id, stmt)?;
     on_columns(&p.columns)?;
     check_params(&p, params)?;
     match &p.kind {

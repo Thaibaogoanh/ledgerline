@@ -29,7 +29,7 @@ use crate::error::Error;
 use crate::sql::ast::Statement;
 use crate::sql::session::{Outcome, Session, SERVER_VERSION};
 use crate::sql::value::parse_bool;
-use crate::sql::{ColumnInfo, DataType, Value};
+use crate::sql::{ColumnInfo, DataType, Identity, Value};
 
 /// Largest message we accept. A length field is attacker-controlled; without
 /// a cap, one bogus header makes us allocate gigabytes.
@@ -148,6 +148,21 @@ struct Prepared {
     param_oids: Vec<u32>,
 }
 
+/// The `user` parameter of a StartupMessage body; "loopdb" if there is none
+/// and no authentication asks for one.
+fn startup_user(params: &[u8]) -> String {
+    let mut fields = params.split(|&b| b == 0);
+    while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+        if key.is_empty() {
+            break;
+        }
+        if key == b"user" {
+            return String::from_utf8_lossy(value).into_owned();
+        }
+    }
+    String::new()
+}
+
 struct Portal {
     stmt: Statement,
     params: Vec<Value>,
@@ -197,15 +212,27 @@ impl Connection {
             c.error(&Error::sql("53300", "sorry, too many clients already"))?;
             return c.wr.flush();
         }
-        if let Some(users) = &users {
-            if let Err(e) = c.authenticate(users, &params, deadline) {
-                if let Error::Io(io) = e {
-                    return Err(io);
+        let user = startup_user(&params);
+        let identity = match &users {
+            Some(users) => {
+                if let Err(e) = c.authenticate(users, &user, deadline) {
+                    if let Error::Io(io) = e {
+                        return Err(io);
+                    }
+                    c.fatal(&e)?;
+                    return c.wr.flush();
                 }
-                c.fatal(&e)?;
-                return c.wr.flush();
+                Identity {
+                    superuser: users.is_superuser(&user),
+                    name: user,
+                    accounts: Some(users.clone()),
+                }
             }
-        }
+            None if user.is_empty() => Identity::trusted("loopdb"),
+            None => Identity::trusted(&user),
+        };
+        let superuser = if identity.superuser { "on" } else { "off" };
+        c.session = Session::with_identity(c.session.database(), identity);
         c.rd.get_ref().set_read_timeout(None)?; // was set by read_before
         c.send(b'R', &0i32.to_be_bytes())?; // AuthenticationOk
         for (k, v) in [
@@ -216,7 +243,7 @@ impl Connection {
             ("TimeZone", "UTC"),
             ("integer_datetimes", "on"),
             ("standard_conforming_strings", "on"),
-            ("is_superuser", "off"),
+            ("is_superuser", superuser),
         ] {
             let mut b = Vec::new();
             cstr(&mut b, k);
@@ -296,24 +323,7 @@ impl Connection {
     }
 
     /// SASL exchange with SCRAM-SHA-256; Ok means the client knew the password.
-    fn authenticate(
-        &mut self,
-        users: &Users,
-        params: &[u8],
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        let mut m = Msg { b: params, pos: 0 };
-        let mut user = String::new();
-        loop {
-            let key = m.cstr()?;
-            if key.is_empty() {
-                break;
-            }
-            let value = m.cstr()?;
-            if key == "user" {
-                user = value;
-            }
-        }
+    fn authenticate(&mut self, users: &Users, user: &str, deadline: Instant) -> Result<(), Error> {
         if user.is_empty() {
             return Err(Error::sql("28000", "no user name in startup packet"));
         }
@@ -340,7 +350,7 @@ impl Connection {
         let len = usize::try_from(m.i32()?)
             .map_err(|_| Error::sql("08P01", "missing SASL initial response"))?;
         let first = utf8(m.bytes(len)?)?;
-        let (exchange, server_first) = Exchange::start(users, &user, first).map_err(refuse)?;
+        let (exchange, server_first) = Exchange::start(users, user, first).map_err(refuse)?;
         self.send_auth(11, server_first.as_bytes())?; // AuthenticationSASLContinue
 
         let body = self.read_password_message(deadline)?;

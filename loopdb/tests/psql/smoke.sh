@@ -17,7 +17,9 @@ trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null || true; rm -rf "$WORK"' EX
 # Generated per run: no password in the repository or on a command line.
 PGPASSWORD="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 export PGPASSWORD
-printf '%s\n' "$PGPASSWORD" | "$BIN/loopdb-passwd" "$WORK/users.auth" app >/dev/null
+printf '%s\n' "$PGPASSWORD" | "$BIN/loopdb-passwd" "$WORK/users.auth" app --superuser >/dev/null
+READER_PASSWORD="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+printf '%s\n' "$READER_PASSWORD" | "$BIN/loopdb-passwd" "$WORK/users.auth" reader >/dev/null
 "$BIN/loopdb-server" --data "$WORK/t.db" --auth-file "$WORK/users.auth" \
   --listen "127.0.0.1:$PORT" > "$WORK/server.log" 2>&1 &
 SERVER=$!
@@ -44,6 +46,15 @@ same "transaction"  $'BEGIN\nDELETE 2\nROLLBACK\n2' \
 same "bound parameter" "một" "$(printf '%s\n' "SELECT name FROM t WHERE id = \$1 \\bind 1 \\g" | q app)"
 out="$(q app -v VERBOSITY=verbose -c "INSERT INTO t VALUES (1, 'x', TRUE)" || true)"
 case "$out" in *23505*) echo "ok: duplicate key is 23505" ;; *) echo "FAILED: $out"; exit 1 ;; esac
+
+# Privileges: reader is not a superuser and starts with no grants.
+same "reader is not a superuser" "off" "$(PGPASSWORD="$READER_PASSWORD" q reader -c "SHOW is_superuser")"
+out="$(PGPASSWORD="$READER_PASSWORD" q reader -v VERBOSITY=verbose -c "SELECT * FROM t" || true)"
+case "$out" in *42501*) echo "ok: no grant, no SELECT (42501)" ;; *) echo "FAILED: $out"; exit 1 ;; esac
+same "grant" "GRANT" "$(q app -c "GRANT SELECT ON t TO reader")"
+same "select after grant" "2" "$(PGPASSWORD="$READER_PASSWORD" q reader -c "SELECT count(*) FROM t")"
+out="$(PGPASSWORD="$READER_PASSWORD" q reader -v VERBOSITY=verbose -c "DELETE FROM t" || true)"
+case "$out" in *42501*) echo "ok: SELECT does not allow DELETE (42501)" ;; *) echo "FAILED: $out"; exit 1 ;; esac
 
 out="$(q nobody -c "SELECT 1" || true)"
 case "$out" in *"password authentication failed"*) echo "ok: unknown user refused" ;; *) echo "FAILED: $out"; exit 1 ;; esac

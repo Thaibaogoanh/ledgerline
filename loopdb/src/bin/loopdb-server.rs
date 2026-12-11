@@ -10,6 +10,8 @@
 //! server refuses to listen on anything but loopback. With it, clients log in
 //! with SCRAM-SHA-256. There is no TLS: passwords are safe from eavesdroppers,
 //! queries and results are not. The auth file is read once, at startup.
+//! Accounts marked `superuser` in it may do everything; the others only what
+//! was granted (docs/loopdb/13-privileges.md).
 //!
 //! There is no shutdown procedure: killing the process at any time is safe,
 //! because every acknowledged commit is already in the fsynced WAL.
@@ -56,7 +58,15 @@ fn main() -> ExitCode {
     let users = match &auth_file {
         None => None,
         Some(path) => match Users::load(path.as_ref()) {
-            Ok(u) => Some(u),
+            Ok(u) => {
+                if !u.any_superuser() {
+                    eprintln!(
+                        "warning: no superuser in {path}: nobody can create tables or grant \
+                         privileges (loopdb-passwd {path} <user> --superuser)"
+                    );
+                }
+                Some(u)
+            }
             Err(e) => {
                 eprintln!("cannot use auth file {path}: {e}");
                 return ExitCode::FAILURE;

@@ -60,10 +60,11 @@ jobs:
         run: cargo test --locked --no-run
       - name: Isolation tests (as root)
         run: sudo env "PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" LOOPBOX_REQUIRE_ROOT_TESTS=1 cargo test --locked
-      - name: No stray container processes or mounts left behind
+      - name: No stray container processes, mounts or cgroups left behind
         run: |
-          if pgrep -fa 'while true; do sleep 1; done'; then echo "stray container process"; exit 1; fi
+          if pgrep -fa 'while true; do sleep 1; done|while :; do :; done'; then echo "stray container process"; exit 1; fi
           if grep loopbox-test /proc/self/mountinfo; then echo "stray mount"; exit 1; fi
+          if ls -d /sys/fs/cgroup/loopbox/*/ 2>/dev/null; then echo "stray cgroup"; exit 1; fi
 
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and

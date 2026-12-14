@@ -6,181 +6,13 @@
 //! a broken setup and therefore fails instead.
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::*;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-const APPLETS: [&str; 15] = [
-    "sh", "cat", "ls", "echo", "sleep", "hostname", "kill", "ip", "true", "seq", "grep", "mount",
-    "id", "env", "readlink",
-];
-
-fn can_run() -> bool {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let euid = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap();
-    if euid == "0" {
-        return true;
-    }
-    if std::env::var_os("LOOPBOX_REQUIRE_ROOT_TESTS").is_some() {
-        panic!("LOOPBOX_REQUIRE_ROOT_TESTS is set but the tests are not running as root");
-    }
-    eprintln!("skipped: loopbox tests need root (run them with sudo)");
-    false
-}
-
-/// A throwaway rootfs: /bin/busybox plus applet symlinks. Removed on drop,
-/// but only after checking that nothing is still mounted inside it: removing
-/// a tree with a live bind mount in it would delete the mount's source too.
-struct Rootfs {
-    dir: PathBuf,
-}
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-impl Rootfs {
-    fn new() -> Rootfs {
-        let dir = std::env::temp_dir().join(format!(
-            "loopbox-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let bin = dir.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::create_dir_all(dir.join("tmp")).unwrap();
-        let busybox = busybox();
-        fs::copy(&busybox, bin.join("busybox")).unwrap();
-        for applet in APPLETS {
-            std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
-        }
-        Rootfs { dir }
-    }
-
-    fn path(&self) -> &str {
-        self.dir.to_str().unwrap()
-    }
-}
-
-impl Drop for Rootfs {
-    fn drop(&mut self) {
-        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let prefix = self.dir.to_str().unwrap();
-        if mounts
-            .lines()
-            .any(|l| l.split(' ').nth(4).is_some_and(|m| m.starts_with(prefix)))
-        {
-            panic!("{prefix} still has mounts on the host; not deleting it");
-        }
-        fs::remove_dir_all(&self.dir).unwrap();
-    }
-}
-
-/// A statically linked busybox: the rootfs has no libc for a dynamic one.
-fn busybox() -> PathBuf {
-    let path = ["/usr/bin/busybox", "/bin/busybox"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .expect("install busybox-static");
-    assert!(
-        !has_interpreter(&fs::read(&path).unwrap()),
-        "{} is dynamically linked; install busybox-static",
-        path.display()
-    );
-    path
-}
-
-/// True if an ELF64 file has a PT_INTERP header, i.e. is dynamically linked.
-fn has_interpreter(elf: &[u8]) -> bool {
-    assert_eq!(&elf[..4], b"\x7fELF");
-    let u16_at = |o: usize| u16::from_le_bytes([elf[o], elf[o + 1]]) as usize;
-    let phoff = u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
-    let (size, count) = (u16_at(0x36), u16_at(0x38));
-    (0..count).any(|i| {
-        let at = phoff + i * size;
-        u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) == 3
-    })
-}
-
-fn loopbox() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_loopbox"))
-}
-
-/// Runs loopbox with `args` and a 20 s limit, so a broken init cannot hang
-/// the test suite.
-fn run(args: &[&str]) -> Output {
-    let child = loopbox()
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_output(child, Duration::from_secs(20))
-}
-
-fn wait_output(mut child: Child, limit: Duration) -> Output {
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        stdout.read_to_end(&mut s).unwrap();
-        s
-    });
-    let err = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        stderr.read_to_end(&mut s).unwrap();
-        s
-    });
-    let status = wait_with_limit(&mut child, limit);
-    Output {
-        status,
-        stdout: out.join().unwrap(),
-        stderr: err.join().unwrap(),
-    }
-}
-
-fn wait_with_limit(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            panic!("loopbox did not finish within {limit:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn in_box(rootfs: &Rootfs, extra: &[&str], command: &[&str]) -> Output {
-    let mut args = vec!["run", "--rootfs", rootfs.path()];
-    args.extend_from_slice(extra);
-    args.push("--");
-    args.extend_from_slice(command);
-    run(&args)
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8(out.stdout.clone()).unwrap()
-}
-
-fn assert_ok(out: &Output) {
-    assert!(
-        out.status.success(),
-        "status {:?}\nstdout: {}\nstderr: {}",
-        out.status,
-        stdout(out),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 #[test]
 fn sees_only_its_own_processes() {
@@ -242,6 +74,47 @@ fn every_namespace_is_new() {
         &["readlink", "/proc/self/ns/net"],
     );
     assert_eq!(stdout(&out).trim_end(), host[4]);
+}
+
+/// Regression: the supervisor once unshared the mount namespace itself, so
+/// init's pivot_root swapped the supervisor's root as well and it could no
+/// longer reach the host's /sys/fs/cgroup to clean up.
+#[test]
+fn supervisor_stays_in_the_host_namespaces() {
+    if !can_run() {
+        return;
+    }
+    let root = Rootfs::new();
+    let (mut child, _) = spawn_until_ready(&[
+        "run",
+        "--rootfs",
+        root.path(),
+        "--",
+        "sh",
+        "-c",
+        "echo ready; while true; do sleep 1; done",
+    ]);
+    let ns = |pid: &str, kind: &str| fs::read_link(format!("/proc/{pid}/ns/{kind}")).unwrap();
+    let supervisor = child.id().to_string();
+    let init = children_of(child.id())[0].to_string();
+    for kind in ["mnt", "net", "uts", "ipc", "cgroup"] {
+        assert_eq!(
+            ns(&supervisor, kind),
+            ns("self", kind),
+            "supervisor left the host {kind} namespace"
+        );
+        assert_ne!(
+            ns(&init, kind),
+            ns("self", kind),
+            "init shares the host {kind} namespace"
+        );
+    }
+    assert_eq!(
+        fs::read_link(format!("/proc/{supervisor}/root")).unwrap(),
+        std::path::Path::new("/")
+    );
+    signal(child.id(), "-TERM");
+    wait_with_limit(&mut child, Duration::from_secs(10));
 }
 
 #[test]
@@ -528,17 +401,18 @@ fn killing_loopbox_kills_the_container() {
         return;
     }
     let root = Rootfs::new();
-    let mut child = loopbox()
-        .args(["run", "--rootfs", root.path(), "--"])
-        .args(["sh", "-c", "echo ready; while true; do sleep 1; done"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line, "ready\n");
+    let name = unique_name("killed");
+    let (mut child, _) = spawn_until_ready(&[
+        "run",
+        "--rootfs",
+        root.path(),
+        "--name",
+        &name,
+        "--",
+        "sh",
+        "-c",
+        "echo ready; while true; do sleep 1; done",
+    ]);
     let init = children_of(child.id())[0];
     let workload = children_of(init)[0];
 
@@ -555,23 +429,20 @@ fn killing_loopbox_kills_the_container() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
 
-/// Host pids of a process's children (needs CONFIG_PROC_CHILDREN).
-fn children_of(pid: u32) -> Vec<u32> {
-    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-        .unwrap()
-        .split_whitespace()
-        .map(|p| p.parse().unwrap())
-        .collect()
-}
-
-fn alive(pid: u32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(") ")
-            .is_some_and(|(_, rest)| !rest.starts_with('Z')),
-        Err(_) => false,
+    // Known gap until A6 (state dir and garbage collection): a SIGKILLed
+    // loopbox cannot remove its cgroup. It is empty, so rmdir works.
+    let cgroup = cgroup_dir(&name);
+    assert!(
+        cgroup.exists(),
+        "expected the leaked cgroup {}",
+        cgroup.display()
+    );
+    // The last exits may still be settling in the cgroup (EBUSY).
+    let start = Instant::now();
+    while let Err(err) = fs::remove_dir(&cgroup) {
+        assert!(start.elapsed() < Duration::from_secs(5), "rmdir: {err}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

@@ -17,6 +17,7 @@ pub type Pid = c_int;
 
 // Namespaces (linux/sched.h).
 pub const CLONE_NEWNS: c_int = 0x0002_0000;
+pub const CLONE_NEWCGROUP: c_int = 0x0200_0000;
 pub const CLONE_NEWUTS: c_int = 0x0400_0000;
 pub const CLONE_NEWIPC: c_int = 0x0800_0000;
 pub const CLONE_NEWPID: c_int = 0x2000_0000;

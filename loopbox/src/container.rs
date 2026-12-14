@@ -1,8 +1,10 @@
 //! `loopbox run`: three processes.
 //!
 //! ```text
-//! loopbox (host)            unshare(namespaces), fork, then supervise:
-//!  └─ init  (PID 1 inside)  mounts, pivot_root, hostname, lo; fork, then
+//! loopbox (host)            create the cgroup, unshare(PID only), fork,
+//!  │                        then supervise; stays in the host's namespaces
+//!  └─ init  (PID 1 inside)  join the cgroup, unshare(mount, UTS, IPC, net,
+//!                           cgroup), mounts, pivot_root, hostname, lo; fork, then
 //!                           reap every child and forward signals
 //!      └─ workload (PID 2)  reset signals, chdir, execve(COMMAND)
 //! ```
@@ -19,6 +21,7 @@
 //! terminal already reaches every process in the foreground group, the
 //! workload included, and forwarding it as well would deliver it twice.
 
+use crate::cgroup::Cgroup;
 use crate::cli::{Net, RunSpec};
 use crate::sys::{self, Fd, Fork, Pid};
 use std::ffi::CString;
@@ -79,6 +82,27 @@ fn start(spec: &RunSpec) -> io::Result<i32> {
         ));
     }
 
+    let name = spec
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("box-{}", std::process::id()));
+    let cgroup = Cgroup::create(&name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
+    let result = launch(spec, &rootfs, &cgroup);
+    // Only the supervisor gets here: init and the workload never return.
+    let oom_kills = cgroup.oom_kills();
+    if oom_kills > 0 {
+        eprintln!(
+            "loopbox: container {name} was killed: out of memory (memory.max = {} bytes)",
+            spec.limits.memory_bytes.unwrap_or(0)
+        );
+    }
+    if let Err(err) = cgroup.destroy() {
+        eprintln!("loopbox: warning: could not remove cgroup: {err}");
+    }
+    result
+}
+
+fn launch(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup) -> io::Result<i32> {
     let mut signals: Vec<i32> = FORWARDED.to_vec();
     signals.push(sys::SIGCHLD);
     let set = sys::signal_set(&signals);
@@ -87,18 +111,17 @@ fn start(spec: &RunSpec) -> io::Result<i32> {
     sys::block_signals(&set)?;
 
     let (errors_read, errors_write) = sys::pipe()?;
-    let mut flags = sys::CLONE_NEWNS | sys::CLONE_NEWPID | sys::CLONE_NEWUTS | sys::CLONE_NEWIPC;
-    if spec.net == Net::None {
-        flags |= sys::CLONE_NEWNET;
-    }
-    // After this, mount/UTS/IPC/net apply to this process already; the PID
-    // namespace applies to the next child, which becomes its PID 1.
-    sys::unshare_namespaces(flags).map_err(|e| annotate(e, "unshare"))?;
+    // Only the PID namespace is unshared here: it applies to the next child
+    // (which becomes its PID 1), never to the caller. Every other namespace
+    // would apply to the supervisor itself, and init's pivot_root would
+    // then swap the supervisor's root too, leaving it unable to reach the
+    // host's /sys/fs/cgroup. init creates those in itself instead.
+    sys::unshare_namespaces(sys::CLONE_NEWPID).map_err(|e| annotate(e, "unshare"))?;
 
     match sys::fork_process().map_err(|e| annotate(e, "fork"))? {
         Fork::Child => {
             drop(errors_read);
-            init(spec, &rootfs, errors_write)
+            init(spec, rootfs, cgroup, errors_write)
         }
         Fork::Parent(init_pid) => {
             drop(errors_write);
@@ -129,7 +152,7 @@ fn supervise(init_pid: Pid, set: &sys::SigSet) -> io::Result<i32> {
 }
 
 /// PID 1 inside the container. Never returns.
-fn init(spec: &RunSpec, rootfs: &Path, errors: Fd) -> ! {
+fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd) -> ! {
     // If the supervisor dies (even by SIGKILL), take the container down
     // with it instead of leaving it running unsupervised. The kernel allows
     // this SIGKILL into PID 1 because it comes from an ancestor namespace.
@@ -139,6 +162,20 @@ fn init(spec: &RunSpec, rootfs: &Path, errors: Fd) -> ! {
             EXIT_SETUP,
             &format!("prctl(PR_SET_PDEATHSIG): {err}"),
         );
+    }
+    // Into the container's cgroup before forking anything, so every
+    // process of the container is under its limits from the start. Then a
+    // cgroup namespace: inside, /proc/self/cgroup shows "/" and the host's
+    // cgroup layout stays hidden.
+    if let Err(err) = cgroup.join() {
+        fail(&errors, EXIT_SETUP, &format!("join cgroup: {err}"));
+    }
+    let mut flags = sys::CLONE_NEWCGROUP | sys::CLONE_NEWNS | sys::CLONE_NEWUTS | sys::CLONE_NEWIPC;
+    if spec.net == Net::None {
+        flags |= sys::CLONE_NEWNET;
+    }
+    if let Err(err) = sys::unshare_namespaces(flags) {
+        fail(&errors, EXIT_SETUP, &format!("unshare: {err}"));
     }
     if let Err(err) = setup(spec, rootfs) {
         fail(&errors, EXIT_SETUP, &err.to_string());
@@ -357,6 +394,8 @@ mod tests {
             net: Net::None,
             env: env.iter().map(|s| s.to_string()).collect(),
             cwd: "/".into(),
+            name: None,
+            limits: Default::default(),
             argv: vec!["sh".into()],
         }
     }

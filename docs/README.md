@@ -39,6 +39,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 29. [loopdb 15 — TLS bằng sidecar loopdb-tls: SSLRequest, ALPN, CVE-2021-23214](loopdb/15-tls.md)
 30. [ops 00 — Kế hoạch giai đoạn 6: tự viết loopbox (thay Docker) và loopkube (thay Kubernetes)](ops/00-plan-loopbox-loopkube.md)
 31. [loopbox 01 — Một tiến trình bị cô lập: namespace, pivot_root và init PID 1](loopbox/01-namespaces-pivot-root.md)
+32. [loopbox 02 — Giới hạn tài nguyên bằng cgroup v2: memory, CPU, số tiến trình](loopbox/02-cgroups-v2.md)
 
 ## Theo thành phần
 
@@ -48,7 +49,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 | loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Event loop (epoll/WSAPoll), group commit, watermark bền, long-poll; cùng bậc Redpanda trên tải bền đơn giản |
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |
-| loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 xong: namespace, `pivot_root`, init PID 1; tiếp theo cgroup v2 |
+| loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 namespace, `pivot_root`, init PID 1; A2 cgroup v2 (memory, CPU, pids); tiếp theo siết quyền |
 | Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 6 bài |
 
 ## Quy ước

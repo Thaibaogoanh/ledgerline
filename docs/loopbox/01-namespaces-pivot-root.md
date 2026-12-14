@@ -48,13 +48,20 @@ Mọi thứ trong A1 đều làm bằng vài syscall: `unshare`, `fork`, `mount`
 ## 3. Ba tiến trình
 
 ```text
-loopbox (trên host)           unshare(namespace), fork, rồi giám sát
- └─ init  (PID 1 bên trong)   mount, pivot_root, hostname, bật lo; fork, rồi
+loopbox (trên host)           unshare(chỉ PID), fork, rồi giám sát;
+ │                            vẫn ở mọi namespace khác của host
+ └─ init  (PID 1 bên trong)   unshare(mount, UTS, IPC, net, cgroup), mount,
+                              pivot_root, hostname, bật lo; fork, rồi
                               thu dọn mọi tiến trình con và chuyển tiếp signal
      └─ workload (PID 2)      trả signal về mặc định, chdir, execve(lệnh)
 ```
 
-**Vì sao `unshare` rồi mới `fork`.** `unshare(CLONE_NEWPID)` không đưa chính tiến trình gọi vào PID namespace mới; nó chỉ đổi namespace cho **con sinh ra sau đó**. Vì vậy con đầu tiên là PID 1. Các namespace còn lại (mount, UTS, IPC, net) có hiệu lực ngay, và con thừa hưởng chúng.
+**Vì sao chỉ PID namespace được tạo ở tiến trình giám sát.**
+- `unshare(CLONE_NEWPID)` không đưa chính tiến trình gọi vào PID namespace mới; nó chỉ đổi namespace cho **con sinh ra sau đó**. Vì vậy con đầu tiên là PID 1.
+- Các namespace còn lại thì có hiệu lực **ngay với chính tiến trình gọi**. Nếu tiến trình giám sát tự `unshare(CLONE_NEWNS)` rồi mới `fork`, init sẽ ở **cùng** mount namespace với nó, chứ không phải một bản sao.
+- Khi đó, lúc init gọi `pivot_root`, kernel đổi root của mọi tiến trình trong namespace, **kể cả tiến trình giám sát**.
+- Bản A1 đầu tiên mắc đúng lỗi này. Nó không lộ ra vì tiến trình giám sát chưa cần đọc file nào sau đó. Đến A2, lúc phải xóa cgroup ở `/sys/fs/cgroup` của host, nó báo ENOENT.
+- Giờ init tự tạo các namespace đó. Test `supervisor_stays_in_the_host_namespaces` kiểm rằng tiến trình giám sát vẫn ở mount, net, UTS, IPC và cgroup namespace của host, với root là `/`.
 
 **Vì sao loopbox phải chỉ có một luồng.** `fork` trong chương trình nhiều luồng chỉ sao chép luồng đang gọi. Nếu luồng khác đang giữ khóa của bộ cấp phát bộ nhớ, tiến trình con sẽ treo mãi. loopbox không bao giờ tạo luồng, nên con dùng tiếp std an toàn.
 
@@ -145,12 +152,13 @@ runc cũng dùng cùng một kỹ thuật như vậy.
 
 ## 8. Bằng chứng
 
-**13 test tích hợp** chạy binary thật với quyền root, trong rootfs dựng từ busybox tĩnh, cộng 7 unit test:
+**14 test tích hợp** chạy binary thật với quyền root, trong rootfs dựng từ busybox tĩnh, cộng các unit test:
 
 | Test | Chứng minh |
 |---|---|
 | `sees_only_its_own_processes` | `ls /proc` chỉ ra PID 1 và 2; PID 1 là init của loopbox |
 | `every_namespace_is_new` | inode của cả 5 namespace khác host; `--net host` chỉ dùng chung net |
+| `supervisor_stays_in_the_host_namespaces` | (thêm ở A2, hồi quy) Tiến trình giám sát vẫn ở mount, net, UTS, IPC, cgroup namespace của host, root là `/`; init thì không |
 | `hostname_is_its_own` | Hostname riêng; hostname của host không đổi |
 | `cannot_reach_host_files` | Đọc file host qua đường dẫn tuyệt đối, `/proc/1/root`, `/proc/self/root`, `../..` đều thất bại; `/` chỉ có nội dung của rootfs; không mount nào của host còn sót |
 | `devices_work_and_dev_is_minimal` | `/dev` đúng 11 mục; `/dev/null` và `/dev/shm` dùng được |

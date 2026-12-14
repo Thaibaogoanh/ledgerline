@@ -1,6 +1,8 @@
 //! loopbox: a container runtime written from the syscalls up.
 //! See docs/loopbox/ for how each piece works and why.
 
+#[cfg(target_os = "linux")]
+mod cgroup;
 mod cli;
 #[cfg(target_os = "linux")]
 mod container;

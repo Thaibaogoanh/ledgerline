@@ -126,7 +126,7 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 ### Giai đoạn 6: loopbox (thay Docker) và loopkube (thay Kubernetes) 🟡
 
 - [x] A1 cô lập tiến trình ([loopbox 01](docs/loopbox/01-namespaces-pivot-root.md)): namespace mount/PID/UTS/IPC/net, `pivot_root` rồi gỡ root cũ, `/proc` mới, `/dev` tmpfs tối thiểu, init PID 1 thu dọn mồ côi và chuyển tiếp signal (không chuyển tiếp Ctrl-C hai lần), PDEATHSIG. 13 test chạy bằng root trên rootfs busybox (0 zombie với 100 mồ côi, không đọc được file host, SIGTERM tới trap); 17/17 mutation bị bắt
-- [ ] A2 cgroup v2: `memory.max` → OOMKilled, fork bomb dừng ở `pids.max`, `cpu.max` đo được
+- [x] A2 cgroup v2 ([loopbox 02](docs/loopbox/02-cgroups-v2.md)): `--memory` (không swap, OOM kill cả nhóm, báo OOM từ `memory.events`), `--cpus` (đo được 0,500 nhân với `--cpus 0.5`), `--pids` (100 lần fork → tối đa 16 task); init tự vào cgroup trước khi fork; cgroup namespace; dọn bằng `cgroup.kill` + `rmdir`. Sửa lỗi A1: tiến trình giám sát bị `pivot_root` kéo theo. 30/30 mutation bị bắt
 - [ ] A3 siết quyền: bỏ capability, `no_new_privs`, user không phải root, rootfs chỉ đọc, seccomp BPF tự viết
 - [ ] A6 vòng đời: create/start/kill/delete/ps/logs, state dir, xóa an toàn khi còn mount
 - [ ] A4 image: Boxfile, layer tar có digest, overlayfs, build tái lập

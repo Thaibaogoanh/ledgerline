@@ -14,6 +14,7 @@ Ký hiệu: ✅ xong (có bằng chứng) · 🟡 đang làm · ⬜ chưa làm.
 | 3 | Nối vào sàn: back-office ghi sổ cái vào loopdb; cổng `EventBus` chạy cả Redpanda và loopmq | ✅ 2026-12-03 (Kafka/PostgreSQL chạy thật trên máy dev ở giai đoạn 4: 69/69) | Cùng `EventBusContract` + pipeline xanh trên loopmq và in-memory; job CI `ledger` chạy thêm Redpanda + PostgreSQL với `LEDGERLINE_REQUIRE` |
 | 4 | Nâng loopmq: fsync theo batch, event loop epoll, Java client | ✅ 2026-12-03 | 16 producer: ~1.400 → ~6.500 bản ghi bền/s; long-poll 1,2–1,4 ms thay 22–26 ms; cùng bậc Redpanda trên cùng tải ([loopmq 02](docs/loopmq/02-event-loop-group-commit.md)) |
 | 5 | Chứng minh: chaos (kill DB/MQ giữa giao dịch), benchmark, dashboard, design doc, video demo | 🔄 chaos ✅ outbox ✅ demo sống ✅ | Bảng số liệu + sổ cái cân sau mọi lần kill |
+| 6 | Tự viết container runtime (loopbox, Rust) và orchestrator (loopkube, Go), rồi chạy Ledgerline trên đó ([kế hoạch](docs/ops/00-plan-loopbox-loopkube.md)) | 🟡 | Không dùng Docker/Kubernetes có sẵn: namespace, cgroup v2, seccomp, image, mạng tự viết; API server lưu trạng thái trong loopdb; chaos (xóa pod, kill node agent, OOM) mà sổ cái vẫn khớp |
 | + | (Tùy chọn) Trợ lý AI cho trader qua AgentGuard | ⬜ | Demo chặn PII, citation giả |
 
 ## Test list

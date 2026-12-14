@@ -37,6 +37,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 27. [loopdb 14 — Panic khi đang giữ khóa: dừng hẳn, khởi động lại, khôi phục](loopdb/14-panic-safety.md)
 28. [ledger 04 — Worker đăng nhập bằng mật khẩu, chỉ với quyền tối thiểu](ledger/04-least-privilege.md)
 29. [loopdb 15 — TLS bằng sidecar loopdb-tls: SSLRequest, ALPN, CVE-2021-23214](loopdb/15-tls.md)
+30. [ops 00 — Kế hoạch giai đoạn 6: tự viết loopbox (thay Docker) và loopkube (thay Kubernetes)](ops/00-plan-loopbox-loopkube.md)
 
 ## Theo thành phần
 

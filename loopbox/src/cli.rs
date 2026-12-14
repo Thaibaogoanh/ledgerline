@@ -21,10 +21,122 @@ options:
                       kills the whole container (OOM)
   --cpus N            CPU limit in cores, e.g. 0.5 or 2 (at least 0.01)
   --pids N            most processes and threads the container may have
+  --user UID[:GID]    run COMMAND as this numeric user (GID defaults to
+                      UID, never to root's group 0); default 0, root
+  --cap-add CAP       keep one capability, e.g. NET_BIND_SERVICE
+                      (repeatable); by default COMMAND has none at all
+  --read-only         make / read-only; /tmp becomes a fresh tmpfs
+  --seccomp MODE      default: refuse mount, unshare, setns, module and
+                      clock syscalls and more (see docs/loopbox/03);
+                      unconfined: no filter
+
+  loopbox probe       print this process's privileges and try a few
+                      syscalls (run it inside a container to inspect it)
 
 exit status: the command's, 128 + N if it died from signal N,
 125 if the container could not be set up, 126 if COMMAND could not be
 executed, 127 if it was not found.";
+
+/// Who COMMAND runs as and what it may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Security {
+    pub uid: u32,
+    pub gid: u32,
+    /// Capability numbers kept, sorted, no duplicates.
+    pub caps: Vec<u32>,
+    pub read_only: bool,
+    pub seccomp: bool,
+}
+
+impl Default for Security {
+    fn default() -> Security {
+        Security {
+            uid: 0,
+            gid: 0,
+            caps: Vec::new(),
+            read_only: false,
+            seccomp: true,
+        }
+    }
+}
+
+/// Capability names, indexed by number (linux/capability.h, up to 40).
+pub const CAP_NAMES: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+/// `NET_BIND_SERVICE`, `cap_net_bind_service` or `CAP_NET_BIND_SERVICE`.
+pub fn parse_cap(name: &str) -> Result<u32, String> {
+    let upper = name.to_ascii_uppercase();
+    let bare = upper.strip_prefix("CAP_").unwrap_or(&upper);
+    CAP_NAMES
+        .iter()
+        .position(|n| *n == bare)
+        .map(|i| i as u32)
+        .ok_or_else(|| format!("unknown capability {name:?}"))
+}
+
+/// `1000` or `1000:1000`. Numbers only: there is no /etc/passwd lookup,
+/// and u32::MAX is (uid_t)-1, which the kernel reads as "unchanged".
+fn parse_user(value: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("--user needs UID or UID:GID as numbers, not {value:?}");
+    let number = |s: &str| -> Result<u32, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        match s.parse::<u32>() {
+            Ok(n) if n != u32::MAX => Ok(n),
+            _ => Err(bad()),
+        }
+    };
+    match value.split_once(':') {
+        Some((u, g)) => Ok((number(u)?, number(g)?)),
+        None => {
+            let uid = number(value)?;
+            Ok((uid, uid))
+        }
+    }
+}
 
 /// cgroup v2 limits. `None` means no limit.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -54,21 +166,24 @@ pub struct RunSpec {
     /// `None`: loopbox picks `box-<its pid>`.
     pub name: Option<String>,
     pub limits: Limits,
+    pub security: Security,
     pub argv: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Run(RunSpec),
+    Run(Box<RunSpec>),
     Help,
     Version,
+    Probe,
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => Ok(Command::Help),
         Some("-V" | "--version") => Ok(Command::Version),
-        Some("run") => parse_run(&args[1..]).map(Command::Run),
+        Some("run") => parse_run(&args[1..]).map(|spec| Command::Run(Box::new(spec))),
+        Some("probe") => Ok(Command::Probe),
         Some(other) => Err(format!("unknown command {other:?}")),
     }
 }
@@ -81,6 +196,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
     let mut cwd = "/".to_string();
     let mut name = None;
     let mut limits = Limits::default();
+    let mut security = Security::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -91,6 +207,11 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
         }
         if !flag.starts_with("--") {
             break;
+        }
+        if flag == "--read-only" {
+            security.read_only = true;
+            i += 1;
+            continue;
         }
         let value = args
             .get(i + 1)
@@ -124,6 +245,25 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
             }
             "--memory" => limits.memory_bytes = Some(parse_size(value)?),
             "--cpus" => limits.milli_cpus = Some(parse_cpus(value)?),
+            "--user" => (security.uid, security.gid) = parse_user(value)?,
+            "--cap-add" => {
+                let cap = parse_cap(value)?;
+                if !security.caps.contains(&cap) {
+                    security.caps.push(cap);
+                    security.caps.sort_unstable();
+                }
+            }
+            "--seccomp" => {
+                security.seccomp = match value.as_str() {
+                    "default" => true,
+                    "unconfined" => false,
+                    _ => {
+                        return Err(format!(
+                            "--seccomp must be default or unconfined, not {value:?}"
+                        ))
+                    }
+                }
+            }
             "--pids" => {
                 let n: u64 = value
                     .parse()
@@ -154,6 +294,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
         cwd,
         name,
         limits,
+        security,
         argv,
     })
 }
@@ -260,7 +401,7 @@ mod tests {
 
     fn run(list: &[&str]) -> Result<RunSpec, String> {
         match parse(&args(list))? {
-            Command::Run(spec) => Ok(spec),
+            Command::Run(spec) => Ok(*spec),
             other => panic!("expected run, got {other:?}"),
         }
     }
@@ -420,6 +561,74 @@ mod tests {
         }
         assert!(parse(&args(&["run", "--rootfs", "/r", "--pids", "0", "sh"])).is_err());
         assert!(parse(&args(&["run", "--rootfs", "/r", "--pids", "x", "sh"])).is_err());
+    }
+
+    #[test]
+    fn security_options() {
+        let spec = run(&["run", "--rootfs", "/r", "sh"]).unwrap();
+        assert_eq!(spec.security, Security::default());
+        assert!(spec.security.seccomp, "seccomp is on unless turned off");
+        assert!(spec.security.caps.is_empty(), "no capabilities by default");
+
+        let spec = run(&[
+            "run",
+            "--rootfs",
+            "/r",
+            "--user",
+            "1000",
+            "--cap-add",
+            "net_bind_service",
+            "--cap-add",
+            "CAP_CHOWN",
+            "--cap-add",
+            "NET_BIND_SERVICE",
+            "--read-only",
+            "--seccomp",
+            "unconfined",
+            "--",
+            "sh",
+        ])
+        .unwrap();
+        assert_eq!(
+            spec.security,
+            Security {
+                uid: 1000,
+                gid: 1000,
+                caps: vec![0, 10],
+                read_only: true,
+                seccomp: false,
+            }
+        );
+        assert_eq!(spec.argv, ["sh"]);
+
+        let spec = run(&["run", "--rootfs", "/r", "--user", "1000:50", "sh"]).unwrap();
+        assert_eq!((spec.security.uid, spec.security.gid), (1000, 50));
+    }
+
+    #[test]
+    fn rejects_bad_security_options() {
+        for bad in [
+            &["run", "--rootfs", "/r", "--user", "", "sh"][..],
+            &["run", "--rootfs", "/r", "--user", "root", "sh"],
+            &["run", "--rootfs", "/r", "--user", "-1", "sh"],
+            &["run", "--rootfs", "/r", "--user", "4294967295", "sh"],
+            &["run", "--rootfs", "/r", "--user", "1000:", "sh"],
+            &["run", "--rootfs", "/r", "--user", "1:2:3", "sh"],
+            &["run", "--rootfs", "/r", "--cap-add", "ALL", "sh"],
+            &["run", "--rootfs", "/r", "--cap-add", "CAP_", "sh"],
+            &["run", "--rootfs", "/r", "--seccomp", "off", "sh"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn capability_numbers_match_the_kernel() {
+        assert_eq!(parse_cap("CHOWN"), Ok(0));
+        assert_eq!(parse_cap("KILL"), Ok(5));
+        assert_eq!(parse_cap("NET_BIND_SERVICE"), Ok(10));
+        assert_eq!(parse_cap("SYS_ADMIN"), Ok(21));
+        assert_eq!(parse_cap("CHECKPOINT_RESTORE"), Ok(40));
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-pub const APPLETS: [&str; 15] = [
+pub const APPLETS: [&str; 19] = [
     "sh", "cat", "ls", "echo", "sleep", "hostname", "kill", "ip", "true", "seq", "grep", "mount",
-    "id", "env", "readlink",
+    "id", "env", "readlink", "touch", "chown", "stat", "wc",
 ];
 
 pub fn can_run() -> bool {
@@ -240,4 +240,58 @@ pub fn signal(pid: u32, signal: &str) {
         .status()
         .unwrap()
         .success());
+}
+
+impl Rootfs {
+    /// Adds the loopbox binary itself as /bin/loopbox (to run `loopbox
+    /// probe` inside), its shared libraries at the same paths as on the
+    /// host, and a setuid-root copy as /bin/loopbox-suid.
+    pub fn with_probe(self) -> Rootfs {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = env!("CARGO_BIN_EXE_loopbox");
+        let ldd = Command::new("ldd").arg(binary).output().expect("ldd");
+        let text = String::from_utf8(ldd.stdout).unwrap();
+        for line in text.lines() {
+            // "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)" or
+            // "/lib64/ld-linux-x86-64.so.2 (0x...)"; linux-vdso has no file.
+            let path = line
+                .split("=>")
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if !path.starts_with('/') {
+                continue;
+            }
+            let target = self.dir.join(path.trim_start_matches('/'));
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(path, &target).unwrap();
+        }
+        let bin = self.dir.join("bin");
+        fs::copy(binary, bin.join("loopbox")).unwrap();
+        let suid = bin.join("loopbox-suid");
+        fs::copy(binary, &suid).unwrap();
+        // Owned by root (the tests run as root), setuid bit on.
+        fs::set_permissions(&suid, fs::Permissions::from_mode(0o4755)).unwrap();
+        self
+    }
+}
+
+/// Runs `loopbox probe` (or `program probe`) in a container and returns
+/// its "key value" lines as a map.
+pub fn probe(
+    rootfs: &Rootfs,
+    extra: &[&str],
+    program: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let out = in_box(rootfs, extra, &[program, "probe"]);
+    assert_ok(&out);
+    stdout(&out)
+        .lines()
+        .map(|l| {
+            let (k, v) = l.split_once(' ').unwrap_or((l, ""));
+            (k.to_string(), v.to_string())
+        })
+        .collect()
 }

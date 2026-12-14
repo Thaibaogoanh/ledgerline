@@ -63,10 +63,30 @@ const SIOCSIFFLAGS: c_ulong = 0x8914;
 const IFF_UP: i16 = 1;
 pub const X_OK: c_int = 1;
 
+// More mount(2) flags, for remounting read-only.
+pub const MS_RDONLY: c_ulong = 1;
+pub const MS_REMOUNT: c_ulong = 32;
+
+// prctl(2) options (linux/prctl.h).
+const PR_SET_KEEPCAPS: c_int = 8;
+const PR_SET_SECCOMP: c_int = 22;
+const PR_CAPBSET_DROP: c_int = 24;
+const PR_SET_NO_NEW_PRIVS: c_int = 38;
+const PR_CAP_AMBIENT: c_int = 47;
+const PR_CAP_AMBIENT_RAISE: c_ulong = 2;
+const PR_CAP_AMBIENT_CLEAR_ALL: c_ulong = 4;
+const SECCOMP_MODE_FILTER: c_ulong = 2;
+/// linux/capability.h: 64-bit capability sets, two 32-bit words.
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
 #[cfg(target_arch = "x86_64")]
 const SYS_PIVOT_ROOT: c_long = 155;
 #[cfg(target_arch = "aarch64")]
 const SYS_PIVOT_ROOT: c_long = 41;
+#[cfg(target_arch = "x86_64")]
+const SYS_CAPSET: c_long = 126;
+#[cfg(target_arch = "aarch64")]
+const SYS_CAPSET: c_long = 91;
 
 /// glibc's and musl's `sigset_t`: 1024 bits.
 #[repr(C)]
@@ -118,6 +138,10 @@ extern "C" {
     fn access(path: *const c_char, mode: c_int) -> c_int;
     fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn setresuid(ruid: u32, euid: u32, suid: u32) -> c_int;
+    fn setresgid(rgid: u32, egid: u32, sgid: u32) -> c_int;
+    fn setgroups(size: usize, list: *const u32) -> c_int;
+    fn statvfs(path: *const c_char, buf: *mut [u64; 16]) -> c_int;
 }
 
 fn check(ret: c_int) -> io::Result<c_int> {
@@ -428,4 +452,168 @@ pub fn interface_up(name: &str) -> io::Result<()> {
     // SAFETY: as above.
     check(unsafe { ioctl(sock.0, SIOCSIFFLAGS, ifreq.as_mut_ptr()) })?;
     Ok(())
+}
+
+/// PR_SET_NO_NEW_PRIVS: from now on, execve can never grant privileges
+/// (setuid bits and file capabilities are ignored). Inherited, irreversible.
+pub fn set_no_new_privs() -> io::Result<()> {
+    // SAFETY: integer arguments only.
+    check(unsafe {
+        prctl(
+            PR_SET_NO_NEW_PRIVS,
+            1 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+    .map(drop)
+}
+
+/// Removes `cap` from the bounding set: no execve can ever give it back.
+pub fn drop_bounding(cap: u32) -> io::Result<()> {
+    // SAFETY: integer arguments only.
+    check(unsafe { prctl(PR_CAPBSET_DROP, cap as c_ulong) }).map(drop)
+}
+
+/// Keep the permitted capabilities across a change to a non-zero uid.
+pub fn set_keep_caps(on: bool) -> io::Result<()> {
+    // SAFETY: integer arguments only.
+    check(unsafe { prctl(PR_SET_KEEPCAPS, on as c_ulong) }).map(drop)
+}
+
+/// capset(2) for the calling thread; each set is a 64-bit mask.
+pub fn set_caps(effective: u64, permitted: u64, inheritable: u64) -> io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: c_int,
+    }
+    #[repr(C)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let header = Header {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        Data {
+            effective: effective as u32,
+            permitted: permitted as u32,
+            inheritable: inheritable as u32,
+        },
+        Data {
+            effective: (effective >> 32) as u32,
+            permitted: (permitted >> 32) as u32,
+            inheritable: (inheritable >> 32) as u32,
+        },
+    ];
+    // SAFETY: header and data are valid for the duration of the call.
+    let ret = unsafe { syscall(SYS_CAPSET, &header as *const Header, data.as_ptr()) };
+    check(ret as c_int).map(drop)
+}
+
+/// Ambient capabilities survive execve for a non-root user (they must also
+/// be permitted and inheritable). Clears the ambient set, then raises `caps`.
+pub fn set_ambient(caps: &[u32]) -> io::Result<()> {
+    // SAFETY: integer arguments only.
+    check(unsafe {
+        prctl(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_CLEAR_ALL,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })?;
+    for &cap in caps {
+        // SAFETY: integer arguments only.
+        check(unsafe {
+            prctl(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_RAISE,
+                cap as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Becomes uid:gid with no supplementary groups. Groups first: once the
+/// uid is not 0, CAP_SETGID is gone and the groups could no longer change.
+pub fn become_user(uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: an empty list with size 0.
+    check(unsafe { setgroups(0, std::ptr::null()) })?;
+    // SAFETY: integer arguments only.
+    check(unsafe { setresgid(gid, gid, gid) })?;
+    // SAFETY: integer arguments only.
+    check(unsafe { setresuid(uid, uid, uid) }).map(drop)
+}
+
+/// One classic BPF instruction (struct sock_filter).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfInsn {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Installs a seccomp filter. Requires no_new_privs first (or
+/// CAP_SYS_ADMIN): otherwise a filter could fool a setuid program.
+pub fn install_seccomp(program: &[BpfInsn]) -> io::Result<()> {
+    #[repr(C)]
+    struct Fprog {
+        len: u16,
+        filter: *const BpfInsn,
+    }
+    let len = u16::try_from(program.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
+    let prog = Fprog {
+        len,
+        filter: program.as_ptr(),
+    };
+    // SAFETY: prog points at `len` valid instructions for the call.
+    check(unsafe {
+        prctl(
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &prog as *const Fprog,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+    .map(drop)
+}
+
+/// A raw syscall with up to five integer arguments, for `loopbox probe`.
+/// Returns the result or the errno.
+pub fn raw_syscall(number: c_long, args: [c_ulong; 5]) -> Result<c_long, i32> {
+    // SAFETY: probes only pass integers or null pointers, which the kernel
+    // validates; a bad pointer yields EFAULT, never memory unsafety here.
+    let ret = unsafe { syscall(number, args[0], args[1], args[2], args[3], args[4]) };
+    if ret == -1 {
+        Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        Ok(ret)
+    }
+}
+
+/// The nosuid/nodev/noexec flags of the mount holding `path` (statvfs's
+/// ST_* values equal the MS_* ones for these three). A bind remount must
+/// repeat them, or it would try to clear them.
+pub fn mount_flags(path: &Path) -> io::Result<c_ulong> {
+    let path = cpath(path)?;
+    // struct statvfs is 11 unsigned longs then int[6] on 64-bit glibc and
+    // musl (88 + 24 bytes); 128 bytes leaves room. f_flag is the 10th.
+    let mut buf = [0u64; 16];
+    // SAFETY: buf is larger than struct statvfs.
+    check(unsafe { statvfs(path.as_ptr(), &mut buf) })?;
+    Ok((buf[9] as c_ulong) & (MS_NOSUID | MS_NODEV | MS_NOEXEC))
 }

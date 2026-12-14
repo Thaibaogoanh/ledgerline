@@ -175,6 +175,21 @@ fn cannot_reach_host_files() {
         "/dev/urandom",
         "/dev/tty",
         "/dev/shm",
+        // A3: /proc paths masked or made read-only (whichever exist).
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/timer_list",
+        "/proc/sched_debug",
+        "/proc/latency_stats",
+        "/proc/timer_stats",
+        "/proc/acpi",
+        "/proc/scsi",
+        "/proc/asound",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+        "/proc/irq",
+        "/proc/bus",
+        "/proc/fs",
     ];
     let points: Vec<String> = stdout(&out)
         .lines()

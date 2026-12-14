@@ -22,7 +22,8 @@
 //! workload included, and forwarding it as well would deliver it twice.
 
 use crate::cgroup::Cgroup;
-use crate::cli::{Net, RunSpec};
+use crate::cli::{Net, RunSpec, Security};
+use crate::seccomp;
 use crate::sys::{self, Fd, Fork, Pid};
 use std::ffi::CString;
 use std::fs;
@@ -44,6 +45,34 @@ const FORWARDED: [i32; 7] = [
     sys::SIGUSR2,
     sys::SIGTERM,
     sys::SIGWINCH,
+];
+
+const CAP_KILL: u32 = 5;
+
+/// Hidden behind /dev/null (files) or an empty read-only tmpfs (directories):
+/// kernel memory, other users' keys, timers and hardware details. The list
+/// follows runc's default masked paths.
+const PROC_MASKED: [&str; 9] = [
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/timer_list",
+    "/proc/sched_debug",
+    "/proc/latency_stats",
+    "/proc/timer_stats",
+    "/proc/acpi",
+    "/proc/scsi",
+    "/proc/asound",
+];
+
+/// Made read-only. These are the host kernel's knobs, not the container's:
+/// a write to /proc/sysrq-trigger can reboot the host, and it needs no
+/// capability, only write permission on the file, which uid 0 has.
+const PROC_READ_ONLY: [&str; 5] = [
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/proc/irq",
+    "/proc/bus",
+    "/proc/fs",
 ];
 
 /// Device nodes bind-mounted from the host into the container's /dev.
@@ -185,6 +214,18 @@ fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd) -> ! {
         Ok(Fork::Parent(pid)) => pid,
         Err(err) => fail(&errors, EXIT_SETUP, &format!("fork: {err}")),
     };
+    // init only reaps and forwards signals from here on. It keeps CAP_KILL
+    // (to signal a workload running as another user) and nothing else, and
+    // can never regain more, so a compromised workload finds no privileged
+    // process to take over inside the container.
+    if let Err(err) = confine_init() {
+        let _ = sys::send_signal(workload, sys::SIGKILL);
+        fail(
+            &errors,
+            EXIT_SETUP,
+            &format!("drop init's privileges: {err}"),
+        );
+    }
     drop(errors);
 
     let mut set_signals: Vec<i32> = FORWARDED.to_vec();
@@ -244,6 +285,10 @@ fn setup(spec: &RunSpec, rootfs: &Path) -> io::Result<()> {
 
     setup_dev(&rootfs.join("dev")).map_err(|e| annotate(e, "set up /dev"))?;
     enter_root(rootfs).map_err(|e| annotate(e, "pivot_root"))?;
+    protect_proc().map_err(|e| annotate(e, "protect /proc"))?;
+    if spec.security.read_only {
+        make_root_read_only().map_err(|e| annotate(e, "read-only root"))?;
+    }
 
     sys::set_hostname(&spec.hostname).map_err(|e| annotate(e, "sethostname"))?;
     if spec.net == Net::None {
@@ -287,6 +332,103 @@ fn setup_dev(dev: &Path) -> io::Result<()> {
     )
 }
 
+fn protect_proc() -> io::Result<()> {
+    for path in PROC_MASKED.iter().map(Path::new) {
+        let Ok(meta) = fs::metadata(path) else {
+            continue; // not on this kernel
+        };
+        if meta.is_dir() {
+            sys::mount_fs(
+                Some("tmpfs"),
+                path,
+                Some("tmpfs"),
+                sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
+                None,
+            )
+        } else {
+            sys::bind_mount(Path::new("/dev/null"), path, 0)
+        }
+        .map_err(|e| annotate(e, &format!("mask {}", path.display())))?;
+    }
+    for path in PROC_READ_ONLY.iter().map(Path::new) {
+        if !path.exists() {
+            continue;
+        }
+        // Bind the path onto itself to get a mount of its own, then make
+        // that mount read-only.
+        sys::bind_mount(path, path, sys::MS_REC)
+            .and_then(|()| remount_read_only(path))
+            .map_err(|e| annotate(e, &format!("read-only {}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn remount_read_only(path: &Path) -> io::Result<()> {
+    let keep = sys::mount_flags(path)?;
+    sys::mount_fs(
+        None,
+        path,
+        None,
+        sys::MS_BIND | sys::MS_REMOUNT | sys::MS_RDONLY | keep,
+        None,
+    )
+}
+
+/// `--read-only`: / cannot be written; /tmp (if the image has one) is a
+/// fresh tmpfs, gone when the container stops.
+fn make_root_read_only() -> io::Result<()> {
+    remount_read_only(Path::new("/"))?;
+    let tmp = Path::new("/tmp");
+    if tmp.is_dir() {
+        sys::mount_fs(
+            Some("tmpfs"),
+            tmp,
+            Some("tmpfs"),
+            sys::MS_NOSUID | sys::MS_NODEV,
+            Some("mode=1777,size=65536k"),
+        )?;
+    }
+    Ok(())
+}
+
+/// The highest capability number this kernel knows.
+fn last_cap() -> u32 {
+    fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(40)
+}
+
+fn confine_init() -> io::Result<()> {
+    sys::set_no_new_privs()?;
+    for cap in (0..=last_cap()).filter(|&c| c != CAP_KILL) {
+        sys::drop_bounding(cap)?;
+    }
+    sys::set_caps(1 << CAP_KILL, 1 << CAP_KILL, 0)
+}
+
+/// The workload's privileges, in the only order that works:
+/// 1. no_new_privs: nothing exec'd later can gain privileges;
+/// 2. the bounding set, which needs CAP_SETPCAP, so while we are still root;
+/// 3. groups, gid, then uid (setgroups and setgid need CAP_SETGID, which a
+///    non-root uid no longer has), with keep-caps so the permitted set
+///    survives the uid change;
+/// 4. exactly the kept capabilities in every set, and in the ambient set,
+///    the one that survives execve for a non-root user.
+fn drop_privileges(security: &Security) -> io::Result<()> {
+    sys::set_no_new_privs().map_err(|e| annotate(e, "no_new_privs"))?;
+    for cap in (0..=last_cap()).filter(|c| !security.caps.contains(c)) {
+        sys::drop_bounding(cap).map_err(|e| annotate(e, "drop bounding set"))?;
+    }
+    sys::set_keep_caps(true).map_err(|e| annotate(e, "keep caps"))?;
+    sys::become_user(security.uid, security.gid)
+        .map_err(|e| annotate(e, &format!("become {}:{}", security.uid, security.gid)))?;
+    sys::set_keep_caps(false).map_err(|e| annotate(e, "keep caps"))?;
+    let mask = security.caps.iter().fold(0u64, |m, &c| m | 1 << c);
+    sys::set_caps(mask, mask, mask).map_err(|e| annotate(e, "capset"))?;
+    sys::set_ambient(&security.caps).map_err(|e| annotate(e, "ambient caps"))
+}
+
 /// Makes `rootfs` the root and detaches the old one entirely.
 ///
 /// `pivot_root(".", ".")` stacks the old root on top of the new one at the
@@ -318,6 +460,10 @@ fn workload(spec: &RunSpec, errors: &Fd) -> ! {
     if let Err(err) = sys::reset_signals() {
         fail(errors, EXIT_SETUP, &format!("reset signals: {err}"));
     }
+    // Before chdir and the PATH lookup, so both see what the user sees.
+    if let Err(err) = drop_privileges(&spec.security) {
+        fail(errors, EXIT_SETUP, &err.to_string());
+    }
     if let Err(err) = sys::change_dir(Path::new(&spec.cwd)) {
         fail(errors, EXIT_SETUP, &format!("cwd {}: {err}", spec.cwd));
     }
@@ -337,6 +483,16 @@ fn workload(spec: &RunSpec, errors: &Fd) -> ! {
     let to_c = |s: &String| CString::new(s.as_bytes()).expect("validated: no NUL");
     let argv: Vec<CString> = spec.argv.iter().map(to_c).collect();
     let envp: Vec<CString> = env.iter().map(to_c).collect();
+    // Last, right before exec: the filter then guards COMMAND only, not
+    // loopbox's own setup.
+    if spec.security.seccomp {
+        let installed = seccomp::default_filter()
+            .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))
+            .and_then(|filter| sys::install_seccomp(&filter));
+        if let Err(err) = installed {
+            fail(errors, EXIT_SETUP, &format!("seccomp: {err}"));
+        }
+    }
     let err = sys::exec(&path, &argv, &envp);
     let code = match err.raw_os_error() {
         Some(2) => EXIT_NOT_FOUND, // ENOENT, e.g. a missing ELF interpreter
@@ -396,6 +552,7 @@ mod tests {
             cwd: "/".into(),
             name: None,
             limits: Default::default(),
+            security: Default::default(),
             argv: vec!["sh".into()],
         }
     }

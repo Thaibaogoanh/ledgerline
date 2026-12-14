@@ -1,0 +1,12 @@
+[package]
+name = "loopbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "A container runtime built from scratch: namespaces, pivot_root, an init for PID 1, and (later) cgroup v2, seccomp, images and networking."
+
+# Deliberately zero dependencies, like loopdb: every syscall is declared by
+# hand against the libc that std already links, so each step can be read and
+# explained.
+[dependencies]

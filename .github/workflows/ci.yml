@@ -34,6 +34,37 @@ jobs:
       - name: Crash injection (50 hard kills)
         run: cargo run --release --bin loopdb-crashtest -- crash-data 50
 
+  loopbox:
+    # The container runtime. Namespaces, mounts and pivot_root need root, so
+    # the isolation tests run under sudo on this throwaway runner VM, never
+    # on a shared machine. LOOPBOX_REQUIRE_ROOT_TESTS turns a silent skip
+    # into a failure.
+    name: loopbox / ubuntu-24.04 / root
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: loopbox
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - name: Static busybox for the test rootfs
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build tests (as the runner user)
+        run: cargo test --locked --no-run
+      - name: Isolation tests (as root)
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" LOOPBOX_REQUIRE_ROOT_TESTS=1 cargo test --locked
+      - name: No stray container processes or mounts left behind
+        run: |
+          if pgrep -fa 'while true; do sleep 1; done'; then echo "stray container process"; exit 1; fi
+          if grep loopbox-test /proc/self/mountinfo; then echo "stray mount"; exit 1; fi
+
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and
     # the real PostgreSQL JDBC driver.

@@ -123,6 +123,16 @@ Module `ledger/` ([ledger 01](docs/ledger/01-overview-and-flows.md)). Máy dev: 
 - [x] Ledger đăng nhập loopdb bằng mật khẩu, quyền tối thiểu ([ledger 04](docs/ledger/04-least-privilege.md)): `PGUSER`/`PGPASSWORD`, từ chối mật khẩu trong URL; `migrate --grant-worker`; worker chỉ `INSERT`/`SELECT` nhật ký và bút toán (không sửa/xóa lịch sử). Contract chạy trên loopdb và PostgreSQL 17.12: 7 câu cấm đều `42501` ở cả hai; ChaosTest chạy bằng tài khoản worker; 5/5 mutation bị bắt
 - [x] loopdb TLS ([loopdb 15](docs/loopdb/15-tls.md)): sidecar `loopdb-tls` (Go, chỉ thư viện chuẩn) nói `SSLRequest`/`GSSENCRequest`/`CancelRequest` và TLS trực tiếp kèm ALPN `postgresql`; từ chối plaintext trước bước mật khẩu, chống chèn byte trước handshake (CVE-2021-23214), không chịu đứng trước loopdb `trust`. psql 17 và pgjdbc thật với `verify-full`; 8/8 mutation bị bắt. Không có channel binding
 
+### Giai đoạn 6: loopbox (thay Docker) và loopkube (thay Kubernetes) 🟡
+
+- [x] A1 cô lập tiến trình ([loopbox 01](docs/loopbox/01-namespaces-pivot-root.md)): namespace mount/PID/UTS/IPC/net, `pivot_root` rồi gỡ root cũ, `/proc` mới, `/dev` tmpfs tối thiểu, init PID 1 thu dọn mồ côi và chuyển tiếp signal (không chuyển tiếp Ctrl-C hai lần), PDEATHSIG. 13 test chạy bằng root trên rootfs busybox (0 zombie với 100 mồ côi, không đọc được file host, SIGTERM tới trap); 17/17 mutation bị bắt
+- [ ] A2 cgroup v2: `memory.max` → OOMKilled, fork bomb dừng ở `pids.max`, `cpu.max` đo được
+- [ ] A3 siết quyền: bỏ capability, `no_new_privs`, user không phải root, rootfs chỉ đọc, seccomp BPF tự viết
+- [ ] A6 vòng đời: create/start/kill/delete/ps/logs, state dir, xóa an toàn khi còn mount
+- [ ] A4 image: Boxfile, layer tar có digest, overlayfs, build tái lập
+- [ ] A5 mạng: rtnetlink tự viết, bridge + veth, publish port
+- [ ] B1–B6 loopkube, C1–C2 Ledgerline trên loopkube kèm chaos
+
 ## Nhật ký
 
 | Ngày | Việc |

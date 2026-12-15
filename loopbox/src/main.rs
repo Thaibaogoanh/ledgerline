@@ -9,10 +9,17 @@ mod cli;
 mod container;
 #[cfg(target_os = "linux")]
 mod image;
+mod ipam;
 #[cfg(target_os = "linux")]
 mod lifecycle;
 #[cfg(target_os = "linux")]
+mod netlink;
+#[cfg(target_os = "linux")]
+mod network;
+#[cfg(target_os = "linux")]
 mod probe;
+#[cfg(target_os = "linux")]
+mod proxy;
 #[cfg(target_os = "linux")]
 mod seccomp;
 mod sha256;

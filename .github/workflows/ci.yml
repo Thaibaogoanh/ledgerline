@@ -67,6 +67,8 @@ jobs:
           if ls -d /sys/fs/cgroup/loopbox/*/ 2>/dev/null; then echo "stray cgroup"; exit 1; fi
           if ls -d /tmp/loopbox-state-* /tmp/loopbox-hostdata-* /tmp/loopbox-images-* 2>/dev/null; then echo "stray state root or image store"; exit 1; fi
           if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
+          if ip -o link | grep -E 'loopbr0|: lb[0-9a-f]{8}|: lp[0-9a-f]{8}'; then echo "stray bridge or veth on the host"; exit 1; fi
+          if sudo ls -A /run/loopbox/net 2>/dev/null | grep .; then echo "stray network leases"; exit 1; fi
 
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and

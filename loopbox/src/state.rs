@@ -65,6 +65,8 @@ pub struct State {
     pub finished: Option<u64>,
     pub exit_code: Option<i32>,
     pub oom_killed: bool,
+    /// Address on the bridge (`--net bridge` only).
+    pub ip: Option<std::net::Ipv4Addr>,
 }
 
 impl State {
@@ -85,6 +87,7 @@ impl State {
         line("finished", opt(self.finished.map(|v| v.to_string())));
         line("exit_code", opt(self.exit_code.map(|v| v.to_string())));
         line("oom_killed", self.oom_killed.to_string());
+        line("ip", opt(self.ip.map(|v| v.to_string())));
         out
     }
 
@@ -120,6 +123,8 @@ impl State {
                 "finished" => state.finished = num(value).ok_or_else(bad)?,
                 "exit_code" => state.exit_code = num(value).ok_or_else(bad)?,
                 "oom_killed" => state.oom_killed = value.parse().map_err(|_| bad())?,
+                "ip" if value.is_empty() => state.ip = None,
+                "ip" => state.ip = Some(value.parse().map_err(|_| bad())?),
                 _ => {}
             }
         }
@@ -188,6 +193,7 @@ mod tests {
             finished: Some(1_700_000_002),
             exit_code: Some(137),
             oom_killed: true,
+            ip: Some(std::net::Ipv4Addr::new(10, 88, 0, 7)),
         }
     }
 

@@ -25,8 +25,13 @@ options:
                       apply unless --env, --user, --cwd or COMMAND say
                       otherwise
   --hostname NAME     hostname inside the container (default: loopbox)
-  --net none|host     none: own network namespace with only lo (default)
+  --net none|host|bridge
+                      none: own network namespace with only lo (default)
                       host: share the host's network namespace
+                      bridge: own namespace with eth0 on the bridge
+                      loopbr0 (10.88.0.0/16), default route via 10.88.0.1
+  --publish H:C       bridge only: host TCP port H forwards to port C of
+                      the container (repeatable)
   --env KEY=VALUE     add or override an environment variable (repeatable)
   --cwd DIR           working directory inside the container (default: /)
   --name NAME         container name, also its cgroup (default: box-<pid>)
@@ -190,6 +195,8 @@ pub enum Net {
     None,
     /// The host's network namespace.
     Host,
+    /// A new network namespace with `eth0` on the bridge `loopbr0`.
+    Bridge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +208,8 @@ pub struct RunSpec {
     pub store: PathBuf,
     pub hostname: String,
     pub net: Net,
+    /// `--publish HOST:CONTAINER` TCP ports (bridge only).
+    pub publish: Vec<(u16, u16)>,
     /// `KEY=VALUE` pairs given with --env, in order.
     pub env: Vec<String>,
     pub cwd: String,
@@ -427,6 +436,22 @@ fn parse_build(args: &[String]) -> Result<ImageAction, String> {
     })
 }
 
+/// `HOST:CONTAINER`, two TCP ports from 1 to 65535.
+fn parse_publish(value: &str) -> Result<(u16, u16), String> {
+    let bad = || format!("--publish needs HOST:CONTAINER ports, not {value:?}");
+    let (host, container) = value.split_once(':').ok_or_else(bad)?;
+    let port = |s: &str| -> Result<u16, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        match s.parse::<u16>() {
+            Ok(0) | Err(_) => Err(bad()),
+            Ok(p) => Ok(p),
+        }
+    };
+    Ok((port(host)?, port(container)?))
+}
+
 fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String> {
     let mut rootfs = None;
     let mut image = None;
@@ -434,6 +459,7 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
     let mut cwd_given = false;
     let mut hostname = "loopbox".to_string();
     let mut net = Net::None;
+    let mut publish: Vec<(u16, u16)> = Vec::new();
     let mut env = Vec::new();
     let mut cwd = "/".to_string();
     let mut name = None;
@@ -478,8 +504,16 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
                 net = match value.as_str() {
                     "none" => Net::None,
                     "host" => Net::Host,
-                    _ => return Err(format!("--net must be none or host, not {value:?}")),
+                    "bridge" => Net::Bridge,
+                    _ => return Err(format!("--net must be none, host or bridge, not {value:?}")),
                 }
+            }
+            "--publish" => {
+                let pair = parse_publish(value)?;
+                if publish.iter().any(|&(host, _)| host == pair.0) {
+                    return Err(format!("host port {} is published twice", pair.0));
+                }
+                publish.push(pair);
             }
             "--env" => {
                 check_env(value)?;
@@ -548,12 +582,16 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
     if argv.iter().any(|a| a.contains('\0')) {
         return Err("COMMAND and its arguments cannot contain a NUL byte".into());
     }
+    if !publish.is_empty() && net != Net::Bridge {
+        return Err("--publish needs --net bridge".into());
+    }
     Ok(RunSpec {
         rootfs,
         image,
         store: store.to_path_buf(),
         hostname,
         net,
+        publish,
         env,
         cwd,
         user_given,
@@ -732,7 +770,60 @@ mod tests {
             &["run", "--rootfs", "/r"],
             &["run", "--rootfs", "/r", "--"],
             &["run", "--rootfs"],
-            &["run", "--rootfs", "/r", "--net", "bridge", "sh"],
+            &["run", "--rootfs", "/r", "--net", "wifi", "sh"],
+            &["run", "--rootfs", "/r", "--publish", "8080:80", "sh"],
+            &[
+                "run",
+                "--rootfs",
+                "/r",
+                "--net",
+                "bridge",
+                "--publish",
+                "80",
+                "sh",
+            ],
+            &[
+                "run",
+                "--rootfs",
+                "/r",
+                "--net",
+                "bridge",
+                "--publish",
+                "0:80",
+                "sh",
+            ],
+            &[
+                "run",
+                "--rootfs",
+                "/r",
+                "--net",
+                "bridge",
+                "--publish",
+                "80:70000",
+                "sh",
+            ],
+            &[
+                "run",
+                "--rootfs",
+                "/r",
+                "--net",
+                "bridge",
+                "--publish",
+                "+80:80",
+                "sh",
+            ],
+            &[
+                "run",
+                "--rootfs",
+                "/r",
+                "--net",
+                "bridge",
+                "--publish",
+                "80:1",
+                "--publish",
+                "80:2",
+                "sh",
+            ],
             &["run", "--rootfs", "/r", "--env", "NOEQUALS", "sh"],
             &["run", "--rootfs", "/r", "--env", "=v", "sh"],
             &["run", "--rootfs", "/r", "--cwd", "relative", "sh"],
@@ -1077,5 +1168,28 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn bridge_networking_options() {
+        let spec = run(&[
+            "run",
+            "--rootfs",
+            "/r",
+            "--net",
+            "bridge",
+            "--publish",
+            "8080:80",
+            "--publish",
+            "9000:9000",
+            "sh",
+        ])
+        .unwrap();
+        assert_eq!(spec.net, Net::Bridge);
+        assert_eq!(spec.publish, [(8080, 80), (9000, 9000)]);
+        assert!(run(&["run", "--rootfs", "/r", "sh"])
+            .unwrap()
+            .publish
+            .is_empty());
     }
 }

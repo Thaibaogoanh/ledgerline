@@ -24,6 +24,7 @@
 use crate::cgroup::Cgroup;
 use crate::cli::{Net, RunSpec, Security};
 use crate::image::{Images, Overlay};
+use crate::network::Attachment;
 use crate::seccomp;
 use crate::sys::{self, Fd, Fork, Pid};
 use std::ffi::CString;
@@ -130,7 +131,29 @@ fn start_prepared(spec: &RunSpec, name: &str, scratch: Option<&Path>) -> io::Res
     let prepared = prepare(spec, scratch.unwrap_or(Path::new("/nonexistent")))?;
     let spec = &prepared.spec;
     let cgroup = Cgroup::create(name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
-    let result = launch(spec, &prepared.rootfs, prepared.overlay.as_ref(), &cgroup);
+    let result = match spec.net {
+        Net::Bridge => match crate::network::attach(name, &spec.publish) {
+            Ok(mut attachment) => {
+                let result = launch(
+                    spec,
+                    &prepared.rootfs,
+                    prepared.overlay.as_ref(),
+                    Some(&attachment),
+                    &cgroup,
+                );
+                attachment.release();
+                result
+            }
+            Err(err) => Err(annotate(err, "network")),
+        },
+        _ => launch(
+            spec,
+            &prepared.rootfs,
+            prepared.overlay.as_ref(),
+            None,
+            &cgroup,
+        ),
+    };
     // Only the supervisor gets here: init and the workload never return.
     let oom_kills = cgroup.oom_kills();
     if oom_kills > 0 {
@@ -246,11 +269,12 @@ fn launch(
     spec: &RunSpec,
     rootfs: &Path,
     overlay: Option<&Overlay>,
+    network: Option<&Attachment>,
     cgroup: &Cgroup,
 ) -> io::Result<i32> {
     let set = block_forwarded()?;
     let (errors_read, errors_write) = sys::pipe()?;
-    let init_pid = spawn_init(spec, rootfs, overlay, cgroup, errors_write, None)?;
+    let init_pid = spawn_init(spec, rootfs, overlay, network, cgroup, errors_write, None)?;
     // EOF arrives once COMMAND has been exec'd (the pipe is close-on-exec)
     // or setup failed and wrote why.
     let message = sys::read_to_end(&errors_read);
@@ -279,6 +303,7 @@ pub fn spawn_init(
     spec: &RunSpec,
     rootfs: &Path,
     overlay: Option<&Overlay>,
+    network: Option<&Attachment>,
     cgroup: &Cgroup,
     errors_write: Fd,
     exec_fifo: Option<&Fd>,
@@ -291,7 +316,15 @@ pub fn spawn_init(
     sys::unshare_namespaces(sys::CLONE_NEWPID).map_err(|e| annotate(e, "unshare"))?;
 
     match sys::fork_process().map_err(|e| annotate(e, "fork"))? {
-        Fork::Child => init(spec, rootfs, overlay, cgroup, errors_write, exec_fifo),
+        Fork::Child => init(
+            spec,
+            rootfs,
+            overlay,
+            network,
+            cgroup,
+            errors_write,
+            exec_fifo,
+        ),
         Fork::Parent(init_pid) => Ok(init_pid),
     }
 }
@@ -316,6 +349,7 @@ fn init(
     spec: &RunSpec,
     rootfs: &Path,
     overlay: Option<&Overlay>,
+    network: Option<&Attachment>,
     cgroup: &Cgroup,
     errors: Fd,
     exec_fifo: Option<&Fd>,
@@ -338,11 +372,23 @@ fn init(
         fail(&errors, EXIT_SETUP, &format!("join cgroup: {err}"));
     }
     let mut flags = sys::CLONE_NEWCGROUP | sys::CLONE_NEWNS | sys::CLONE_NEWUTS | sys::CLONE_NEWIPC;
-    if spec.net == Net::None {
+    if spec.net != Net::Host {
         flags |= sys::CLONE_NEWNET;
     }
+    // A netlink socket opened now stays in the host's network namespace
+    // after the unshare: init uses it to pull its veth end across.
+    let host_side = match network.map(crate::network::before_unshare) {
+        None => None,
+        Some(Ok(side)) => Some(side),
+        Some(Err(err)) => fail(&errors, EXIT_SETUP, &format!("network: {err}")),
+    };
     if let Err(err) = sys::unshare_namespaces(flags) {
         fail(&errors, EXIT_SETUP, &format!("unshare: {err}"));
+    }
+    if let Some(side) = host_side {
+        if let Err(err) = crate::network::after_unshare(side) {
+            fail(&errors, EXIT_SETUP, &format!("network: {err}"));
+        }
     }
     if let Err(err) = setup(spec, rootfs, overlay) {
         fail(&errors, EXIT_SETUP, &err.to_string());
@@ -727,6 +773,7 @@ mod tests {
             cwd_given: false,
             hostname: "h".into(),
             net: Net::None,
+            publish: Vec::new(),
             env: env.iter().map(|s| s.to_string()).collect(),
             cwd: "/".into(),
             name: None,

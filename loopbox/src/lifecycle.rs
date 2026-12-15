@@ -306,6 +306,24 @@ fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result
     sys::duplicate_onto(&null, 1, false)?;
     sys::duplicate_onto(&null, 2, false)?;
 
+    let name = spec.name.as_deref().expect("create has a name");
+    // Before the log pipe exists: the port proxy forked here must not hold
+    // it, or the pump would never see end of file.
+    let mut network = match spec.net {
+        crate::cli::Net::Bridge => match crate::network::attach(name, &spec.publish) {
+            Ok(attachment) => {
+                let ip = attachment.addr;
+                update_state(dir, |s| s.ip = Some(ip))?;
+                Some(attachment)
+            }
+            Err(err) => {
+                sys::write_all(&errors, format!("loopbox: network: {err}\n").as_bytes());
+                return Ok(container::EXIT_SETUP);
+            }
+        },
+        _ => None,
+    };
+
     // The log pump is a process, not a thread: after unshare(CLONE_NEWPID)
     // (in spawn_init) the kernel refuses to create threads in the caller
     // (clone with CLONE_THREAD fails with EINVAL), and a thread started
@@ -327,13 +345,15 @@ fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result
     sys::duplicate_onto(&log_write, 2, false)?;
     let fifo = sys::open_path(&dir.join("exec.fifo"))?;
 
-    let name = spec.name.as_deref().expect("create has a name");
     let cgroup = match Cgroup::create(name, &spec.limits) {
         Ok(cgroup) => cgroup,
         Err(err) => {
             sys::write_all(&errors, format!("loopbox: cgroup: {err}\n").as_bytes());
             drop(log_write);
             let _ = sys::wait_for(pump);
+            if let Some(network) = network.as_mut() {
+                network.release();
+            }
             return Ok(container::EXIT_SETUP);
         }
     };
@@ -343,6 +363,7 @@ fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result
         spec,
         &prepared.rootfs,
         prepared.overlay.as_ref(),
+        network.as_ref(),
         &cgroup,
         errors,
         Some(&fifo),
@@ -350,6 +371,9 @@ fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result
         Ok(pid) => pid,
         Err(err) => {
             let _ = cgroup.destroy();
+            if let Some(network) = network.as_mut() {
+                network.release();
+            }
             return Err(err);
         }
     };
@@ -364,6 +388,9 @@ fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result
     drop(log_write);
 
     let code = container::supervise(init_pid, &set)?;
+    if let Some(network) = network.as_mut() {
+        network.release();
+    }
     let _ = sys::wait_for(pump);
     let oom = cgroup.oom_kills() > 0;
     if oom {

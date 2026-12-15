@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-usage: loopbox run --rootfs DIR [options] [--] COMMAND [ARG]...
-       loopbox [--root DIR] create --name NAME --rootfs DIR [options] [--] COMMAND...
+usage: loopbox run (--rootfs DIR | --image IMAGE) [options] [--] COMMAND [ARG]...
+       loopbox [--root DIR] create --name NAME (--rootfs DIR | --image IMAGE) ...
+       loopbox [--store DIR] build -t TAG [-f BOXFILE] [CONTEXT]
+       loopbox [--store DIR] import -t TAG FILE.tar
+       loopbox [--store DIR] images
        loopbox [--root DIR] start|wait|logs|state NAME
        loopbox [--root DIR] kill NAME [SIGNAL]
        loopbox [--root DIR] delete [--force] NAME
@@ -15,7 +18,12 @@ namespaces, a private network namespace unless --net host, and DIR as /.
 Needs root.
 
 options:
-  --rootfs DIR        directory that becomes / inside the container (required)
+  --rootfs DIR        directory that becomes / inside the container
+  --image IMAGE       run an image (a tag or sha256:...) from the store
+                      instead: its layers under a private writable layer
+                      (overlayfs); its ENV, USER, WORKDIR and ENTRYPOINT
+                      apply unless --env, --user, --cwd or COMMAND say
+                      otherwise
   --hostname NAME     hostname inside the container (default: loopbox)
   --net none|host     none: own network namespace with only lo (default)
                       host: share the host's network namespace
@@ -50,6 +58,14 @@ lifecycle (no daemon: state lives in --root, default /run/loopbox):
                       remove a stopped container (--force: kill it first);
                       refuses while anything is mounted below its directory
   ps                  list containers
+
+images (in --store, default /var/lib/loopbox):
+  build               build a Boxfile (FROM, COPY, ENV, USER, WORKDIR,
+                      ENTRYPOINT; see docs/loopbox/05) into layers named by
+                      their SHA-256; prints the image digest. The same
+                      files always give the same digest
+  import              make a one-layer image from a ustar archive
+  images              list tags
 
   loopbox probe       print this process's privileges and try a few
                       syscalls (run it inside a container to inspect it)
@@ -139,7 +155,7 @@ pub fn parse_cap(name: &str) -> Result<u32, String> {
 
 /// `1000` or `1000:1000`. Numbers only: there is no /etc/passwd lookup,
 /// and u32::MAX is (uid_t)-1, which the kernel reads as "unchanged".
-fn parse_user(value: &str) -> Result<(u32, u32), String> {
+pub fn parse_user(value: &str) -> Result<(u32, u32), String> {
     let bad = || format!("--user needs UID or UID:GID as numbers, not {value:?}");
     let number = |s: &str| -> Result<u32, String> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -176,14 +192,22 @@ pub enum Net {
     Host,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSpec {
-    pub rootfs: PathBuf,
+    /// Exactly one of `rootfs` and `image` is set.
+    pub rootfs: Option<PathBuf>,
+    pub image: Option<String>,
+    /// The image store (global --store).
+    pub store: PathBuf,
     pub hostname: String,
     pub net: Net,
     /// `KEY=VALUE` pairs given with --env, in order.
     pub env: Vec<String>,
     pub cwd: String,
+    /// Whether --user and --cwd were given: if not, an image's USER and
+    /// WORKDIR apply.
+    pub user_given: bool,
+    pub cwd_given: bool,
     /// `None`: loopbox picks `box-<its pid>`.
     pub name: Option<String>,
     pub limits: Limits,
@@ -197,6 +221,8 @@ pub struct RunSpec {
 /// tmpfs: after a reboot no container can still be running, and neither
 /// does any state claim one is.
 pub const DEFAULT_ROOT: &str = "/run/loopbox";
+/// Images are kept across reboots, unlike container state.
+pub const DEFAULT_STORE: &str = "/var/lib/loopbox";
 pub const DEFAULT_LOG_MAX: u64 = 1 << 20;
 
 /// Signals `loopbox kill` accepts. init forwards the first seven; SIGKILL
@@ -223,6 +249,21 @@ pub fn parse_signal(value: &str) -> Result<i32, String> {
         .ok_or_else(|| format!("unsupported signal {value:?}"))
 }
 
+/// Commands on the image store.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageAction {
+    Build {
+        boxfile: PathBuf,
+        context: PathBuf,
+        tag: String,
+    },
+    Import {
+        file: PathBuf,
+        tag: String,
+    },
+    List,
+}
+
 /// Commands on containers kept in a state directory.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -240,6 +281,7 @@ pub enum Action {
 pub enum Command {
     Run(Box<RunSpec>),
     Manage { root: PathBuf, action: Action },
+    Images { store: PathBuf, action: ImageAction },
     Help,
     Version,
     Probe,
@@ -248,22 +290,51 @@ pub enum Command {
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut args = args;
     let mut root = PathBuf::from(DEFAULT_ROOT);
-    if args.first().map(String::as_str) == Some("--root") {
-        let dir = args.get(1).ok_or("--root needs a value")?;
+    let mut store = PathBuf::from(DEFAULT_STORE);
+    while let Some(flag @ ("--root" | "--store")) = args.first().map(String::as_str) {
+        let dir = args.get(1).ok_or(format!("{flag} needs a value"))?;
         if !dir.starts_with('/') || dir.contains('\0') || dir == "/" {
-            return Err(format!("--root must be an absolute directory, not {dir:?}"));
+            return Err(format!("{flag} must be an absolute directory, not {dir:?}"));
         }
-        root = PathBuf::from(dir);
+        if flag == "--root" {
+            root = PathBuf::from(dir);
+        } else {
+            store = PathBuf::from(dir);
+        }
         args = &args[2..];
     }
     let rest = args.get(1..).unwrap_or(&[]);
     let action = match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => return Ok(Command::Help),
         Some("-V" | "--version") => return Ok(Command::Version),
-        Some("run") => return parse_run(rest).map(|spec| Command::Run(Box::new(spec))),
+        Some("run") => return parse_run(rest, &store).map(|spec| Command::Run(Box::new(spec))),
         Some("probe") => return Ok(Command::Probe),
+        Some("build") => {
+            let action = parse_build(rest)?;
+            return Ok(Command::Images { store, action });
+        }
+        Some("import") => {
+            let action = match rest {
+                [flag, tag, file] if flag == "-t" => {
+                    check_name(tag)?;
+                    ImageAction::Import {
+                        file: PathBuf::from(file),
+                        tag: tag.clone(),
+                    }
+                }
+                _ => return Err("usage: import -t TAG FILE.tar".into()),
+            };
+            return Ok(Command::Images { store, action });
+        }
+        Some("images") if rest.is_empty() => {
+            return Ok(Command::Images {
+                store,
+                action: ImageAction::List,
+            })
+        }
+        Some("images") => return Err("images takes no arguments".into()),
         Some("create") => {
-            let spec = parse_run(rest)?;
+            let spec = parse_run(rest, &store)?;
             if spec.name.is_none() {
                 return Err("create needs --name".into());
             }
@@ -317,8 +388,50 @@ fn one_name(command: &str, rest: &[String]) -> Result<String, String> {
     }
 }
 
-fn parse_run(args: &[String]) -> Result<RunSpec, String> {
+/// `build -t TAG [-f BOXFILE] [CONTEXT]`; BOXFILE defaults to
+/// CONTEXT/Boxfile and CONTEXT to the current directory.
+fn parse_build(args: &[String]) -> Result<ImageAction, String> {
+    let mut tag = None;
+    let mut boxfile = None;
+    let mut context = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "-f" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{} needs a value", args[i]))?;
+                if args[i] == "-t" {
+                    check_name(value)?;
+                    tag = Some(value.clone());
+                } else {
+                    boxfile = Some(PathBuf::from(value));
+                }
+                i += 2;
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option {other:?}")),
+            other => {
+                if context.is_some() {
+                    return Err("build takes one CONTEXT".into());
+                }
+                context = Some(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    let context = context.unwrap_or_else(|| PathBuf::from("."));
+    Ok(ImageAction::Build {
+        boxfile: boxfile.unwrap_or_else(|| context.join("Boxfile")),
+        context,
+        tag: tag.ok_or("build needs -t TAG")?,
+    })
+}
+
+fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String> {
     let mut rootfs = None;
+    let mut image = None;
+    let mut user_given = false;
+    let mut cwd_given = false;
     let mut hostname = "loopbox".to_string();
     let mut net = Net::None;
     let mut env = Vec::new();
@@ -348,6 +461,15 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
             .ok_or_else(|| format!("{flag} needs a value"))?;
         match flag {
             "--rootfs" => rootfs = Some(PathBuf::from(value)),
+            "--image" => {
+                let digest = value.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                });
+                if !digest {
+                    check_name(value)?;
+                }
+                image = Some(value.clone());
+            }
             "--hostname" => {
                 check_hostname(value)?;
                 hostname = value.clone();
@@ -368,6 +490,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
                     return Err(format!("--cwd must be an absolute path, not {value:?}"));
                 }
                 cwd = value.clone();
+                cwd_given = true;
             }
             "--name" => {
                 check_name(value)?;
@@ -376,7 +499,10 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
             "--memory" => limits.memory_bytes = Some(parse_size("--memory", value, 1 << 20)?),
             "--log-max" => log_max = parse_size("--log-max", value, 4 << 10)?,
             "--cpus" => limits.milli_cpus = Some(parse_cpus(value)?),
-            "--user" => (security.uid, security.gid) = parse_user(value)?,
+            "--user" => {
+                (security.uid, security.gid) = parse_user(value)?;
+                user_given = true;
+            }
             "--cap-add" => {
                 let cap = parse_cap(value)?;
                 if !security.caps.contains(&cap) {
@@ -410,19 +536,28 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
     }
 
     let argv: Vec<String> = args[i..].to_vec();
-    if argv.is_empty() {
+    match (&rootfs, &image) {
+        (Some(_), Some(_)) => return Err("give --rootfs or --image, not both".into()),
+        (None, None) => return Err("--rootfs DIR or --image IMAGE is required".into()),
+        _ => {}
+    }
+    // An image may bring its own ENTRYPOINT; a plain rootfs cannot.
+    if argv.is_empty() && image.is_none() {
         return Err("missing COMMAND".into());
     }
     if argv.iter().any(|a| a.contains('\0')) {
         return Err("COMMAND and its arguments cannot contain a NUL byte".into());
     }
-    let rootfs = rootfs.ok_or("--rootfs is required")?;
     Ok(RunSpec {
         rootfs,
+        image,
+        store: store.to_path_buf(),
         hostname,
         net,
         env,
         cwd,
+        user_given,
+        cwd_given,
         name,
         limits,
         security,
@@ -433,7 +568,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
 
 /// A container name doubles as a cgroup directory name, so it must be a
 /// single, harmless path component: no `/`, no `..`, no leading dot.
-fn check_name(name: &str) -> Result<(), String> {
+pub fn check_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= 63
         && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -543,7 +678,10 @@ mod tests {
     #[test]
     fn defaults() {
         let spec = run(&["run", "--rootfs", "/r", "sh", "-c", "echo hi"]).unwrap();
-        assert_eq!(spec.rootfs, PathBuf::from("/r"));
+        assert_eq!(spec.rootfs, Some(PathBuf::from("/r")));
+        assert_eq!(spec.image, None);
+        assert_eq!(spec.store, PathBuf::from(DEFAULT_STORE));
+        assert!(!spec.user_given && !spec.cwd_given);
         assert_eq!(spec.hostname, "loopbox");
         assert_eq!(spec.net, Net::None);
         assert_eq!(spec.cwd, "/");
@@ -604,6 +742,10 @@ mod tests {
             &["run", "--rootfs", "/r", "--hostname", "has space", "sh"],
             &["run", "--rootfs", "/r", "--bogus", "1", "sh"],
             &["run", "--rootfs", "/r", "sh", "a\0b"],
+            &["run", "sh"],
+            &["run", "--rootfs", "/r", "--image", "img", "sh"],
+            &["run", "--image", "../img", "sh"],
+            &["run", "--image", "sha256:abc", "sh"],
             &["frobnicate"],
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
@@ -869,6 +1011,69 @@ mod tests {
                 "1k",
                 "sh",
             ],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn images_and_global_options() {
+        let spec = run(&["run", "--image", "web", "--user", "7", "--cwd", "/srv"]).unwrap();
+        assert_eq!(spec.image.as_deref(), Some("web"));
+        assert_eq!(spec.rootfs, None);
+        assert!(spec.argv.is_empty(), "the image's ENTRYPOINT will be used");
+        assert!(spec.user_given && spec.cwd_given);
+        let digest = format!("sha256:{}", "0".repeat(64));
+        assert!(run(&["run", "--image", &digest]).is_ok());
+
+        match parse(&args(&[
+            "--store", "/s", "--root", "/r", "run", "--image", "x",
+        ]))
+        .unwrap()
+        {
+            Command::Run(spec) => assert_eq!(spec.store, PathBuf::from("/s")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&args(&["--store", "/s", "build", "-t", "web", "ctx"])).unwrap(),
+            Command::Images {
+                store: PathBuf::from("/s"),
+                action: ImageAction::Build {
+                    boxfile: PathBuf::from("ctx/Boxfile"),
+                    context: PathBuf::from("ctx"),
+                    tag: "web".into()
+                }
+            }
+        );
+        assert_eq!(
+            parse(&args(&["build", "-f", "B", "-t", "web"])).unwrap(),
+            Command::Images {
+                store: PathBuf::from(DEFAULT_STORE),
+                action: ImageAction::Build {
+                    boxfile: PathBuf::from("B"),
+                    context: PathBuf::from("."),
+                    tag: "web".into()
+                }
+            }
+        );
+        assert_eq!(
+            parse(&args(&["import", "-t", "base", "/x.tar"])).unwrap(),
+            Command::Images {
+                store: PathBuf::from(DEFAULT_STORE),
+                action: ImageAction::Import {
+                    file: PathBuf::from("/x.tar"),
+                    tag: "base".into()
+                }
+            }
+        );
+        for bad in [
+            &["build"][..],
+            &["build", "-t", "../x"],
+            &["build", "-t", "x", "a", "b"],
+            &["build", "-t", "x", "--squash"],
+            &["import", "base.tar"],
+            &["images", "x"],
+            &["--store", "rel", "images"],
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
         }

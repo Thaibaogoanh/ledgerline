@@ -1,20 +1,25 @@
 //! loopbox: a container runtime written from the syscalls up.
 //! See docs/loopbox/ for how each piece works and why.
 
+mod boxfile;
 #[cfg(target_os = "linux")]
 mod cgroup;
 mod cli;
 #[cfg(target_os = "linux")]
 mod container;
 #[cfg(target_os = "linux")]
+mod image;
+#[cfg(target_os = "linux")]
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
 mod seccomp;
+mod sha256;
 mod state;
 #[cfg(target_os = "linux")]
 mod sys;
+mod tar;
 
 use std::process::ExitCode;
 
@@ -39,7 +44,19 @@ fn main() -> ExitCode {
         cli::Command::Run(spec) => ExitCode::from(run(&spec) as u8),
         cli::Command::Probe => ExitCode::from(probe() as u8),
         cli::Command::Manage { root, action } => ExitCode::from(manage(&root, action) as u8),
+        cli::Command::Images { store, action } => ExitCode::from(images(&store, action) as u8),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn images(store: &std::path::Path, action: cli::ImageAction) -> i32 {
+    image::run(store, action)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn images(_store: &std::path::Path, _action: cli::ImageAction) -> i32 {
+    eprintln!("loopbox: the image store needs Linux; this build only parses arguments");
+    125
 }
 
 #[cfg(target_os = "linux")]

@@ -23,6 +23,7 @@
 
 use crate::cgroup::Cgroup;
 use crate::cli::{Net, RunSpec, Security};
+use crate::image::{Images, Overlay};
 use crate::seccomp;
 use crate::sys::{self, Fd, Fork, Pid};
 use std::ffi::CString;
@@ -94,17 +95,46 @@ pub fn run(spec: &RunSpec) -> i32 {
 }
 
 fn start(spec: &RunSpec) -> io::Result<i32> {
-    let rootfs = check_rootfs(spec)?;
+    require_root()?;
     let name = spec
         .name
         .clone()
         .unwrap_or_else(|| format!("box-{}", std::process::id()));
-    let cgroup = Cgroup::create(&name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
-    let result = launch(spec, &rootfs, &cgroup);
+    // An image gets a private writable layer; for `run` it lives in the
+    // store and goes when the container does.
+    let scratch = match &spec.image {
+        None => None,
+        Some(_) => {
+            let dir = Images::open(&spec.store)?.run_dir().join(&name);
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+                .create(&dir)
+                .map_err(|e| annotate(e, &dir.display().to_string()))?;
+            Some(dir)
+        }
+    };
+    let result = start_prepared(spec, &name, scratch.as_deref());
+    if let Some(dir) = &scratch {
+        // The overlay was mounted in the container's mount namespace only,
+        // which died with it: the host sees plain directories here.
+        if let Err(err) = crate::lifecycle::remove_tree_safely(dir) {
+            eprintln!(
+                "loopbox: warning: could not remove {}: {err}",
+                dir.display()
+            );
+        }
+    }
+    result
+}
+
+fn start_prepared(spec: &RunSpec, name: &str, scratch: Option<&Path>) -> io::Result<i32> {
+    let prepared = prepare(spec, scratch.unwrap_or(Path::new("/nonexistent")))?;
+    let spec = &prepared.spec;
+    let cgroup = Cgroup::create(name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
+    let result = launch(spec, &prepared.rootfs, prepared.overlay.as_ref(), &cgroup);
     // Only the supervisor gets here: init and the workload never return.
     let oom_kills = cgroup.oom_kills();
     if oom_kills > 0 {
-        eprintln!("loopbox: {}", oom_message(&name, spec));
+        eprintln!("loopbox: {}", oom_message(name, spec));
     }
     if let Err(err) = cgroup.destroy() {
         eprintln!("loopbox: warning: could not remove cgroup: {err}");
@@ -119,16 +149,82 @@ pub fn oom_message(name: &str, spec: &RunSpec) -> String {
     )
 }
 
-/// Checks that we can run containers at all and resolves the rootfs.
-pub fn check_rootfs(spec: &RunSpec) -> io::Result<PathBuf> {
-    if !sys::is_root() {
-        return Err(io::Error::new(
+fn require_root() -> io::Result<()> {
+    if sys::is_root() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "must run as root: creating namespaces and mounts needs CAP_SYS_ADMIN",
-        ));
+        ))
     }
-    let rootfs = fs::canonicalize(&spec.rootfs)
-        .map_err(|e| annotate(e, &format!("rootfs {}", spec.rootfs.display())))?;
+}
+
+/// What a container will actually run: the spec with the image's
+/// settings filled in, and where its root comes from.
+pub struct Prepared {
+    pub spec: RunSpec,
+    pub rootfs: PathBuf,
+    pub overlay: Option<Overlay>,
+}
+
+/// Resolves the rootfs, or the image (verifying every digest, unpacking
+/// layers on first use, and creating the overlay dirs in `scratch`).
+/// The image's ENV comes first, so --env overrides it; its USER, WORKDIR
+/// and ENTRYPOINT apply unless --user, --cwd or COMMAND were given.
+pub fn prepare(spec: &RunSpec, scratch: &Path) -> io::Result<Prepared> {
+    require_root()?;
+    let mut effective = spec.clone();
+    let Some(image) = &spec.image else {
+        let rootfs = check_rootfs(spec.rootfs.as_deref().expect("parse_run: rootfs or image"))?;
+        return Ok(Prepared {
+            spec: effective,
+            rootfs,
+            overlay: None,
+        });
+    };
+    let bad = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let images = Images::open(&spec.store)?;
+    let (_, manifest) = images.resolve(image)?;
+    if effective.argv.is_empty() {
+        effective.argv = manifest.entrypoint.clone();
+        if effective.argv.is_empty() {
+            return Err(bad(format!(
+                "image {image} has no ENTRYPOINT; give a COMMAND"
+            )));
+        }
+    }
+    effective.env = manifest.env.iter().chain(&spec.env).cloned().collect();
+    if !spec.user_given && !manifest.user.is_empty() {
+        (effective.security.uid, effective.security.gid) =
+            crate::cli::parse_user(&manifest.user).map_err(bad)?;
+    }
+    if !spec.cwd_given && !manifest.workdir.is_empty() {
+        effective.cwd = manifest.workdir.clone();
+    }
+    // The manifest was hash-checked, but checked bytes can still be odd:
+    // nothing may reach execve with a NUL in it.
+    let has_nul = effective
+        .argv
+        .iter()
+        .chain(&effective.env)
+        .chain([&effective.cwd])
+        .any(|s| s.contains('\0'));
+    if has_nul {
+        return Err(bad(format!("image {image} has a NUL byte in its settings")));
+    }
+    let overlay = images.overlay(&manifest, scratch)?;
+    Ok(Prepared {
+        spec: effective,
+        rootfs: overlay.merged.clone(),
+        overlay: Some(overlay),
+    })
+}
+
+/// Resolves a plain rootfs directory.
+fn check_rootfs(path: &Path) -> io::Result<PathBuf> {
+    let rootfs =
+        fs::canonicalize(path).map_err(|e| annotate(e, &format!("rootfs {}", path.display())))?;
     if !rootfs.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -146,10 +242,15 @@ pub fn check_rootfs(spec: &RunSpec) -> io::Result<PathBuf> {
 
 /// Foreground `loopbox run`: stdio stays the caller's, setup errors are
 /// printed, and loopbox exits with the container.
-fn launch(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup) -> io::Result<i32> {
+fn launch(
+    spec: &RunSpec,
+    rootfs: &Path,
+    overlay: Option<&Overlay>,
+    cgroup: &Cgroup,
+) -> io::Result<i32> {
     let set = block_forwarded()?;
     let (errors_read, errors_write) = sys::pipe()?;
-    let init_pid = spawn_init(spec, rootfs, cgroup, errors_write, None)?;
+    let init_pid = spawn_init(spec, rootfs, overlay, cgroup, errors_write, None)?;
     // EOF arrives once COMMAND has been exec'd (the pipe is close-on-exec)
     // or setup failed and wrote why.
     let message = sys::read_to_end(&errors_read);
@@ -177,6 +278,7 @@ pub fn block_forwarded() -> io::Result<sys::SigSet> {
 pub fn spawn_init(
     spec: &RunSpec,
     rootfs: &Path,
+    overlay: Option<&Overlay>,
     cgroup: &Cgroup,
     errors_write: Fd,
     exec_fifo: Option<&Fd>,
@@ -189,7 +291,7 @@ pub fn spawn_init(
     sys::unshare_namespaces(sys::CLONE_NEWPID).map_err(|e| annotate(e, "unshare"))?;
 
     match sys::fork_process().map_err(|e| annotate(e, "fork"))? {
-        Fork::Child => init(spec, rootfs, cgroup, errors_write, exec_fifo),
+        Fork::Child => init(spec, rootfs, overlay, cgroup, errors_write, exec_fifo),
         Fork::Parent(init_pid) => Ok(init_pid),
     }
 }
@@ -210,7 +312,14 @@ pub fn supervise(init_pid: Pid, set: &sys::SigSet) -> io::Result<i32> {
 }
 
 /// PID 1 inside the container. Never returns.
-fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd, exec_fifo: Option<&Fd>) -> ! {
+fn init(
+    spec: &RunSpec,
+    rootfs: &Path,
+    overlay: Option<&Overlay>,
+    cgroup: &Cgroup,
+    errors: Fd,
+    exec_fifo: Option<&Fd>,
+) -> ! {
     // If the supervisor dies (even by SIGKILL), take the container down
     // with it instead of leaving it running unsupervised. The kernel allows
     // this SIGKILL into PID 1 because it comes from an ancestor namespace.
@@ -235,7 +344,7 @@ fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd, exec_fifo: O
     if let Err(err) = sys::unshare_namespaces(flags) {
         fail(&errors, EXIT_SETUP, &format!("unshare: {err}"));
     }
-    if let Err(err) = setup(spec, rootfs) {
+    if let Err(err) = setup(spec, rootfs, overlay) {
         fail(&errors, EXIT_SETUP, &err.to_string());
     }
     let workload = match sys::fork_process() {
@@ -286,7 +395,7 @@ fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd, exec_fifo: O
 }
 
 /// Builds the container's view of the world, in init's new namespaces.
-fn setup(spec: &RunSpec, rootfs: &Path) -> io::Result<()> {
+fn setup(spec: &RunSpec, rootfs: &Path, overlay: Option<&Overlay>) -> io::Result<()> {
     // Nothing mounted from here on may propagate back to the host.
     sys::mount_fs(
         None,
@@ -296,6 +405,19 @@ fn setup(spec: &RunSpec, rootfs: &Path) -> io::Result<()> {
         None,
     )
     .map_err(|e| annotate(e, "make / private"))?;
+    if let Some(overlay) = overlay {
+        // Mounted here, in the container's own mount namespace: the host
+        // never sees it, and it disappears when the container does.
+        let options = overlay.options()?;
+        sys::mount_fs(
+            Some("overlay"),
+            &overlay.merged,
+            Some("overlay"),
+            0,
+            Some(&options),
+        )
+        .map_err(|e| annotate(e, "mount overlayfs"))?;
+    }
     // pivot_root needs the new root to be a mount point.
     sys::bind_mount(rootfs, rootfs, sys::MS_REC).map_err(|e| annotate(e, "bind rootfs"))?;
 
@@ -598,7 +720,11 @@ mod tests {
 
     fn spec(env: &[&str]) -> RunSpec {
         RunSpec {
-            rootfs: PathBuf::from("/r"),
+            rootfs: Some(PathBuf::from("/r")),
+            image: None,
+            store: PathBuf::from("/s"),
+            user_given: false,
+            cwd_given: false,
             hostname: "h".into(),
             net: Net::None,
             env: env.iter().map(|s| s.to_string()).collect(),

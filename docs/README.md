@@ -42,6 +42,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 32. [loopbox 02 — Giới hạn tài nguyên bằng cgroup v2: memory, CPU, số tiến trình](loopbox/02-cgroups-v2.md)
 33. [loopbox 03 — Siết quyền: capability, no_new_privs, rootfs chỉ đọc, seccomp tự viết](loopbox/03-privileges-seccomp.md)
 34. [loopbox 04 — Vòng đời không cần daemon: create/start qua FIFO, monitor, khóa thay pid, xóa an toàn](loopbox/04-lifecycle.md)
+35. [loopbox 05 — Image: Boxfile, layer địa chỉ theo nội dung, tar chuẩn tắc, overlayfs trong namespace của container](loopbox/05-images.md)
 
 ## Theo thành phần
 
@@ -51,7 +52,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 | loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Event loop (epoll/WSAPoll), group commit, watermark bền, long-poll; cùng bậc Redpanda trên tải bền đơn giản |
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |
-| loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 namespace, `pivot_root`, init PID 1; A2 cgroup v2 (memory, CPU, pids); A3 capability, no_new_privs, seccomp; A6 vòng đời không daemon (create/start/kill/wait/delete/ps/logs); tiếp theo image |
+| loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 namespace, `pivot_root`, init PID 1; A2 cgroup v2 (memory, CPU, pids); A3 capability, no_new_privs, seccomp; A6 vòng đời không daemon (create/start/kill/wait/delete/ps/logs); A4 image (Boxfile, build tái lập, kiểm hash mỗi lần chạy, overlayfs); tiếp theo mạng |
 | Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 6 bài |
 
 ## Quy ước

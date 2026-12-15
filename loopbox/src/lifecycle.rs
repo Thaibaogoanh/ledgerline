@@ -183,7 +183,6 @@ pub fn run(root: &Path, action: crate::cli::Action) -> i32 {
 /// Sets the container up and returns once COMMAND waits for `start`, or
 /// with COMMAND's setup error (and then nothing is left behind).
 fn create(store: &Store, spec: &RunSpec) -> io::Result<i32> {
-    let rootfs = container::check_rootfs(spec)?;
     let name = spec.name.as_deref().expect("parse_run checked --name");
     let dir = store.dir(name);
     fs::DirBuilder::new()
@@ -199,7 +198,9 @@ fn create(store: &Store, spec: &RunSpec) -> io::Result<i32> {
                 annotate(e, &dir.display().to_string())
             }
         })?;
-    let result = create_in(&dir, spec, &rootfs);
+    // An image's overlay dirs (upper, work, merged) live in the
+    // container's directory and go with it.
+    let result = container::prepare(spec, &dir).and_then(|prepared| create_in(&dir, &prepared));
     if !matches!(result, Ok(0)) {
         // Either we failed before forking the monitor, or it has exited
         // (create_in waited for it): nothing runs and nothing is mounted on
@@ -214,7 +215,8 @@ fn create(store: &Store, spec: &RunSpec) -> io::Result<i32> {
     result
 }
 
-fn create_in(dir: &Path, spec: &RunSpec, rootfs: &Path) -> io::Result<i32> {
+fn create_in(dir: &Path, prepared: &container::Prepared) -> io::Result<i32> {
+    let spec = &prepared.spec;
     write_state(
         dir,
         &State {
@@ -244,7 +246,7 @@ fn create_in(dir: &Path, spec: &RunSpec, rootfs: &Path) -> io::Result<i32> {
     let monitor_pid = match sys::fork_process()? {
         Fork::Child => {
             drop(errors_read);
-            let code = match monitor(dir, spec, rootfs, errors_write) {
+            let code = match monitor(dir, prepared, errors_write) {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("loopbox: monitor: {err}");
@@ -292,7 +294,8 @@ fn create_in(dir: &Path, spec: &RunSpec, rootfs: &Path) -> io::Result<i32> {
 
 /// The monitor: owns the cgroup, is init's parent, pumps the log, and
 /// records how the container ended.
-fn monitor(dir: &Path, spec: &RunSpec, rootfs: &Path, errors: Fd) -> io::Result<i32> {
+fn monitor(dir: &Path, prepared: &container::Prepared, errors: Fd) -> io::Result<i32> {
+    let spec = &prepared.spec;
     sys::new_session()?;
     sys::change_dir(Path::new("/"))?;
     // stdio: nothing to read; stdout and stderr into the log pipe, which
@@ -336,7 +339,14 @@ fn monitor(dir: &Path, spec: &RunSpec, rootfs: &Path, errors: Fd) -> io::Result<
     };
     let cgroup_id = cgroup.id()?;
     let set = container::block_forwarded()?;
-    let init_pid = match container::spawn_init(spec, rootfs, &cgroup, errors, Some(&fifo)) {
+    let init_pid = match container::spawn_init(
+        spec,
+        &prepared.rootfs,
+        prepared.overlay.as_ref(),
+        &cgroup,
+        errors,
+        Some(&fifo),
+    ) {
         Ok(pid) => pid,
         Err(err) => {
             let _ = cgroup.destroy();
@@ -625,7 +635,7 @@ fn refuse_mounts_below(dir: &Path) -> io::Result<()> {
 ///
 /// std's remove_dir_all does not follow symlinks either (CVE-2022-21658
 /// fixed a race in it), but it crosses mount points, hence this walk.
-fn remove_tree_safely(dir: &Path) -> io::Result<()> {
+pub fn remove_tree_safely(dir: &Path) -> io::Result<()> {
     refuse_mounts_below(dir)?;
     let device = fs::symlink_metadata(dir)?.dev();
     remove_tree(dir, device)

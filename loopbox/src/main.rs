@@ -7,9 +7,12 @@ mod cli;
 #[cfg(target_os = "linux")]
 mod container;
 #[cfg(target_os = "linux")]
+mod lifecycle;
+#[cfg(target_os = "linux")]
 mod probe;
 #[cfg(target_os = "linux")]
 mod seccomp;
+mod state;
 #[cfg(target_os = "linux")]
 mod sys;
 
@@ -35,7 +38,19 @@ fn main() -> ExitCode {
         }
         cli::Command::Run(spec) => ExitCode::from(run(&spec) as u8),
         cli::Command::Probe => ExitCode::from(probe() as u8),
+        cli::Command::Manage { root, action } => ExitCode::from(manage(&root, action) as u8),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn manage(root: &std::path::Path, action: cli::Action) -> i32 {
+    lifecycle::run(root, action)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn manage(_root: &std::path::Path, _action: cli::Action) -> i32 {
+    eprintln!("loopbox: containers need Linux; this build only parses arguments");
+    125
 }
 
 #[cfg(target_os = "linux")]

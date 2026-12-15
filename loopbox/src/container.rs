@@ -35,6 +35,10 @@ pub const EXIT_SETUP: i32 = 125;
 pub const EXIT_CANNOT_EXEC: i32 = 126;
 pub const EXIT_NOT_FOUND: i32 = 127;
 
+/// Sent on the error pipe by a detached workload that is set up and now
+/// waits for `loopbox start`. An error message never starts with it.
+pub const READY: u8 = 0x06; // ASCII ACK
+
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 const FORWARDED: [i32; 7] = [
@@ -90,6 +94,33 @@ pub fn run(spec: &RunSpec) -> i32 {
 }
 
 fn start(spec: &RunSpec) -> io::Result<i32> {
+    let rootfs = check_rootfs(spec)?;
+    let name = spec
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("box-{}", std::process::id()));
+    let cgroup = Cgroup::create(&name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
+    let result = launch(spec, &rootfs, &cgroup);
+    // Only the supervisor gets here: init and the workload never return.
+    let oom_kills = cgroup.oom_kills();
+    if oom_kills > 0 {
+        eprintln!("loopbox: {}", oom_message(&name, spec));
+    }
+    if let Err(err) = cgroup.destroy() {
+        eprintln!("loopbox: warning: could not remove cgroup: {err}");
+    }
+    result
+}
+
+pub fn oom_message(name: &str, spec: &RunSpec) -> String {
+    format!(
+        "container {name} was killed: out of memory (memory.max = {} bytes)",
+        spec.limits.memory_bytes.unwrap_or(0)
+    )
+}
+
+/// Checks that we can run containers at all and resolves the rootfs.
+pub fn check_rootfs(spec: &RunSpec) -> io::Result<PathBuf> {
     if !sys::is_root() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -110,36 +141,46 @@ fn start(spec: &RunSpec) -> io::Result<i32> {
             "rootfs cannot be the host's /",
         ));
     }
-
-    let name = spec
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("box-{}", std::process::id()));
-    let cgroup = Cgroup::create(&name, &spec.limits).map_err(|e| annotate(e, "cgroup"))?;
-    let result = launch(spec, &rootfs, &cgroup);
-    // Only the supervisor gets here: init and the workload never return.
-    let oom_kills = cgroup.oom_kills();
-    if oom_kills > 0 {
-        eprintln!(
-            "loopbox: container {name} was killed: out of memory (memory.max = {} bytes)",
-            spec.limits.memory_bytes.unwrap_or(0)
-        );
-    }
-    if let Err(err) = cgroup.destroy() {
-        eprintln!("loopbox: warning: could not remove cgroup: {err}");
-    }
-    result
+    Ok(rootfs)
 }
 
+/// Foreground `loopbox run`: stdio stays the caller's, setup errors are
+/// printed, and loopbox exits with the container.
 fn launch(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup) -> io::Result<i32> {
+    let set = block_forwarded()?;
+    let (errors_read, errors_write) = sys::pipe()?;
+    let init_pid = spawn_init(spec, rootfs, cgroup, errors_write, None)?;
+    // EOF arrives once COMMAND has been exec'd (the pipe is close-on-exec)
+    // or setup failed and wrote why.
+    let message = sys::read_to_end(&errors_read);
+    if !message.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&message));
+    }
+    supervise(init_pid, &set)
+}
+
+/// Blocks the signals a supervisor forwards (and SIGCHLD) and returns the
+/// set to wait on. Blocked before fork, so no signal can slip through
+/// before init is ready to take it; init inherits the mask, the workload
+/// clears it.
+pub fn block_forwarded() -> io::Result<sys::SigSet> {
     let mut signals: Vec<i32> = FORWARDED.to_vec();
     signals.push(sys::SIGCHLD);
     let set = sys::signal_set(&signals);
-    // Blocked before fork, so no signal can slip through before init is
-    // ready to take it; init inherits the mask, the workload clears it.
     sys::block_signals(&set)?;
+    Ok(set)
+}
 
-    let (errors_read, errors_write) = sys::pipe()?;
+/// Forks init, PID 1 of a new PID namespace, and returns its pid (as the
+/// host sees it). Setup errors arrive on `errors`. With `exec_fifo`, the
+/// workload stops right before execve until `loopbox start` opens the FIFO.
+pub fn spawn_init(
+    spec: &RunSpec,
+    rootfs: &Path,
+    cgroup: &Cgroup,
+    errors_write: Fd,
+    exec_fifo: Option<&Fd>,
+) -> io::Result<Pid> {
     // Only the PID namespace is unshared here: it applies to the next child
     // (which becomes its PID 1), never to the caller. Every other namespace
     // would apply to the supervisor itself, and init's pivot_root would
@@ -148,25 +189,13 @@ fn launch(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup) -> io::Result<i32> {
     sys::unshare_namespaces(sys::CLONE_NEWPID).map_err(|e| annotate(e, "unshare"))?;
 
     match sys::fork_process().map_err(|e| annotate(e, "fork"))? {
-        Fork::Child => {
-            drop(errors_read);
-            init(spec, rootfs, cgroup, errors_write)
-        }
-        Fork::Parent(init_pid) => {
-            drop(errors_write);
-            // EOF arrives once COMMAND has been exec'd (the pipe is
-            // close-on-exec) or setup failed and wrote why.
-            let message = sys::read_to_end(&errors_read);
-            if !message.is_empty() {
-                eprintln!("loopbox: {}", String::from_utf8_lossy(&message).trim_end());
-            }
-            supervise(init_pid, &set)
-        }
+        Fork::Child => init(spec, rootfs, cgroup, errors_write, exec_fifo),
+        Fork::Parent(init_pid) => Ok(init_pid),
     }
 }
 
 /// The host-side process: forward signals to init, return its exit status.
-fn supervise(init_pid: Pid, set: &sys::SigSet) -> io::Result<i32> {
+pub fn supervise(init_pid: Pid, set: &sys::SigSet) -> io::Result<i32> {
     loop {
         let (sig, code) = sys::wait_signal(set)?;
         if sig == sys::SIGCHLD {
@@ -181,7 +210,7 @@ fn supervise(init_pid: Pid, set: &sys::SigSet) -> io::Result<i32> {
 }
 
 /// PID 1 inside the container. Never returns.
-fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd) -> ! {
+fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd, exec_fifo: Option<&Fd>) -> ! {
     // If the supervisor dies (even by SIGKILL), take the container down
     // with it instead of leaving it running unsupervised. The kernel allows
     // this SIGKILL into PID 1 because it comes from an ancestor namespace.
@@ -210,7 +239,7 @@ fn init(spec: &RunSpec, rootfs: &Path, cgroup: &Cgroup, errors: Fd) -> ! {
         fail(&errors, EXIT_SETUP, &err.to_string());
     }
     let workload = match sys::fork_process() {
-        Ok(Fork::Child) => workload(spec, &errors),
+        Ok(Fork::Child) => workload(spec, errors, exec_fifo),
         Ok(Fork::Parent(pid)) => pid,
         Err(err) => fail(&errors, EXIT_SETUP, &format!("fork: {err}")),
     };
@@ -456,7 +485,8 @@ fn enter_root(rootfs: &Path) -> io::Result<()> {
 }
 
 /// The workload: becomes COMMAND. Never returns.
-fn workload(spec: &RunSpec, errors: &Fd) -> ! {
+fn workload(spec: &RunSpec, errors: Fd, exec_fifo: Option<&Fd>) -> ! {
+    let errors = &errors;
     if let Err(err) = sys::reset_signals() {
         fail(errors, EXIT_SETUP, &format!("reset signals: {err}"));
     }
@@ -483,6 +513,9 @@ fn workload(spec: &RunSpec, errors: &Fd) -> ! {
     let to_c = |s: &String| CString::new(s.as_bytes()).expect("validated: no NUL");
     let argv: Vec<CString> = spec.argv.iter().map(to_c).collect();
     let envp: Vec<CString> = env.iter().map(to_c).collect();
+    if let Some(fifo) = exec_fifo {
+        wait_for_start(errors, fifo);
+    }
     // Last, right before exec: the filter then guards COMMAND only, not
     // loopbox's own setup.
     if spec.security.seccomp {
@@ -499,6 +532,26 @@ fn workload(spec: &RunSpec, errors: &Fd) -> ! {
         _ => EXIT_CANNOT_EXEC,
     };
     fail(errors, code, &format!("exec {program}: {err}"))
+}
+
+/// `loopbox create`: everything that can fail has been checked (mounts,
+/// user, cwd, COMMAND found), so tell `create` it worked, then block until
+/// `loopbox start` opens the FIFO for reading. This is how runc splits
+/// create from start. The FIFO was reached through an O_PATH descriptor
+/// taken on the host before pivot_root; it is mode 0622, so a workload that
+/// already runs as another user can still open it for writing, while the
+/// 0700 state directory keeps everyone else from reaching it by name.
+fn wait_for_start(errors: &Fd, fifo: &Fd) {
+    sys::write_all(errors, &[READY]);
+    match sys::reopen(fifo, sys::O_WRONLY) {
+        Ok(writer) => sys::write_all(&writer, b"0"),
+        Err(err) => fail(errors, EXIT_SETUP, &format!("open exec fifo: {err}")),
+    }
+    // `create` has returned and nobody reads the pipe any more: later
+    // errors (seccomp, execve) go to stderr, which is the container's log.
+    if let Err(err) = sys::duplicate_raw(2, errors.raw(), true) {
+        fail(errors, EXIT_SETUP, &format!("redirect errors: {err}"));
+    }
 }
 
 /// A clean environment, not the host's: defaults, then --env in order.
@@ -531,11 +584,11 @@ fn find_program(program: &str, path_var: &str) -> Option<CString> {
 
 /// Reports a setup error to the supervisor and exits with `code`.
 fn fail(errors: &Fd, code: i32, message: &str) -> ! {
-    sys::write_all(errors, message.as_bytes());
+    sys::write_all(errors, format!("loopbox: {message}\n").as_bytes());
     sys::exit_now(code)
 }
 
-fn annotate(err: io::Error, what: &str) -> io::Error {
+pub fn annotate(err: io::Error, what: &str) -> io::Error {
     io::Error::new(err.kind(), format!("{what}: {err}"))
 }
 
@@ -553,6 +606,7 @@ mod tests {
             name: None,
             limits: Default::default(),
             security: Default::default(),
+            log_max: crate::cli::DEFAULT_LOG_MAX,
             argv: vec!["sh".into()],
         }
     }

@@ -35,6 +35,40 @@ impl Cgroup {
         create_in(Path::new(ROOT), name, limits)
     }
 
+    /// The existing cgroup of container `name`, if its directory still has
+    /// inode number `id`: a cgroup made later under the same name belongs
+    /// to someone else and has a different number.
+    pub fn existing(name: &str, id: u64) -> Option<Cgroup> {
+        let path = Path::new(ROOT).join(PARENT).join(name);
+        let cgroup = Cgroup { path };
+        (cgroup.id().ok() == Some(id)).then_some(cgroup)
+    }
+
+    /// The cgroup's inode number (also the kernel's cgroup id).
+    pub fn id(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(&self.path)
+            .map(|m| m.ino())
+            .map_err(|e| annotate(e, &self.path))
+    }
+
+    /// SIGKILLs every process in the cgroup at once, without waiting.
+    pub fn kill_all(&self) -> io::Result<()> {
+        let kill = self.path.join("cgroup.kill");
+        if kill.exists() {
+            // Linux ≥ 5.14: the kernel kills them all, including processes
+            // forked while it runs, so nothing escapes by forking.
+            write(&kill, "1")
+        } else {
+            for pid in fs::read_to_string(self.path.join("cgroup.procs"))?.lines() {
+                if let Ok(pid) = pid.trim().parse::<i32>() {
+                    let _ = crate::sys::send_signal(pid, crate::sys::SIGKILL);
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// Moves the calling process into this cgroup. Called by init itself
     /// before it forks anything, so no process of the container can ever
     /// run outside its limits (writing "0" means "the writer").
@@ -60,22 +94,12 @@ impl Cgroup {
     /// only kernel files, and rmdir fails (EBUSY) rather than touch a cgroup
     /// that still has processes.
     pub fn destroy(&self) -> io::Result<()> {
-        let kill = self.path.join("cgroup.kill");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if !self.populated()? {
                 break;
             }
-            if kill.exists() {
-                // Linux ≥ 5.14: SIGKILL every process in the cgroup at once.
-                write(&kill, "1")?;
-            } else {
-                for pid in fs::read_to_string(self.path.join("cgroup.procs"))?.lines() {
-                    if let Ok(pid) = pid.trim().parse::<i32>() {
-                        let _ = crate::sys::send_signal(pid, crate::sys::SIGKILL);
-                    }
-                }
-            }
+            self.kill_all()?;
             if Instant::now() > deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,

@@ -54,7 +54,21 @@ const SIG_DFL: usize = 0;
 const WNOHANG: c_int = 1;
 const PR_SET_PDEATHSIG: c_int = 1;
 const O_RDONLY: c_int = 0;
+pub const O_WRONLY: c_int = 1;
+const O_RDWR: c_int = 2;
+const O_NONBLOCK: c_int = 0o4000;
 const O_CLOEXEC: c_int = 0o2_000_000;
+const O_PATH: c_int = 0o10_000_000;
+const POLLIN: i16 = 1;
+const POLLHUP: i16 = 0x10;
+// flock(2)
+pub const LOCK_SH: c_int = 1;
+pub const LOCK_EX: c_int = 2;
+pub const LOCK_NB: c_int = 4;
+// Same number on x86_64 and aarch64: syscalls added after 4.20 share one
+// table across architectures.
+const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
+const SYS_PIDFD_OPEN: c_long = 434;
 const AF_INET: c_int = 2;
 const SOCK_DGRAM: c_int = 2;
 const SOCK_CLOEXEC: c_int = 0o2_000_000;
@@ -142,6 +156,18 @@ extern "C" {
     fn setresgid(rgid: u32, egid: u32, sgid: u32) -> c_int;
     fn setgroups(size: usize, list: *const u32) -> c_int;
     fn statvfs(path: *const c_char, buf: *mut [u64; 16]) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+    fn mkfifo(path: *const c_char, mode: u32) -> c_int;
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: c_int) -> c_int;
+    fn setsid() -> Pid;
+    fn dup3(old: c_int, new: c_int, flags: c_int) -> c_int;
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
 }
 
 fn check(ret: c_int) -> io::Result<c_int> {
@@ -285,6 +311,12 @@ pub fn change_dir(path: &Path) -> io::Result<()> {
 
 /// A file descriptor closed on drop.
 pub struct Fd(c_int);
+
+impl Fd {
+    pub fn raw(&self) -> c_int {
+        self.0
+    }
+}
 
 impl Drop for Fd {
     fn drop(&mut self) {
@@ -616,4 +648,134 @@ pub fn mount_flags(path: &Path) -> io::Result<c_ulong> {
     // SAFETY: buf is larger than struct statvfs.
     check(unsafe { statvfs(path.as_ptr(), &mut buf) })?;
     Ok((buf[9] as c_ulong) & (MS_NOSUID | MS_NODEV | MS_NOEXEC))
+}
+
+/// Blocking waitpid for one child; returns its raw status.
+pub fn wait_for(pid: Pid) -> io::Result<c_int> {
+    let mut status: c_int = 0;
+    loop {
+        // SAFETY: status is a valid out-pointer.
+        if unsafe { waitpid(pid, &mut status, 0) } != -1 {
+            return Ok(status);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// flock(2) on any descriptor (std's `File::lock` needs Rust 1.89).
+/// Retries on EINTR; with LOCK_NB a held lock is `ErrorKind::WouldBlock`.
+pub fn lock(fd: c_int, operation: c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: plain syscall with integer arguments.
+        if unsafe { flock(fd, operation) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+pub fn make_fifo(path: &Path, mode: u32) -> io::Result<()> {
+    let path = cpath(path)?;
+    // SAFETY: live NUL-terminated string.
+    check(unsafe { mkfifo(path.as_ptr(), mode) }).map(drop)
+}
+
+/// An O_PATH descriptor: names a file without opening it for I/O, so
+/// opening a FIFO this way does not block. It survives pivot_root, and the
+/// file can be opened for real later through /proc/self/fd/N.
+pub fn open_path(path: &Path) -> io::Result<Fd> {
+    let path = cpath(path)?;
+    // SAFETY: live NUL-terminated string.
+    check(unsafe { open(path.as_ptr(), O_PATH | O_CLOEXEC) }).map(Fd)
+}
+
+/// Reopens an O_PATH descriptor through procfs with real access `flags`.
+pub fn reopen(fd: &Fd, flags: c_int) -> io::Result<Fd> {
+    let path = CString::new(format!("/proc/self/fd/{}", fd.0)).expect("no NUL");
+    // SAFETY: live NUL-terminated string.
+    check(unsafe { open(path.as_ptr(), flags | O_CLOEXEC) }).map(Fd)
+}
+
+/// Opens a FIFO for reading without waiting for a writer.
+pub fn open_fifo_reader(path: &Path) -> io::Result<Fd> {
+    let path = cpath(path)?;
+    // SAFETY: live NUL-terminated string.
+    check(unsafe { open(path.as_ptr(), O_RDONLY | O_NONBLOCK | O_CLOEXEC) }).map(Fd)
+}
+
+/// /dev/null for reading and writing.
+pub fn open_null() -> io::Result<Fd> {
+    // SAFETY: literal NUL-terminated string.
+    check(unsafe { open(c"/dev/null".as_ptr(), O_RDWR | O_CLOEXEC) }).map(Fd)
+}
+
+/// Waits up to `timeout_ms` until `fd` is readable or hung up.
+/// Returns false on timeout.
+pub fn wait_readable(fd: &Fd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = PollFd {
+        fd: fd.0,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: pfd is one valid pollfd.
+    let n = check(unsafe { poll(&mut pfd, 1, timeout_ms) })?;
+    Ok(n > 0 && pfd.revents & (POLLIN | POLLHUP) != 0)
+}
+
+/// One read(2): `Ok(0)` is end of file.
+pub fn read_some(fd: &Fd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: buf is a live buffer of the given length.
+        let n = unsafe { read(fd.0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Starts a new session: no controlling terminal, so a hangup or Ctrl-C
+/// at the terminal that ran `loopbox create` never reaches the container.
+pub fn new_session() -> io::Result<()> {
+    // SAFETY: plain syscall.
+    check(unsafe { setsid() }).map(drop)
+}
+
+/// Makes descriptor `new` a copy of `old`. With `cloexec` false the copy
+/// survives execve, which is how stdio is handed to COMMAND.
+pub fn duplicate_onto(old: &Fd, new: c_int, cloexec: bool) -> io::Result<()> {
+    duplicate_raw(old.0, new, cloexec)
+}
+
+pub fn duplicate_raw(old: c_int, new: c_int, cloexec: bool) -> io::Result<()> {
+    let flags = if cloexec { O_CLOEXEC } else { 0 };
+    // SAFETY: plain syscall with integer arguments.
+    check(unsafe { dup3(old, new, flags) }).map(drop)
+}
+
+/// pidfd_open(2): a descriptor for one process, not for a pid number.
+/// If the process exits and the number is reused, signals through the
+/// descriptor fail with ESRCH instead of hitting the newcomer.
+pub fn pidfd_open(pid: Pid) -> io::Result<Fd> {
+    raw_syscall(SYS_PIDFD_OPEN, [pid as c_ulong, 0, 0, 0, 0])
+        .map(|fd| Fd(fd as c_int))
+        .map_err(io::Error::from_raw_os_error)
+}
+
+pub fn pidfd_signal(fd: &Fd, sig: c_int) -> io::Result<()> {
+    raw_syscall(
+        SYS_PIDFD_SEND_SIGNAL,
+        [fd.0 as c_ulong, sig as c_ulong, 0, 0, 0],
+    )
+    .map(drop)
+    .map_err(io::Error::from_raw_os_error)
 }

@@ -4,6 +4,11 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "\
 usage: loopbox run --rootfs DIR [options] [--] COMMAND [ARG]...
+       loopbox [--root DIR] create --name NAME --rootfs DIR [options] [--] COMMAND...
+       loopbox [--root DIR] start|wait|logs|state NAME
+       loopbox [--root DIR] kill NAME [SIGNAL]
+       loopbox [--root DIR] delete [--force] NAME
+       loopbox [--root DIR] ps
 
 Runs COMMAND in a new container: its own PID, mount, UTS and IPC
 namespaces, a private network namespace unless --net host, and DIR as /.
@@ -29,6 +34,22 @@ options:
   --seccomp MODE      default: refuse mount, unshare, setns, module and
                       clock syscalls and more (see docs/loopbox/03);
                       unconfined: no filter
+  --log-max SIZE      create only: rotate the log at SIZE (default 1m);
+                      one rotated file is kept, so at most 2 x SIZE on disk
+
+lifecycle (no daemon: state lives in --root, default /run/loopbox):
+  create              set the container up in the background; COMMAND
+                      waits, not yet executed
+  start NAME          let COMMAND run
+  kill NAME [SIGNAL]  TERM (default), INT, HUP, QUIT, USR1, USR2, WINCH
+                      go to COMMAND; KILL kills every process at once
+  wait NAME           block until it stops; exit with its status
+  logs NAME           print its stdout and stderr (merged)
+  state NAME          print its state as key=value lines
+  delete [--force] NAME
+                      remove a stopped container (--force: kill it first);
+                      refuses while anything is mounted below its directory
+  ps                  list containers
 
   loopbox probe       print this process's privileges and try a few
                       syscalls (run it inside a container to inspect it)
@@ -167,24 +188,132 @@ pub struct RunSpec {
     pub name: Option<String>,
     pub limits: Limits,
     pub security: Security,
+    /// `create` only: log size before rotation.
+    pub log_max: u64,
     pub argv: Vec<String>,
+}
+
+/// Where lifecycle state lives unless --root says otherwise. /run is a
+/// tmpfs: after a reboot no container can still be running, and neither
+/// does any state claim one is.
+pub const DEFAULT_ROOT: &str = "/run/loopbox";
+pub const DEFAULT_LOG_MAX: u64 = 1 << 20;
+
+/// Signals `loopbox kill` accepts. init forwards the first seven; SIGKILL
+/// cannot be caught, so it goes to the whole cgroup instead. Anything else
+/// sent to a PID 1 with the default action is dropped by the kernel.
+pub const SIGNALS: [(&str, i32); 8] = [
+    ("HUP", 1),
+    ("INT", 2),
+    ("QUIT", 3),
+    ("KILL", 9),
+    ("USR1", 10),
+    ("USR2", 12),
+    ("TERM", 15),
+    ("WINCH", 28),
+];
+
+pub fn parse_signal(value: &str) -> Result<i32, String> {
+    let upper = value.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
+    SIGNALS
+        .iter()
+        .find(|(name, number)| *name == bare || number.to_string() == bare)
+        .map(|&(_, number)| number)
+        .ok_or_else(|| format!("unsupported signal {value:?}"))
+}
+
+/// Commands on containers kept in a state directory.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Create(Box<RunSpec>),
+    Start(String),
+    Kill { name: String, signal: i32 },
+    Wait(String),
+    Delete { name: String, force: bool },
+    Ps,
+    Logs(String),
+    State(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Run(Box<RunSpec>),
+    Manage { root: PathBuf, action: Action },
     Help,
     Version,
     Probe,
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
-    match args.first().map(String::as_str) {
-        None | Some("-h" | "--help" | "help") => Ok(Command::Help),
-        Some("-V" | "--version") => Ok(Command::Version),
-        Some("run") => parse_run(&args[1..]).map(|spec| Command::Run(Box::new(spec))),
-        Some("probe") => Ok(Command::Probe),
-        Some(other) => Err(format!("unknown command {other:?}")),
+    let mut args = args;
+    let mut root = PathBuf::from(DEFAULT_ROOT);
+    if args.first().map(String::as_str) == Some("--root") {
+        let dir = args.get(1).ok_or("--root needs a value")?;
+        if !dir.starts_with('/') || dir.contains('\0') || dir == "/" {
+            return Err(format!("--root must be an absolute directory, not {dir:?}"));
+        }
+        root = PathBuf::from(dir);
+        args = &args[2..];
+    }
+    let rest = args.get(1..).unwrap_or(&[]);
+    let action = match args.first().map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => return Ok(Command::Help),
+        Some("-V" | "--version") => return Ok(Command::Version),
+        Some("run") => return parse_run(rest).map(|spec| Command::Run(Box::new(spec))),
+        Some("probe") => return Ok(Command::Probe),
+        Some("create") => {
+            let spec = parse_run(rest)?;
+            if spec.name.is_none() {
+                return Err("create needs --name".into());
+            }
+            Action::Create(Box::new(spec))
+        }
+        Some("start") => Action::Start(one_name("start", rest)?),
+        Some("wait") => Action::Wait(one_name("wait", rest)?),
+        Some("logs") => Action::Logs(one_name("logs", rest)?),
+        Some("state") => Action::State(one_name("state", rest)?),
+        Some("kill") => match rest {
+            [name] => {
+                check_name(name)?;
+                Action::Kill {
+                    name: name.clone(),
+                    signal: 15,
+                }
+            }
+            [name, signal] => {
+                check_name(name)?;
+                Action::Kill {
+                    name: name.clone(),
+                    signal: parse_signal(signal)?,
+                }
+            }
+            _ => return Err("usage: kill NAME [SIGNAL]".into()),
+        },
+        Some("delete") => match rest {
+            [flag, name] if flag == "--force" => Action::Delete {
+                name: one_name("delete", std::slice::from_ref(name))?,
+                force: true,
+            },
+            _ => Action::Delete {
+                name: one_name("delete", rest)?,
+                force: false,
+            },
+        },
+        Some("ps") if rest.is_empty() => Action::Ps,
+        Some("ps") => return Err("ps takes no arguments".into()),
+        Some(other) => return Err(format!("unknown command {other:?}")),
+    };
+    Ok(Command::Manage { root, action })
+}
+
+fn one_name(command: &str, rest: &[String]) -> Result<String, String> {
+    match rest {
+        [name] => {
+            check_name(name)?;
+            Ok(name.clone())
+        }
+        _ => Err(format!("usage: {command} NAME")),
     }
 }
 
@@ -197,6 +326,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
     let mut name = None;
     let mut limits = Limits::default();
     let mut security = Security::default();
+    let mut log_max = DEFAULT_LOG_MAX;
 
     let mut i = 0;
     while i < args.len() {
@@ -243,7 +373,8 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
                 check_name(value)?;
                 name = Some(value.clone());
             }
-            "--memory" => limits.memory_bytes = Some(parse_size(value)?),
+            "--memory" => limits.memory_bytes = Some(parse_size("--memory", value, 1 << 20)?),
+            "--log-max" => log_max = parse_size("--log-max", value, 4 << 10)?,
             "--cpus" => limits.milli_cpus = Some(parse_cpus(value)?),
             "--user" => (security.uid, security.gid) = parse_user(value)?,
             "--cap-add" => {
@@ -295,6 +426,7 @@ fn parse_run(args: &[String]) -> Result<RunSpec, String> {
         name,
         limits,
         security,
+        log_max,
         argv,
     })
 }
@@ -318,8 +450,8 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// `64m` → 67108864. Suffixes k, m, g (powers of 1024), or plain bytes.
-fn parse_size(value: &str) -> Result<u64, String> {
-    let bad = || format!("--memory needs a size like 512k, 64m or 1g, not {value:?}");
+fn parse_size(flag: &str, value: &str, min: u64) -> Result<u64, String> {
+    let bad = || format!("{flag} needs a size like 512k, 64m or 1g, not {value:?}");
     let lower = value.to_ascii_lowercase();
     let (digits, unit) = match lower.as_bytes().last() {
         Some(b'k') => (&lower[..lower.len() - 1], 1u64 << 10),
@@ -332,9 +464,11 @@ fn parse_size(value: &str) -> Result<u64, String> {
     }
     let n: u64 = digits.parse().map_err(|_| bad())?;
     let bytes = n.checked_mul(unit).ok_or_else(bad)?;
-    // Below a megabyte the container cannot even start its init.
-    if bytes < 1 << 20 {
-        return Err(format!("--memory must be at least 1m, not {value:?}"));
+    // Below a megabyte of memory the container cannot even start its init.
+    if bytes < min {
+        return Err(format!(
+            "{flag} must be at least {min} bytes, not {value:?}"
+        ));
     }
     Ok(bytes)
 }
@@ -514,10 +648,10 @@ mod tests {
 
     #[test]
     fn sizes_and_cpus() {
-        assert_eq!(parse_size("1m"), Ok(1 << 20));
-        assert_eq!(parse_size("2G"), Ok(2 << 30));
-        assert_eq!(parse_size("2048k"), Ok(2 << 20));
-        assert_eq!(parse_size("1048576"), Ok(1 << 20));
+        assert_eq!(parse_size("--memory", "1m", 1 << 20), Ok(1 << 20));
+        assert_eq!(parse_size("--memory", "2G", 1 << 20), Ok(2 << 30));
+        assert_eq!(parse_size("--memory", "2048k", 1 << 20), Ok(2 << 20));
+        assert_eq!(parse_size("--memory", "1048576", 1 << 20), Ok(1 << 20));
         for bad in [
             "",
             "m",
@@ -528,7 +662,10 @@ mod tests {
             "1k",
             "99999999999999999999g",
         ] {
-            assert!(parse_size(bad).is_err(), "accepted {bad:?}");
+            assert!(
+                parse_size("--memory", bad, 1 << 20).is_err(),
+                "accepted {bad:?}"
+            );
         }
 
         assert_eq!(parse_cpus("0.5"), Ok(500));
@@ -636,5 +773,104 @@ mod tests {
         assert_eq!(parse(&[]).unwrap(), Command::Help);
         assert_eq!(parse(&args(&["--help"])).unwrap(), Command::Help);
         assert_eq!(parse(&args(&["--version"])).unwrap(), Command::Version);
+    }
+
+    fn manage(list: &[&str]) -> Result<(PathBuf, Action), String> {
+        match parse(&args(list))? {
+            Command::Manage { root, action } => Ok((root, action)),
+            other => panic!("expected a lifecycle command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lifecycle_commands() {
+        let (root, action) = manage(&["ps"]).unwrap();
+        assert_eq!(root, PathBuf::from(DEFAULT_ROOT));
+        assert_eq!(action, Action::Ps);
+        let (root, action) = manage(&["--root", "/tmp/r", "start", "web"]).unwrap();
+        assert_eq!(root, PathBuf::from("/tmp/r"));
+        assert_eq!(action, Action::Start("web".into()));
+        assert_eq!(
+            manage(&["kill", "web"]).unwrap().1,
+            Action::Kill {
+                name: "web".into(),
+                signal: 15
+            }
+        );
+        for (given, number) in [("KILL", 9), ("sigint", 2), ("10", 10), ("WINCH", 28)] {
+            assert_eq!(
+                manage(&["kill", "web", given]).unwrap().1,
+                Action::Kill {
+                    name: "web".into(),
+                    signal: number
+                }
+            );
+        }
+        assert_eq!(
+            manage(&["delete", "--force", "web"]).unwrap().1,
+            Action::Delete {
+                name: "web".into(),
+                force: true
+            }
+        );
+        assert_eq!(
+            manage(&["delete", "web"]).unwrap().1,
+            Action::Delete {
+                name: "web".into(),
+                force: false
+            }
+        );
+        let (_, action) = manage(&[
+            "create",
+            "--name",
+            "w",
+            "--rootfs",
+            "/r",
+            "--log-max",
+            "64k",
+            "sh",
+        ])
+        .unwrap();
+        let Action::Create(spec) = action else {
+            panic!("expected create");
+        };
+        assert_eq!(spec.name.as_deref(), Some("w"));
+        assert_eq!(spec.log_max, 64 << 10);
+        assert_eq!(
+            run(&["run", "--rootfs", "/r", "sh"]).unwrap().log_max,
+            DEFAULT_LOG_MAX
+        );
+    }
+
+    #[test]
+    fn rejects_bad_lifecycle_commands() {
+        for bad in [
+            &["create", "--rootfs", "/r", "sh"][..], // no --name
+            &["start"],
+            &["start", "a", "b"],
+            &["start", "../etc"],
+            &["wait", ".hidden"],
+            &["kill", "web", "STOP"], // PID 1 would never see it
+            &["kill", "web", "SEGV"],
+            &["kill"],
+            &["delete", "--force"],
+            &["delete", "-f", "web"],
+            &["ps", "extra"],
+            &["--root", "relative", "ps"],
+            &["--root", "/", "ps"],
+            &["--root"],
+            &[
+                "create",
+                "--name",
+                "w",
+                "--rootfs",
+                "/r",
+                "--log-max",
+                "1k",
+                "sh",
+            ],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
     }
 }

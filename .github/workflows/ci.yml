@@ -70,6 +70,39 @@ jobs:
           if ip -o link | grep -E 'loopbr0|: lb[0-9a-f]{8}|: lp[0-9a-f]{8}'; then echo "stray bridge or veth on the host"; exit 1; fi
           if sudo ls -A /run/loopbox/net 2>/dev/null | grep .; then echo "stray network leases"; exit 1; fi
 
+  loopkube:
+    # The orchestrator's API server against a real loopdb (and loopdb-tls):
+    # LOOPKUBE_REQUIRE_DB turns a missing database into a failure, so no
+    # test can pass by being skipped.
+    name: loopkube / api server on loopdb
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: loopkube
+    env:
+      LOOPKUBE_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build loopdb
+        working-directory: loopdb
+        run: cargo build --release --bin loopdb-server --bin loopdb-passwd
+      - name: Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: loopkube/go.mod
+          cache: false # standard library only: nothing to cache
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+      - name: Tests (race detector, 10,000-write watch)
+        run: go test -race -count=1 -timeout 20m ./...
+
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and
     # the real PostgreSQL JDBC driver.

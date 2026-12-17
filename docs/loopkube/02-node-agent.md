@@ -96,7 +96,7 @@ Mỗi lần chạy lại, thời gian chờ gấp đôi: 10 s, 20 s, 40 s… t�
 
 Readiness quyết định `status.ready`. B5 chỉ gửi traffic tới pod Ready. Liveness hỏng `failureThreshold` lần liên tiếp thì agent giết container, và từ đó đi đúng đường của một lần thoát (tính restart, có backoff). `initialDelaySeconds` cho ứng dụng thời gian khởi động trước lần probe đầu tiên.
 
-loopbox chưa có lệnh `exec`. Exec probe trên loopbox thật hiện luôn báo hỏng, kèm một dòng log nói rõ lý do. Logic của exec probe đã được test qua runtime giả. `loopbox exec` (vào namespace của container đang chạy và chịu đúng các giới hạn của nó: capability, seccomp, cgroup) là phần tiếp theo, B2b.
+Trên loopbox thật, exec probe gọi `loopbox exec <container> -- <lệnh>` ([loopbox 07](../loopbox/07-exec.md)). Lệnh chạy trong namespace và cgroup của container, chịu đúng uid, capability và seccomp của COMMAND. Hết `timeoutSeconds` thì agent giết `loopbox exec`, và lệnh bên trong chết theo nhờ `PDEATHSIG`. Mã thoát 0 là đạt, khác 0 là hỏng.
 
 ## 6. Bằng chứng
 
@@ -112,6 +112,7 @@ Thêm vào đó:
 - `TestRestartPolicies`: đủ ba chính sách, cộng OOM;
 - `TestStartErrorsBackOffToo`;
 - `TestProbes`: Ready khi port mở; port đóng thì hết Ready, bị giết và chạy lại; exec probe đúng và sai;
+- `TestAgentOnLoopbox` có thêm ba pod dùng exec probe trên loopbox thật: readiness đạt → Ready, readiness hỏng → không Ready, liveness hỏng → bị giết và chạy lại;
 - `TestRunsOnlyPodsBoundToItsNode`: không đụng pod của node khác hay pod chưa gán; xóa pod thì container mất;
 - `TestRegistersAndRenewsItsLease`;
 - `TestPodSpecIsValidated`, `TestUpdateIfGuard`, `TestTokensFile`, `TestServeRequiresTokens` (file chứa token rõ bị từ chối mà không in token ra).

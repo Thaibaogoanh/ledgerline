@@ -172,7 +172,7 @@ pub fn oom_message(name: &str, spec: &RunSpec) -> String {
     )
 }
 
-fn require_root() -> io::Result<()> {
+pub fn require_root() -> io::Result<()> {
     if sys::is_root() {
         Ok(())
     } else {
@@ -748,6 +748,79 @@ fn find_program(program: &str, path_var: &str) -> Option<CString> {
         .map(|dir| PathBuf::from(dir).join(program))
         .filter_map(|p| sys::cpath(&p).ok())
         .find(|p| sys::is_executable(p))
+}
+
+/// What `loopbox exec` needs to run a process like COMMAND: the resolved
+/// user, capabilities, filter, working directory and environment.
+pub fn exec_conf(spec: &RunSpec) -> crate::execconf::ExecConf {
+    crate::execconf::ExecConf {
+        security: spec.security.clone(),
+        cwd: spec.cwd.clone(),
+        env: environment(spec),
+    }
+}
+
+/// `loopbox exec`, in the child that is already in the container's cgroup
+/// and namespaces: becomes `argv` under exactly COMMAND's restrictions, in
+/// the same order `workload` applies them. Never returns; errors go to
+/// stderr with the exit codes `run` uses.
+pub fn exec_child(conf: &crate::execconf::ExecConf, argv: &[String]) -> ! {
+    let die = |code: i32, message: String| -> ! {
+        let _ = io::Write::write_all(
+            &mut io::stderr(),
+            format!("loopbox: {message}\n").as_bytes(),
+        );
+        sys::exit_now(code)
+    };
+    // If `loopbox exec` dies (a probe's timeout kills it), so does this.
+    if let Err(err) = sys::die_with_parent(sys::SIGKILL) {
+        die(EXIT_SETUP, format!("prctl(PR_SET_PDEATHSIG): {err}"));
+    }
+    if let Err(err) = sys::reset_signals() {
+        die(EXIT_SETUP, format!("reset signals: {err}"));
+    }
+    if let Err(err) = drop_privileges(&conf.security) {
+        die(EXIT_SETUP, err.to_string());
+    }
+    if let Err(err) = sys::change_dir(Path::new(&conf.cwd)) {
+        die(EXIT_SETUP, format!("cwd {}: {err}", conf.cwd));
+    }
+    let path_var = conf
+        .env
+        .iter()
+        .find_map(|e| e.strip_prefix("PATH="))
+        .unwrap_or(DEFAULT_PATH);
+    let program = &argv[0];
+    let Some(path) = find_program(program, path_var) else {
+        die(
+            EXIT_NOT_FOUND,
+            format!("{program}: command not found in the container"),
+        );
+    };
+    let to_c = |s: &String| CString::new(s.as_bytes()).expect("validated: no NUL");
+    let args: Vec<CString> = argv.iter().map(to_c).collect();
+    let envp: Vec<CString> = conf.env.iter().map(to_c).collect();
+    if conf.security.seccomp {
+        let installed = seccomp::default_filter()
+            .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))
+            .and_then(|filter| sys::install_seccomp(&filter));
+        if let Err(err) = installed {
+            die(EXIT_SETUP, format!("seccomp: {err}"));
+        }
+    }
+    let err = sys::exec(&path, &args, &envp);
+    let code = match err.raw_os_error() {
+        Some(2) => EXIT_NOT_FOUND,
+        _ => EXIT_CANNOT_EXEC,
+    };
+    die(code, format!("exec {program}: {err}"))
+}
+
+/// `loopbox exec`'s own process, left in the container's namespaces after
+/// forking the child: only waits and forwards signals, so it keeps CAP_KILL
+/// and nothing else, like init.
+pub fn confine_exec_parent() -> io::Result<()> {
+    confine_init()
 }
 
 /// Reports a setup error to the supervisor and exits with `code`.

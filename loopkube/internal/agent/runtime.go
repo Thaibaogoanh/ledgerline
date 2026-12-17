@@ -196,8 +196,34 @@ func (l *Loopbox) Remove(ctx context.Context, id string) error {
 	return nil
 }
 
+// Exec runs `loopbox exec`: the command gets the container's namespaces,
+// cgroup, user, capabilities and seccomp filter. When ctx ends (a probe's
+// timeout), loopbox exec is killed and its child dies with it.
 func (l *Loopbox) Exec(ctx context.Context, id string, cmd []string) (int, error) {
-	return 0, ErrNoExec
+	if err := ownID(id); err != nil {
+		return -1, err
+	}
+	if len(cmd) == 0 {
+		return -1, errors.New("exec: no command")
+	}
+	var global []string
+	if l.Root != "" {
+		global = append(global, "--root", l.Root)
+	}
+	args := append(append(global, "exec", id, "--"), cmd...)
+	c := exec.CommandContext(ctx, l.Binary, args...)
+	err := c.Run() // probe output is not kept
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, nil
+	case ctx.Err() != nil:
+		return -1, ctx.Err()
+	case errors.As(err, &exitErr):
+		return exitErr.ExitCode(), nil
+	default:
+		return -1, err
+	}
 }
 
 func sortedKeys(m map[string]string) []string {

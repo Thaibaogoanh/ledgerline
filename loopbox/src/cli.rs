@@ -10,6 +10,7 @@ usage: loopbox run (--rootfs DIR | --image IMAGE) [options] [--] COMMAND [ARG]..
        loopbox [--store DIR] images
        loopbox [--root DIR] start|wait|logs|state NAME
        loopbox [--root DIR] kill NAME [SIGNAL]
+       loopbox [--root DIR] exec NAME [--] COMMAND [ARG]...
        loopbox [--root DIR] delete [--force] NAME
        loopbox [--root DIR] ps
 
@@ -57,6 +58,10 @@ lifecycle (no daemon: state lives in --root, default /run/loopbox):
   kill NAME [SIGNAL]  TERM (default), INT, HUP, QUIT, USR1, USR2, WINCH
                       go to COMMAND; KILL kills every process at once
   wait NAME           block until it stops; exit with its status
+  exec NAME COMMAND   run COMMAND inside the running container: its
+                      namespaces and cgroup, and the same user,
+                      capabilities, no_new_privs and seccomp filter as
+                      the container's own command; exit with its status
   logs NAME           print its stdout and stderr (merged)
   state NAME          print its state as key=value lines
   delete [--force] NAME
@@ -284,6 +289,7 @@ pub enum Action {
     Ps,
     Logs(String),
     State(String),
+    Exec { name: String, argv: Vec<String> },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -380,6 +386,25 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 force: false,
             },
         },
+        Some("exec") => {
+            let usage = || "usage: exec NAME [--] COMMAND [ARG]...".to_string();
+            let (name, command) = match rest {
+                [name, sep, command @ ..] if sep == "--" => (name, command),
+                [name, command @ ..] => (name, command),
+                [] => return Err(usage()),
+            };
+            check_name(name)?;
+            if command.is_empty() {
+                return Err(usage());
+            }
+            if command.iter().any(|a| a.contains('\0')) {
+                return Err("arguments cannot contain NUL bytes".into());
+            }
+            Action::Exec {
+                name: name.clone(),
+                argv: command.to_vec(),
+            }
+        }
         Some("ps") if rest.is_empty() => Action::Ps,
         Some("ps") => return Err("ps takes no arguments".into()),
         Some(other) => return Err(format!("unknown command {other:?}")),
@@ -1073,6 +1098,27 @@ mod tests {
             run(&["run", "--rootfs", "/r", "sh"]).unwrap().log_max,
             DEFAULT_LOG_MAX
         );
+        // exec: with or without "--"; options after the name belong to
+        // COMMAND, not to loopbox.
+        for list in [
+            &["exec", "web", "--", "sh", "-c", "id"][..],
+            &["exec", "web", "sh", "-c", "id"],
+        ] {
+            assert_eq!(
+                manage(list).unwrap().1,
+                Action::Exec {
+                    name: "web".into(),
+                    argv: args(&["sh", "-c", "id"])
+                }
+            );
+        }
+        assert_eq!(
+            manage(&["exec", "web", "--", "--user", "0"]).unwrap().1,
+            Action::Exec {
+                name: "web".into(),
+                argv: args(&["--user", "0"])
+            }
+        );
     }
 
     #[test]
@@ -1089,6 +1135,11 @@ mod tests {
             &["delete", "--force"],
             &["delete", "-f", "web"],
             &["ps", "extra"],
+            &["exec"],
+            &["exec", "web"],
+            &["exec", "web", "--"],
+            &["exec", "../etc", "sh"],
+            &["exec", "web", "a\0b"],
             &["--root", "relative", "ps"],
             &["--root", "/", "ps"],
             &["--root"],

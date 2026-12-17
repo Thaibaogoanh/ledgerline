@@ -391,5 +391,27 @@ fn create_runs_an_image_and_delete_removes_its_layer() {
     );
     assert_ok(&lb(&["delete", &name]));
     assert!(!dir.exists());
+
+    // exec gets the image's ENV and WORKDIR, and the same defaults as
+    // COMMAND (PATH, HOME, HOSTNAME), not just the --env flags.
+    let long = unique_name("img-exec");
+    assert_ok(&lb(&[
+        "create", "--name", &long, "--image", "app", "--", "sleep", "1000",
+    ]));
+    assert_ok(&lb(&["start", &long]));
+    let out = lb(&[
+        "exec",
+        &long,
+        "--",
+        "sh",
+        "-c",
+        "echo $GREETING $WHO from $(pwd) home=$HOME host=$HOSTNAME path=${PATH:+set}",
+    ]);
+    assert_ok(&lb(&["delete", "--force", &long]));
+    assert_ok(&out);
+    assert_eq!(
+        stdout(&out),
+        "hello world from /srv/app home=/root host=loopbox path=set\n"
+    );
     let _ = fs::remove_dir(Path::new(&root));
 }

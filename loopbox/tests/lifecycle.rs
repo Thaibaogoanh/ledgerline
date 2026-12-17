@@ -6,78 +6,9 @@ mod common;
 use common::*;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-
-/// A throwaway state root. On drop, every container left in it is force
-/// deleted (so a failing test leaks no process or cgroup), then the root
-/// is removed if nothing is mounted inside it.
-struct StateRoot {
-    dir: PathBuf,
-}
-
-impl StateRoot {
-    fn new() -> StateRoot {
-        let dir = std::env::temp_dir().join(format!(
-            "loopbox-state-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        StateRoot { dir }
-    }
-
-    fn lb(&self, args: &[&str]) -> Output {
-        let mut all = vec!["--root", self.dir.to_str().unwrap()];
-        all.extend_from_slice(args);
-        run(&all)
-    }
-
-    fn container(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
-    }
-
-    /// `loopbox state NAME` as a map.
-    fn state(&self, name: &str) -> std::collections::BTreeMap<String, String> {
-        let out = self.lb(&["state", name]);
-        assert_ok(&out);
-        stdout(&out)
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    fn create(&self, name: &str, rootfs: &Rootfs, extra: &[&str], command: &[&str]) {
-        let mut args = vec!["create", "--name", name, "--rootfs", rootfs.path()];
-        args.extend_from_slice(extra);
-        args.push("--");
-        args.extend_from_slice(command);
-        assert_ok(&self.lb(&args));
-    }
-}
-
-impl Drop for StateRoot {
-    fn drop(&mut self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().into_string().unwrap();
-            let _ = self.lb(&["delete", "--force", &name]);
-        }
-        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-        let prefix = self.dir.to_str().unwrap();
-        if mounts
-            .lines()
-            .any(|l| l.split(' ').nth(4).is_some_and(|m| m.starts_with(prefix)))
-        {
-            panic!("{prefix} still has mounts; not deleting it");
-        }
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn code(out: &Output) -> i32 {
     out.status.code().expect("loopbox exited normally")

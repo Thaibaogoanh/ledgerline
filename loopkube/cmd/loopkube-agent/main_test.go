@@ -74,7 +74,7 @@ func busyboxTar(t *testing.T) []byte {
 	add(&tar.Header{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0o755})
 	add(&tar.Header{Name: "bin/busybox", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(data))})
 	tw.Write(data)
-	for _, applet := range []string{"sh", "sleep", "true", "cat"} {
+	for _, applet := range []string{"sh", "sleep", "true", "false", "cat", "test"} {
 		add(&tar.Header{Name: "bin/" + applet, Typeflag: tar.TypeSymlink, Linkname: "busybox", Mode: 0o777})
 	}
 	add(&tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 0o755})
@@ -206,6 +206,14 @@ func TestAgentOnLoopbox(t *testing.T) {
 	sleeper := mk("sleeper", api.PodSpec{Command: []string{"sleep", "1000"},
 		Resources: api.Amounts{MemoryBytes: 64 << 20, MilliCPU: 500, Pids: 32}})
 	crasher := mk("crasher", api.PodSpec{Command: []string{"sh", "-c", "exit 3"}})
+	// Exec probes through loopbox exec: one passes, one fails, and a
+	// liveness probe that fails gets its container restarted.
+	execProbe := func(cmd ...string) *api.Probe {
+		return &api.Probe{Exec: cmd, PeriodSeconds: 1, FailureThreshold: 2}
+	}
+	mk("exec-ready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("sh", "-c", "test -e /bin/busybox")})
+	mk("exec-unready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("false")})
+	mk("exec-dead", api.PodSpec{Command: []string{"sleep", "1000"}, LivenessProbe: execProbe("false")})
 	sleeperID := agent.ContainerID(sleeper.Metadata.UID)
 
 	eventually(t, 30*time.Second, "sleeper running", func() bool {
@@ -232,6 +240,18 @@ func TestAgentOnLoopbox(t *testing.T) {
 	if !sawBackOff {
 		t.Error("crasher never showed CrashLoopBackOff")
 	}
+
+	eventually(t, 30*time.Second, "exec readiness probe passes", func() bool { return status("exec-ready").Ready })
+	eventually(t, 30*time.Second, "exec liveness probe restarts", func() bool { return status("exec-dead").RestartCount >= 1 })
+	if s := status("exec-unready"); s.Ready || s.Phase != api.PodRunning {
+		t.Fatalf("exec-unready: %+v", s)
+	}
+	for _, name := range []string{"exec-ready", "exec-unready", "exec-dead"} {
+		if err := adm.Delete(ctx, pods, "default", name, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, 30*time.Second, "probe pods removed", func() bool { return len(ourContainers(t, lb)) == 2 })
 
 	// kill -9 the agent: the containers do not notice.
 	agentProc.Process.Signal(os.Kill)

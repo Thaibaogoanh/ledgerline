@@ -7,6 +7,7 @@ mod cgroup;
 mod cli;
 #[cfg(target_os = "linux")]
 mod container;
+mod execconf;
 #[cfg(target_os = "linux")]
 mod image;
 mod ipam;

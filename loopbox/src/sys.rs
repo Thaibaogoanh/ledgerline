@@ -119,6 +119,7 @@ pub struct SigInfo {
 
 extern "C" {
     fn unshare(flags: c_int) -> c_int;
+    fn setns(fd: c_int, nstype: c_int) -> c_int;
     fn fork() -> Pid;
     fn waitpid(pid: Pid, status: *mut c_int, options: c_int) -> Pid;
     fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char)
@@ -769,6 +770,14 @@ pub fn pidfd_open(pid: Pid) -> io::Result<Fd> {
     raw_syscall(SYS_PIDFD_OPEN, [pid as c_ulong, 0, 0, 0, 0])
         .map(|fd| Fd(fd as c_int))
         .map_err(io::Error::from_raw_os_error)
+}
+
+/// setns(2) with a pidfd (Linux 5.8): joins the given namespaces of that
+/// process all at once. Through a pidfd, never a pid: the process cannot
+/// be swapped for another one between looking it up and joining.
+pub fn join_namespaces(pidfd: &Fd, flags: c_int) -> io::Result<()> {
+    // SAFETY: plain syscall with integer arguments.
+    check(unsafe { setns(pidfd.0, flags) }).map(drop)
 }
 
 pub fn pidfd_signal(fd: &Fd, sig: c_int) -> io::Result<()> {

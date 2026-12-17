@@ -170,6 +170,7 @@ pub fn run(root: &Path, action: crate::cli::Action) -> i32 {
         Action::Ps => ps(&store).map(|()| 0),
         Action::Logs(name) => logs(&store, &name).map(|()| 0),
         Action::State(name) => show_state(&store, &name).map(|()| 0),
+        Action::Exec { name, argv } => exec(&store, &name, &argv),
     };
     match result {
         Ok(code) => code,
@@ -224,6 +225,11 @@ fn create_in(dir: &Path, prepared: &container::Prepared) -> io::Result<i32> {
             created: now(),
             ..State::default()
         },
+    )?;
+    // For `loopbox exec`: the settings COMMAND runs with, as resolved.
+    write_private(
+        &dir.join("exec.conf"),
+        container::exec_conf(spec).to_text().as_bytes(),
     )?;
     let fifo = dir.join("exec.fifo");
     sys::make_fifo(&fifo, 0o600)?;
@@ -728,6 +734,95 @@ fn logs(store: &Store, name: &str) -> io::Result<()> {
         }
     }
     stdout.flush()
+}
+
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
+
+/// `loopbox exec NAME COMMAND`: a new process in a running container.
+///
+/// 1. The container's init is pinned with a pidfd, then checked to be in
+///    the container's own cgroup. A pidfd keeps naming that one process:
+///    if init has exited and its pid was reused, the check, or the final
+///    liveness check through the pidfd, fails; nothing joins a stranger.
+/// 2. Into the container's cgroup first, so the new process is under the
+///    container's memory, CPU and pids limits from the start, and goes
+///    when the container is killed (`cgroup.kill`).
+/// 3. setns through the pidfd: mount, PID, network, UTS, IPC and cgroup
+///    namespaces at once.
+/// 4. fork (a new PID namespace only applies to children): the child
+///    drops to the container's user, capabilities and seccomp filter, as
+///    COMMAND did, and execs; this process confines itself to CAP_KILL,
+///    forwards signals and returns the child's status.
+fn exec(store: &Store, name: &str, argv: &[String]) -> io::Result<i32> {
+    container::require_root()?;
+    let dir = store.existing(name)?;
+    let (state, effective) = current(&dir)?;
+    if effective.status != Status::Running {
+        return Err(io::Error::other(format!(
+            "container {name} is {}, not running",
+            effective.status.as_str()
+        )));
+    }
+    let (Some(init_pid), Some(cgroup_id)) = (state.init_pid, state.cgroup_id) else {
+        return Err(io::Error::other(format!(
+            "container {name} has no init process recorded"
+        )));
+    };
+    let conf_text = fs::read_to_string(dir.join("exec.conf")).map_err(|e| {
+        annotate(
+            e,
+            "exec.conf (was the container created by an older loopbox?)",
+        )
+    })?;
+    let conf = crate::execconf::ExecConf::from_text(&conf_text).map_err(io::Error::other)?;
+
+    let pidfd =
+        sys::pidfd_open(init_pid).map_err(|e| annotate(e, "pidfd_open of the container's init"))?;
+    let cgroup = Cgroup::existing(name, cgroup_id)
+        .ok_or_else(|| io::Error::other(format!("the cgroup of container {name} is gone")))?;
+    let wanted = format!("0::/loopbox/{name}");
+    let actual = fs::read_to_string(format!("/proc/{init_pid}/cgroup")).unwrap_or_default();
+    if actual.trim_end() != wanted {
+        return Err(io::Error::other(format!(
+            "process {init_pid} is not the init of container {name}"
+        )));
+    }
+    // Still the same process: the pidfd says it has not exited, so the
+    // /proc read above was about it and not about a newcomer.
+    sys::pidfd_signal(&pidfd, 0).map_err(|e| annotate(e, "the container's init"))?;
+
+    let set = container::block_forwarded()?;
+    cgroup
+        .join()
+        .map_err(|e| annotate(e, "join the container's cgroup"))?;
+    // A `--net host` container's network namespace is the host's; joining
+    // the namespace we are already in is a no-op, so no special case.
+    let flags = sys::CLONE_NEWNS
+        | sys::CLONE_NEWPID
+        | sys::CLONE_NEWUTS
+        | sys::CLONE_NEWIPC
+        | sys::CLONE_NEWCGROUP
+        | sys::CLONE_NEWNET;
+    sys::join_namespaces(&pidfd, flags).map_err(|e| annotate(e, "setns"))?;
+    drop(pidfd);
+    match sys::fork_process().map_err(|e| annotate(e, "fork"))? {
+        Fork::Child => container::exec_child(&conf, argv),
+        Fork::Parent(child) => {
+            if let Err(err) = container::confine_exec_parent() {
+                let _ = sys::send_signal(child, sys::SIGKILL);
+                return Err(annotate(err, "drop privileges"));
+            }
+            container::supervise(child, &set)
+        }
+    }
 }
 
 fn show_state(store: &Store, name: &str) -> io::Result<()> {

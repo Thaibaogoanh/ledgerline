@@ -17,6 +17,7 @@
 package apiserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,9 @@ type Server struct {
 	mux   *http.ServeMux
 	// MaxWatch caps timeoutSeconds of a watch (default 60 s).
 	MaxWatch time.Duration
+	// Tokens authenticates requests. Nil means no authentication: every
+	// caller is admin. Only for tests and --insecure-no-auth.
+	Tokens *Tokens
 }
 
 func New(s *store.Store) *Server {
@@ -58,7 +62,28 @@ func New(s *store.Store) *Server {
 	return srv
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	id := Admin
+	if s.Tokens != nil && r.URL.Path != "/healthz" {
+		var ok bool
+		if id, ok = s.Tokens.authenticate(r); !ok {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="loopkube"`)
+			fail(w, http.StatusUnauthorized, "Unauthorized", "a valid bearer token is required")
+			return
+		}
+	}
+	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityKey{}, id)))
+}
+
+// allow checks the caller's rights; on refusal it has answered 403.
+func allow(w http.ResponseWriter, r *http.Request, verb string, res api.Resource, name string) (store.Guard, bool) {
+	guard, err := authorize(identityOf(r.Context()), verb, res, name)
+	if err != nil {
+		failStore(w, err)
+		return nil, false
+	}
+	return guard, true
+}
 
 // resource checks the URL: a known plural, with or without a namespace as
 // its kind requires.
@@ -129,6 +154,7 @@ func failStore(w http.ResponseWriter, err error) {
 		{store.ErrConflict, http.StatusConflict, "Conflict"},
 		{store.ErrGone, http.StatusGone, "Gone"},
 		{store.ErrInvalid, http.StatusUnprocessableEntity, "Invalid"},
+		{store.ErrForbidden, http.StatusForbidden, "Forbidden"},
 		{store.ErrUnavailable, http.StatusServiceUnavailable, "ServiceUnavailable"},
 	} {
 		if errors.Is(err, m.err) {
@@ -150,6 +176,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, ok := allow(w, r, verbList, res, ""); !ok {
+		return
+	}
 	list, err := s.store.List(r.Context(), res, ns)
 	if err != nil {
 		failStore(w, err)
@@ -161,6 +190,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	res, ns, ok := resource(w, r)
 	if !ok {
+		return
+	}
+	if _, ok := allow(w, r, verbGet, res, r.PathValue("name")); !ok {
 		return
 	}
 	obj, err := s.store.Get(r.Context(), res, ns, r.PathValue("name"))
@@ -178,6 +210,9 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var obj api.Object
 	if !decode(w, r, &obj) {
+		return
+	}
+	if _, ok := allow(w, r, verbCreate, res, obj.Metadata.Name); !ok {
 		return
 	}
 	out, err := s.store.Create(r.Context(), res, ns, &obj)
@@ -209,7 +244,15 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, status bool) {
 		fail(w, http.StatusUnprocessableEntity, "Invalid", "metadata.namespace does not match the URL")
 		return
 	}
-	out, err := s.store.Update(r.Context(), res, ns, &obj, status)
+	verb := verbUpdate
+	if status {
+		verb = verbUpdateStatus
+	}
+	guard, ok := allow(w, r, verb, res, name)
+	if !ok {
+		return
+	}
+	out, err := s.store.UpdateIf(r.Context(), res, ns, &obj, status, guard)
 	if err != nil {
 		failStore(w, err)
 		return
@@ -220,6 +263,9 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, status bool) {
 func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 	res, ns, ok := resource(w, r)
 	if !ok {
+		return
+	}
+	if _, ok := allow(w, r, verbDelete, res, r.PathValue("name")); !ok {
 		return
 	}
 	out, err := s.store.Delete(r.Context(), res, ns, r.PathValue("name"), r.URL.Query().Get("resourceVersion"))
@@ -233,6 +279,10 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) bind(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target string `json:"target"`
+	}
+	pods, _ := api.ResourceByPlural("pods")
+	if _, ok := allow(w, r, verbBind, pods, r.PathValue("name")); !ok {
+		return
 	}
 	if !decode(w, r, &body) {
 		return
@@ -249,6 +299,9 @@ func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
 	res, ok := api.ResourceByPlural(r.PathValue("plural"))
 	if !ok {
 		fail(w, http.StatusNotFound, "NotFound", "no such resource "+r.PathValue("plural"))
+		return
+	}
+	if _, ok := allow(w, r, verbWatch, res, ""); !ok {
 		return
 	}
 	q := r.URL.Query()

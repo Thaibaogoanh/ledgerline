@@ -1,0 +1,112 @@
+// loopkube-agent runs on each node: it registers the node, renews its
+// lease, and runs the pods bound to it with loopbox.
+//
+//	loopkube-agent --api http://127.0.0.1:6443 --token-file /etc/loopkube/node-token \
+//	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
+//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110]
+//
+// The token is read from a file (never from the command line). It must
+// belong to the identity node:<--node>: the API server lets it write only
+// that Node and the status of pods bound to it.
+//
+// Needs root, because loopbox does. Killing the agent leaves the
+// containers running; started again, it adopts them.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"loopkube/internal/agent"
+	"loopkube/internal/api"
+	"loopkube/internal/client"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintln(os.Stderr, "loopkube-agent:", err)
+		os.Exit(1)
+	}
+}
+
+func parseSize(s string) (int64, error) {
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult, s = 1<<10, strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "m"):
+		mult, s = 1<<20, strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "g"):
+		mult, s = 1<<30, strings.TrimSuffix(s, "g")
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("bad size %q", s)
+	}
+	return n * mult, nil
+}
+
+func run() error {
+	apiURL := flag.String("api", "http://127.0.0.1:6443", "API server URL")
+	tokenFile := flag.String("token-file", "", "file holding this node's bearer token")
+	node := flag.String("node", "", "node name (the token must be node:<name>)")
+	loopbox := flag.String("loopbox", "loopbox", "loopbox binary")
+	root := flag.String("root", "", "loopbox --root (container state)")
+	storeDir := flag.String("store", "", "loopbox --store (images)")
+	netMode := flag.String("net", "bridge", "loopbox --net for pods: bridge or none")
+	address := flag.String("address", "", "address other nodes reach this node at")
+	cpus := flag.Float64("cpus", 1, "CPU capacity offered to pods, in cores")
+	memory := flag.String("memory", "1g", "memory capacity offered to pods")
+	maxPods := flag.Int64("max-pods", 110, "most pods on this node")
+	heartbeat := flag.Duration("heartbeat", 2*time.Second, "lease renewal period")
+	resync := flag.Duration("resync", time.Second, "longest time between reconciles")
+	backoffBase := flag.Duration("backoff-base", 10*time.Second, "first restart delay")
+	backoffMax := flag.Duration("backoff-max", 5*time.Minute, "longest restart delay")
+	flag.Parse()
+
+	if err := api.ValidName(*node); err != nil {
+		return fmt.Errorf("--node: %v", err)
+	}
+	if *netMode != "bridge" && *netMode != "none" {
+		return fmt.Errorf("--net must be bridge or none")
+	}
+	raw, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return fmt.Errorf("--token-file: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return errors.New("the token file is empty")
+	}
+	mem, err := parseSize(*memory)
+	if err != nil {
+		return fmt.Errorf("--memory: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	a := agent.New(agent.Config{
+		Node:        *node,
+		Client:      client.New(*apiURL, token),
+		Runtime:     &agent.Loopbox{Binary: *loopbox, Root: *root, Store: *storeDir, Net: *netMode},
+		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem},
+		MaxPods:     *maxPods,
+		Address:     *address,
+		Heartbeat:   *heartbeat,
+		Resync:      *resync,
+		BackoffBase: *backoffBase,
+		BackoffMax:  *backoffMax,
+	})
+	log.Printf("agent for node %s, API %s", *node, *apiURL)
+	return a.Run(ctx)
+}

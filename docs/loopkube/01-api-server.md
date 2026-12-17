@@ -176,13 +176,13 @@ Chạy lại 13 mutant đó thì cả 13 bị bắt. Runner kiểm trước rằ
 | compaction | etcd compact theo revision | `--retain` event mới nhất, mốc ở `counter id 2` |
 | optimistic concurrency | `resourceVersion` trong `PUT` | y hệt |
 | status subresource, binding | có | có |
-| xác thực và TLS | client cert, token, RBAC | chưa có, để tới B6 (nghe trên loopback) |
+| xác thực và TLS | client cert, token, RBAC | B1 chưa có; [B2](02-node-agent.md) thêm bearer token và NodeRestriction; TLS và các vai trò còn lại ở B6 |
 
 Đổi lại sự đơn giản: mỗi watch là một vòng truy vấn database, nên không mở rộng tới hàng nghìn watcher như watch cache của Kubernetes. Với vài chục thành phần của một cụm nhỏ thì đủ, và đổi lại ta có một nguồn sự thật duy nhất.
 
 ## 9. Giới hạn
 
-- Chưa có xác thực, chưa có TLS phía client, chưa phân quyền: B6. Hiện tại API server nghe trên `127.0.0.1`.
+- Ở B1 chưa có xác thực. [B2](02-node-agent.md) đã thêm bearer token (danh tính `admin` và `node:<tên>`) cùng NodeRestriction. TLS phía client và các vai trò scheduler, controller để tới B6. Tới lúc đó API server nên nghe trên `127.0.0.1`.
 - Không có `PATCH`, không có label selector khi list, không có field selector. Controller lọc phía client.
 - Không có finalizer, và xóa không lan theo `ownerReferences` (garbage collection). B4 sẽ xóa con một cách tường minh.
 - Một lần ghi là năm round trip tới loopdb. Throughput bị giới hạn bởi writer duy nhất của loopdb, khoảng 750 lần ghi/giây trên máy phát triển. Thế là thừa cho control plane.

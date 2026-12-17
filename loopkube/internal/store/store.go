@@ -43,6 +43,7 @@ var (
 	ErrConflict    = errors.New("conflict")          // 409
 	ErrGone        = errors.New("gone")              // 410
 	ErrInvalid     = errors.New("invalid")           // 422
+	ErrForbidden   = errors.New("forbidden")         // 403
 	ErrUnavailable = errors.New("store unavailable") // 503
 )
 
@@ -138,7 +139,7 @@ func (s *Store) with(ctx context.Context, fn func(*pg.Conn) error) error {
 }
 
 func isStoreError(err error) bool {
-	for _, e := range []error{ErrNotFound, ErrExists, ErrConflict, ErrGone, ErrInvalid, ErrUnavailable} {
+	for _, e := range []error{ErrNotFound, ErrExists, ErrConflict, ErrGone, ErrInvalid, ErrForbidden, ErrUnavailable} {
 		if errors.Is(err, e) {
 			return true
 		}
@@ -304,6 +305,9 @@ func (s *Store) Create(ctx context.Context, res api.Resource, namespace string, 
 	if obj.Metadata.Namespace != "" && obj.Metadata.Namespace != namespace {
 		return nil, fmt.Errorf("%w: the object's namespace does not match the URL", ErrInvalid)
 	}
+	if err := validateSpec(res, obj.Spec); err != nil {
+		return nil, err
+	}
 	out := *obj
 	out.APIVersion, out.Kind = api.APIVersion, res.Kind
 	out.Metadata.Namespace = namespace
@@ -409,6 +413,27 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 	return list, nil
 }
 
+// validateSpec checks the specs of the kinds loopkube itself acts on.
+func validateSpec(res api.Resource, spec json.RawMessage) error {
+	if res.Plural != "pods" {
+		return nil
+	}
+	ps, err := api.Decode[api.PodSpec](spec)
+	if err == nil {
+		err = ps.Validate()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return nil
+}
+
+// Guard decides, inside the write transaction and on the stored object,
+// whether a change may go ahead. Checking before the transaction would
+// leave a gap in which the object could change (time of check, time of
+// use).
+type Guard func(stored *api.Object) error
+
 // Update replaces an object if its resourceVersion is still the one the
 // caller read. With status false it changes spec, labels, annotations,
 // owner references and data, and keeps the stored status; with status
@@ -416,8 +441,18 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 // counts spec changes, so a controller can tell whether its status
 // reflects the latest spec.
 func (s *Store) Update(ctx context.Context, res api.Resource, namespace string, obj *api.Object, status bool) (*api.Object, error) {
+	return s.UpdateIf(ctx, res, namespace, obj, status, nil)
+}
+
+// UpdateIf is Update with a guard run on the stored object first.
+func (s *Store) UpdateIf(ctx context.Context, res api.Resource, namespace string, obj *api.Object, status bool, guard Guard) (*api.Object, error) {
 	if err := checkScope(res, namespace); err != nil {
 		return nil, err
+	}
+	if !status {
+		if err := validateSpec(res, obj.Spec); err != nil {
+			return nil, err
+		}
 	}
 	if obj.Metadata.ResourceVersion == "" {
 		return nil, fmt.Errorf("%w: metadata.resourceVersion is required to update", ErrInvalid)
@@ -428,6 +463,13 @@ func (s *Store) Update(ctx context.Context, res api.Resource, namespace string, 
 		old, err := load(ctx, c, key)
 		if err != nil {
 			return err
+		}
+		// Rights first: a caller without them learns nothing, not even
+		// whether its version is current.
+		if guard != nil {
+			if err := guard(old); err != nil {
+				return err
+			}
 		}
 		if old.Metadata.ResourceVersion != obj.Metadata.ResourceVersion {
 			return fmt.Errorf("%w: %s %q was changed (version %s, not %s); read it again",

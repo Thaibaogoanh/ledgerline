@@ -10,8 +10,10 @@
 // --db-ca the connection to loopdb is TLS (through loopdb-tls), verified
 // against that CA.
 //
-// B1 serves plain HTTP and has no authentication: keep --listen on
-// loopback. TLS and per-component tokens come in B6.
+// Requests carry bearer tokens (--tokens-file holds only their SHA-256).
+// B2 knows two identities, admin and node:<name>; B6 adds TLS and the
+// scheduler and controller identities. Until then keep --listen on
+// loopback: tokens over plain HTTP can be sniffed.
 package main
 
 import (
@@ -149,7 +151,26 @@ func serve(args []string) error {
 	retain := fs.Int64("retain", 100_000, "events kept for watches; a watcher further behind gets 410")
 	compactEvery := fs.Duration("compact-every", time.Minute, "how often old events are compacted")
 	maxConns := fs.Int("max-conns", 8, "loopdb connections at most")
+	tokensFile := fs.String("tokens-file", "", `bearer tokens: lines "<sha256 hex of a token> <admin|node:NAME>"`)
+	noAuth := fs.Bool("insecure-no-auth", false, "serve without authentication: every caller is admin (tests only)")
 	fs.Parse(args)
+	var tokens *apiserver.Tokens
+	switch {
+	case *tokensFile != "" && *noAuth:
+		return errors.New("--tokens-file and --insecure-no-auth exclude each other")
+	case *tokensFile != "":
+		f, err := os.Open(*tokensFile)
+		if err != nil {
+			return err
+		}
+		tokens, err = apiserver.LoadTokens(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	case !*noAuth:
+		return errors.New("--tokens-file is required (or --insecure-no-auth, for tests)")
+	}
 	cfg, err := dbConfig(*db, *user, *pwFile, *ca)
 	if err != nil {
 		return err
@@ -165,6 +186,10 @@ func serve(args []string) error {
 	log.Printf("listening on %s", ln.Addr())
 
 	srv := apiserver.New(st)
+	srv.Tokens = tokens
+	if tokens == nil {
+		log.Printf("WARNING: no authentication (--insecure-no-auth): anyone who reaches %s is admin", ln.Addr())
+	}
 	hs := &http.Server{
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,

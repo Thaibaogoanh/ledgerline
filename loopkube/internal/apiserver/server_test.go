@@ -104,24 +104,24 @@ func TestRoutesAndStatusCodes(t *testing.T) {
 	if created.Kind != "Pod" || created.Metadata.ResourceVersion == "" || created.Metadata.UID == "" {
 		t.Fatalf("created: %+v", created)
 	}
-	f.expect("POST", base, `{"metadata":{"name":"web"}}`, 409)
-	f.expect("POST", base, `{"metadata":{"name":"Not_Valid"}}`, 422)
+	f.expect("POST", base, `{"metadata":{"name":"web"},"spec":{"image":"i"}}`, 409)
+	f.expect("POST", base, `{"metadata":{"name":"Not_Valid"},"spec":{"image":"i"}}`, 422)
 	f.expect("POST", base, `{"metadata":{"name":"x"},"bogus":1}`, 400) // unknown field
 	f.expect("POST", base, `{"metadata":`, 400)
-	f.expect("POST", base, `{"metadata":{"name":"x"}}`+strings.Repeat(" ", 2<<20), 413) // too big
-	f.expect("POST", base, `{"metadata":{"name":"x"}} {}`, 400)                         // two values
+	f.expect("POST", base, `{"metadata":{"name":"x"},"spec":{"image":"i"}}`+strings.Repeat(" ", 2<<20), 413) // too big
+	f.expect("POST", base, `{"metadata":{"name":"x"},"spec":{"image":"i"}} {}`, 400)                         // two values
 
 	// Scope rules.
-	f.expect("POST", "/api/v1/pods", `{"metadata":{"name":"x"}}`, 404)                     // needs a namespace
-	f.expect("GET", "/api/v1/pods/web", "", 404)                                           // ditto
-	f.expect("POST", "/api/v1/namespaces/default/nodes", `{"metadata":{"name":"n"}}`, 404) // not namespaced
-	f.expect("POST", "/api/v1/nodes", `{"metadata":{"name":"node-1"}}`, 201)
+	f.expect("POST", "/api/v1/pods", `{"metadata":{"name":"x"},"spec":{"image":"i"}}`, 404)                     // needs a namespace
+	f.expect("GET", "/api/v1/pods/web", "", 404)                                                                // ditto
+	f.expect("POST", "/api/v1/namespaces/default/nodes", `{"metadata":{"name":"n"},"spec":{"image":"i"}}`, 404) // not namespaced
+	f.expect("POST", "/api/v1/nodes", `{"metadata":{"name":"node-1"},"spec":{"image":"i"}}`, 201)
 	f.expect("GET", "/api/v1/nodes/node-1", "", 200)
 	f.expect("GET", "/api/v1/widgets", "", 404)
 	f.expect("GET", "/api/v1/namespaces/default/widgets/x", "", 404)
 
 	// List: in a namespace and across all.
-	f.expect("POST", "/api/v1/namespaces/other/pods", `{"metadata":{"name":"web"}}`, 201)
+	f.expect("POST", "/api/v1/namespaces/other/pods", `{"metadata":{"name":"web"},"spec":{"image":"i"}}`, 201)
 	var l api.List
 	json.Unmarshal(f.expect("GET", base, "", 200), &l)
 	if len(l.Items) != 1 || l.ResourceVersion == "" {
@@ -235,7 +235,7 @@ func TestConcurrentPutsExactlyOne409(t *testing.T) {
 func TestGoneAfterCompaction(t *testing.T) {
 	f := setup(t, store.Options{Retain: 3})
 	for i := range 10 {
-		f.expect("POST", "/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"p%d"}}`, i), 201)
+		f.expect("POST", "/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"p%d"},"spec":{"image":"i"}}`, i), 201)
 	}
 	if err := f.store.Compact(context.Background()); err != nil {
 		t.Fatal(err)

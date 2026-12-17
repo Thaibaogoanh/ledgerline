@@ -51,12 +51,19 @@ func mustRes(p string) api.Resource {
 	return r
 }
 
+// pod makes a pod object; the spec gets an image unless it has one, since
+// a pod without an image is invalid.
 func pod(name, spec string) *api.Object {
-	o := &api.Object{Metadata: api.Meta{Name: name}}
+	m := map[string]any{}
 	if spec != "" {
-		o.Spec = json.RawMessage(spec)
+		if err := json.Unmarshal([]byte(spec), &m); err != nil {
+			panic(err)
+		}
 	}
-	return o
+	if _, ok := m["image"]; !ok {
+		m["image"] = "busybox"
+	}
+	return &api.Object{Metadata: api.Meta{Name: name}, Spec: api.Encode(m)}
 }
 
 func TestMigrateTwiceIsHarmless(t *testing.T) {
@@ -236,7 +243,7 @@ func TestConcurrentUpdatesExactlyOneWins(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				o := *cur
-				o.Spec = json.RawMessage(fmt.Sprintf(`{"n":%d,"by":%d}`, round, i))
+				o.Spec = json.RawMessage(fmt.Sprintf(`{"image":"i","n":%d,"by":%d}`, round, i))
 				outs[i], results[i] = s.Update(ctx, pods, "default", &o, false)
 			}()
 		}
@@ -339,7 +346,7 @@ func TestWatchSeesEveryChangeExactlyOnce(t *testing.T) {
 					name = fmt.Sprintf("p-%d", i-writers)
 					var cur *api.Object
 					if cur, err = s.Get(ctx, pods, "default", name); err == nil {
-						cur.Spec = json.RawMessage(fmt.Sprintf(`{"i":%d}`, i))
+						cur.Spec = json.RawMessage(fmt.Sprintf(`{"image":"i","i":%d}`, i))
 						o, err = s.Update(ctx, pods, "default", cur, false)
 						typ = "MODIFIED"
 					} else if errors.Is(err, ErrNotFound) {
@@ -620,5 +627,65 @@ func TestWatchCatchesUpAcrossBatches(t *testing.T) {
 	}
 	if answers != 3 {
 		t.Fatalf("%d answers for %d events, want 3 (batches of 500)", answers, n)
+	}
+}
+
+// Pods are the one kind the agent acts on: their spec is checked on
+// create and on update, never on a status update.
+func TestPodSpecIsValidated(t *testing.T) {
+	_, s := setup(t, Options{})
+	ctx := context.Background()
+	for _, spec := range []string{
+		`{}`, `{"image":""}`, `{"image":"i","restartPolicy":"Sometimes"}`,
+		`{"image":"i","livenessProbe":{}}`, `{"image":"i","livenessProbe":{"tcpPort":80,"exec":["true"]}}`,
+		`{"image":"i","livenessProbe":{"tcpPort":70000}}`, `{"image":"i","resources":{"memoryBytes":-1}}`,
+		`{"image":5}`, `[1]`,
+	} {
+		o := &api.Object{Metadata: api.Meta{Name: "p"}, Spec: json.RawMessage(spec)}
+		if _, err := s.Create(ctx, pods, "default", o); !errors.Is(err, ErrInvalid) {
+			t.Errorf("create with spec %s: %v", spec, err)
+		}
+	}
+	good := testdb.Must(s.Create(ctx, pods, "default", pod("p", `{"restartPolicy":"Never","livenessProbe":{"exec":["true"]}}`)))
+	bad := *good
+	bad.Spec = json.RawMessage(`{}`)
+	if _, err := s.Update(ctx, pods, "default", &bad, false); !errors.Is(err, ErrInvalid) {
+		t.Errorf("update to an invalid spec: %v", err)
+	}
+	if _, err := s.Update(ctx, pods, "default", &bad, true); err != nil {
+		t.Errorf("a status update does not look at the spec: %v", err)
+	}
+	// Other kinds are not interpreted.
+	testdb.Must(s.Create(ctx, mustRes("replicasets"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"anything":1}`)}))
+}
+
+// A guard sees the stored object inside the transaction and can refuse.
+func TestUpdateIfGuard(t *testing.T) {
+	_, s := setup(t, Options{})
+	ctx := context.Background()
+	p := testdb.Must(s.Create(ctx, pods, "default", pod("p", `{"nodeName":"a"}`)))
+	onNode := func(node string) Guard {
+		return func(stored *api.Object) error {
+			spec, _ := api.Decode[api.PodSpec](stored.Spec)
+			if spec.NodeName != node {
+				return ErrForbidden
+			}
+			return nil
+		}
+	}
+	upd := *p
+	upd.Status = json.RawMessage(`{"phase":"Running"}`)
+	// The request body claims node b; the stored object says a.
+	upd.Spec = json.RawMessage(`{"image":"busybox","nodeName":"b"}`)
+	if _, err := s.UpdateIf(ctx, pods, "default", &upd, true, onNode("b")); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("guard for node b: %v", err)
+	}
+	if _, err := s.UpdateIf(ctx, pods, "default", &upd, true, onNode("a")); err != nil {
+		t.Fatalf("guard for node a: %v", err)
+	}
+	// A refused update wrote nothing: no version was used up visibly.
+	got := testdb.Must(s.Get(ctx, pods, "default", "p"))
+	if string(got.Status) != `{"phase":"Running"}` {
+		t.Fatalf("status: %s", got.Status)
 	}
 }

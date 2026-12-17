@@ -119,7 +119,7 @@ func post(t *testing.T, url, body string) int {
 }
 
 func serveArgs(db *testdb.DB, extra ...string) []string {
-	return append([]string{"serve", "--listen", "127.0.0.1:0", "--db", db.Addr, "--db-user", kube.Name, "--db-password-file", "-"}, extra...)
+	return append([]string{"serve", "--insecure-no-auth", "--listen", "127.0.0.1:0", "--db", db.Addr, "--db-user", kube.Name, "--db-password-file", "-"}, extra...)
 }
 
 func migrateDB(t *testing.T, bin string, db *testdb.DB, extra ...string) {
@@ -159,14 +159,14 @@ func TestKill9ResumesWithoutLoss(t *testing.T) {
 	}
 
 	for i := range 100 {
-		if code := post(t, url+"/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"a-%d"}}`, i)); code != 201 {
+		if code := post(t, url+"/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"a-%d"},"spec":{"image":"i"}}`, i)); code != 201 {
 			t.Fatalf("create: %d", code)
 		}
 	}
 	watchOnce(url) // sees up to 100 (a batch holds 500)
 
 	for i := range 50 {
-		post(t, url+"/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"b-%d"}}`, i))
+		post(t, url+"/api/v1/namespaces/default/pods", fmt.Sprintf(`{"metadata":{"name":"b-%d"},"spec":{"image":"i"}}`, i))
 	}
 	server.Process.Kill() // TerminateProcess on Windows, SIGKILL elsewhere
 	server.Wait()
@@ -176,7 +176,7 @@ func TestKill9ResumesWithoutLoss(t *testing.T) {
 	defer other.Close()
 	pods, _ := api.ResourceByPlural("pods")
 	for i := range 50 {
-		if _, err := other.Create(context.Background(), pods, "default", &api.Object{Metadata: api.Meta{Name: fmt.Sprintf("c-%d", i)}}); err != nil {
+		if _, err := other.Create(context.Background(), pods, "default", &api.Object{Metadata: api.Meta{Name: fmt.Sprintf("c-%d", i)}, Spec: json.RawMessage(`{"image":"i"}`)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -212,7 +212,7 @@ func TestGoneThenRelistConverges(t *testing.T) {
 	get(t, url+coll, &l)
 	stale := l.ResourceVersion
 	for i := range 30 {
-		post(t, url+coll, fmt.Sprintf(`{"metadata":{"name":"p-%d"}}`, i))
+		post(t, url+coll, fmt.Sprintf(`{"metadata":{"name":"p-%d"},"spec":{"image":"i"}}`, i))
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for get(t, url+"/api/v1/watch/pods?resourceVersion="+stale+"&timeoutSeconds=0", nil) != 410 {
@@ -230,7 +230,7 @@ func TestGoneThenRelistConverges(t *testing.T) {
 	}
 	since := l.ResourceVersion
 	for i := range 3 {
-		post(t, url+coll, fmt.Sprintf(`{"metadata":{"name":"q-%d"}}`, i))
+		post(t, url+coll, fmt.Sprintf(`{"metadata":{"name":"q-%d"},"spec":{"image":"i"}}`, i))
 	}
 	req, _ := http.NewRequest("DELETE", url+coll+"/p-0", nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -275,8 +275,24 @@ func TestPasswordNeverOnTheCommandLine(t *testing.T) {
 	}
 	empty := filepath.Join(t.TempDir(), "pw")
 	os.WriteFile(empty, nil, 0o600)
-	out, err = exec.Command(bin, "serve", "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", empty).CombinedOutput()
+	out, err = exec.Command(bin, "serve", "--insecure-no-auth", "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", empty).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "empty") {
 		t.Fatalf("empty password file: %v %s", err, out)
+	}
+}
+
+// Authentication is not optional by accident: without a tokens file the
+// server refuses to start unless told, in so many words, to run open.
+func TestServeRequiresTokens(t *testing.T) {
+	bin := build(t)
+	out, err := exec.Command(bin, "serve", "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", "-").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "--tokens-file is required") {
+		t.Fatalf("serve without tokens: %v %s", err, out)
+	}
+	clear := filepath.Join(t.TempDir(), "tokens")
+	os.WriteFile(clear, []byte("my-secret-token admin\n"), 0o600)
+	out, err = exec.Command(bin, "serve", "--tokens-file", clear, "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", "-").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "64 hex digits") || strings.Contains(string(out), "my-secret-token") {
+		t.Fatalf("a token in clear must be refused without echoing it: %v %s", err, out)
 	}
 }

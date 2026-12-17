@@ -103,6 +103,50 @@ jobs:
       - name: Tests (race detector, 10,000-write watch)
         run: go test -race -count=1 -timeout 20m ./...
 
+  loopkube-node:
+    # The node agent against the real loopbox: containers, cgroups, kill -9
+    # of the agent. Root, so only on this throwaway runner VM. Pods use
+    # --net none: the runner's network is not changed.
+    name: loopkube / node agent on loopbox (root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Static busybox for the test image
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static
+      - name: Build loopbox and loopdb
+        run: |
+          (cd loopbox && cargo build --release --locked)
+          (cd loopdb && cargo build --release --bin loopdb-server --bin loopdb-passwd)
+      - name: Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: loopkube/go.mod
+          cache: false
+      - name: Build the agent and its test (as the runner user)
+        working-directory: loopkube
+        run: |
+          go build -o "$RUNNER_TEMP/loopkube-agent" ./cmd/loopkube-agent
+          go test -c -o "$RUNNER_TEMP/agenttest" ./cmd/loopkube-agent
+      - name: Agent on loopbox (as root)
+        working-directory: loopkube/cmd/loopkube-agent
+        run: |
+          sudo env LOOPDB_SERVER="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-server" \
+            LOOPKUBE_LOOPBOX="$GITHUB_WORKSPACE/loopbox/target/release/loopbox" \
+            LOOPKUBE_AGENT_BIN="$RUNNER_TEMP/loopkube-agent" \
+            LOOPKUBE_REQUIRE_DB=1 LOOPKUBE_REQUIRE_LOOPBOX=1 \
+            "$RUNNER_TEMP/agenttest" -test.v -test.count=1 -test.timeout 10m
+      - name: No stray containers, cgroups, processes or state left behind
+        run: |
+          if ls -d /sys/fs/cgroup/loopbox/lk-* 2>/dev/null; then echo "stray cgroup"; exit 1; fi
+          if pgrep -fa '^sleep 1000$|loopkube-agent'; then echo "stray process"; exit 1; fi
+          if ls -d /tmp/loopkube-agent-* 2>/dev/null; then echo "stray state root or image store"; exit 1; fi
+          if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
+
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and
     # the real PostgreSQL JDBC driver.

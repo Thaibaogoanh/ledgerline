@@ -52,6 +52,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 42. [loopkube 04 — Controller: ReplicaSet, StatefulSet ghim node theo volume, node lifecycle, vì sao pod có dữ liệu không bị dời đi](loopkube/04-controllers.md)
 43. [loopkube 05 — Service và Secret: endpoints theo readiness, proxy trên node, `/etc/hosts` ghi tại chỗ, secret chỉ trên tmpfs và chỉ node có pod dùng mới đọc được](loopkube/05-services-secrets.md)
 44. [loopkube 06 — Bảo mật control plane: CA riêng của cụm, TLS 1.3, handshake và token nằm ở đâu, token 256 bit chỉ lưu hash, client không gửi token qua HTTP ra mạng, `loopctl`](loopkube/06-control-plane-security.md)
+45. [ops 01 — Ledgerline chạy trên loopkube: image từ `scratch`, JRE jlink, sidecar TLS trong một container, manifest theo bước, secret không qua argv hay env](ops/01-ledgerline-on-loopkube.md)
 
 ## Theo thành phần
 

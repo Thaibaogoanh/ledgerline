@@ -23,6 +23,13 @@ const Prefix = "lk-"
 // must not inherit the old container.
 func ContainerID(podUID string) string { return Prefix + podUID }
 
+// Mount is a pod volume on this node: Host is mounted at Path.
+type Mount struct {
+	Host     string
+	Path     string
+	ReadOnly bool
+}
+
 type Container struct {
 	ID         string
 	Running    bool // false: created but not started, or stopped
@@ -38,8 +45,9 @@ type Container struct {
 type Runtime interface {
 	// List returns loopkube's containers on this node.
 	List(ctx context.Context) ([]Container, error)
-	// Start creates and starts the container for a pod.
-	Start(ctx context.Context, id string, spec *api.PodSpec) error
+	// Start creates and starts the container for a pod, with the pod's
+	// volumes already resolved to host directories.
+	Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error
 	// Remove kills the container if it runs, then deletes it. Removing a
 	// container that does not exist is not an error.
 	Remove(ctx context.Context, id string) error
@@ -147,10 +155,22 @@ func (l *Loopbox) state(ctx context.Context, id string) (Container, error) {
 	return c, nil
 }
 
-func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec) error {
+func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error {
 	if err := ownID(id); err != nil {
 		return err
 	}
+	if _, err := l.run(ctx, l.createArgs(id, spec, mounts)...); err != nil {
+		return err
+	}
+	if _, err := l.run(ctx, "start", id); err != nil {
+		l.Remove(context.WithoutCancel(ctx), id)
+		return err
+	}
+	return nil
+}
+
+// createArgs is the `loopbox create` command line for a pod.
+func (l *Loopbox) createArgs(id string, spec *api.PodSpec, mounts []Mount) []string {
 	net := l.Net
 	if net == "" {
 		net = "bridge"
@@ -171,16 +191,15 @@ func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec) error
 	for _, k := range sortedKeys(spec.Env) {
 		args = append(args, "--env", k+"="+spec.Env[k])
 	}
+	for _, m := range mounts {
+		v := m.Host + ":" + m.Path
+		if m.ReadOnly {
+			v += ":ro"
+		}
+		args = append(args, "--volume", v)
+	}
 	args = append(args, "--")
-	args = append(args, spec.Command...)
-	if _, err := l.run(ctx, args...); err != nil {
-		return err
-	}
-	if _, err := l.run(ctx, "start", id); err != nil {
-		l.Remove(context.WithoutCancel(ctx), id)
-		return err
-	}
-	return nil
+	return append(args, spec.Command...)
 }
 
 func (l *Loopbox) Remove(ctx context.Context, id string) error {

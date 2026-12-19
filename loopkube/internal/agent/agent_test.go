@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,7 +36,9 @@ type fakeRuntime struct {
 	starts     map[string][]time.Time // by container id
 	removes    map[string]int
 	execs      map[string]int
+	mounts     map[string][]Mount // by container id, at its last start
 	failStart  bool
+	failRemove bool
 }
 
 type fakeContainer struct {
@@ -44,7 +48,7 @@ type fakeContainer struct {
 }
 
 func newFake() *fakeRuntime {
-	return &fakeRuntime{containers: map[string]*fakeContainer{}, starts: map[string][]time.Time{}, removes: map[string]int{}, execs: map[string]int{}}
+	return &fakeRuntime{containers: map[string]*fakeContainer{}, starts: map[string][]time.Time{}, removes: map[string]int{}, execs: map[string]int{}, mounts: map[string][]Mount{}}
 }
 
 func (f *fakeRuntime) List(ctx context.Context) ([]Container, error) {
@@ -68,7 +72,7 @@ func (f *fakeRuntime) List(ctx context.Context) ([]Container, error) {
 	return out, nil
 }
 
-func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec) error {
+func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failStart {
@@ -81,12 +85,16 @@ func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec) e
 	now := time.Now()
 	f.containers[id] = &fakeContainer{Container{ID: id, Running: true, IP: "127.0.0.1", StartedAt: now.Truncate(time.Second)}, spec.Command, now}
 	f.starts[id] = append(f.starts[id], time.Now())
+	f.mounts[id] = mounts
 	return nil
 }
 
 func (f *fakeRuntime) Remove(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRemove {
+		return fmt.Errorf("remove %s: device busy", id)
+	}
 	if _, ok := f.containers[id]; ok {
 		f.removes[id]++
 	}
@@ -618,5 +626,90 @@ func TestProbesWaitForTheInitialDelay(t *testing.T) {
 	eventually(t, 10*time.Second, "ready", func() bool { return c.status("slow").Ready })
 	if waited := time.Since(began); waited < time.Second {
 		t.Fatalf("ready %v after running: the initial delay of 1.5 s was not respected", waited)
+	}
+}
+
+// Pod volumes are directories under VolumeRoot, made on first use and
+// kept when the pod goes.
+func TestPodVolumes(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	root := t.TempDir()
+	c.startAgent("node-a", rt, func(cfg *Config) { cfg.VolumeRoot = root })
+	p := c.pod("db", "node-a", `{"volumes":[{"name":"db-data","mountPath":"/data"},{"name":"conf","mountPath":"/etc/db","readOnly":true}]}`)
+	id := ContainerID(p.Metadata.UID)
+	eventually(t, 5*time.Second, "db started", func() bool { return rt.has(id) })
+	rt.mu.Lock()
+	got := rt.mounts[id]
+	rt.mu.Unlock()
+	want := []Mount{
+		{Host: filepath.Join(root, "default", "db-data"), Path: "/data"},
+		{Host: filepath.Join(root, "default", "conf"), Path: "/etc/db", ReadOnly: true},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("mounts %v, want %v", got, want)
+	}
+	for _, m := range want {
+		if fi, err := os.Stat(m.Host); err != nil || !fi.IsDir() {
+			t.Fatalf("%s: %v", m.Host, err)
+		}
+	}
+	os.WriteFile(filepath.Join(want[0].Host, "data"), []byte("kept"), 0o600)
+	if err := c.admin.Delete(context.Background(), podsRes, "default", "db", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "container removed", func() bool { return !rt.has(id) })
+	if b, err := os.ReadFile(filepath.Join(want[0].Host, "data")); err != nil || string(b) != "kept" {
+		t.Fatalf("the volume's data went with the pod: %q %v", b, err)
+	}
+}
+
+// While a container of a deleted pod cannot be removed, no pod with
+// volumes starts: it could be the replacement writing to the same data.
+// Pods without volumes are not held back.
+func TestVolumesWaitForOrphansToGo(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	c.startAgent("node-a", rt, func(cfg *Config) { cfg.VolumeRoot = t.TempDir() })
+	old := c.pod("old", "node-a", `{"volumes":[{"name":"data","mountPath":"/data"}]}`)
+	eventually(t, 5*time.Second, "old started", func() bool { return rt.has(ContainerID(old.Metadata.UID)) })
+	rt.mu.Lock()
+	rt.failRemove = true
+	rt.mu.Unlock()
+	if err := c.admin.Delete(context.Background(), podsRes, "default", "old", ""); err != nil {
+		t.Fatal(err)
+	}
+	next := c.pod("next", "node-a", `{"volumes":[{"name":"data","mountPath":"/data"}]}`)
+	plain := c.pod("plain", "node-a", "")
+	eventually(t, 5*time.Second, "plain started", func() bool { return rt.has(ContainerID(plain.Metadata.UID)) })
+	time.Sleep(300 * time.Millisecond)
+	if rt.has(ContainerID(next.Metadata.UID)) {
+		t.Fatal("a pod with volumes started while an orphan was still there")
+	}
+	rt.mu.Lock()
+	rt.failRemove = false
+	rt.mu.Unlock()
+	eventually(t, 5*time.Second, "next started after the orphan went", func() bool {
+		return rt.has(ContainerID(next.Metadata.UID)) && !rt.has(ContainerID(old.Metadata.UID))
+	})
+}
+
+// The API server already refuses bad names; the agent, which is root and
+// builds host paths from them, checks again rather than trust it.
+func TestVolumeNamesAreCheckedOnTheNode(t *testing.T) {
+	root := t.TempDir()
+	a := &Agent{cfg: Config{VolumeRoot: root}}
+	for _, bad := range []struct{ ns, name string }{
+		{"default", "../escape"}, {"default", "a/b"}, {"..", "data"}, {"default", ""}, {"default", "UP"},
+	} {
+		if _, err := a.volumes(bad.ns, []api.PodVolume{{Name: bad.name, MountPath: "/data"}}); err == nil {
+			t.Errorf("volume %q in %q accepted", bad.name, bad.ns)
+		}
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("bad names made directories: %v", entries)
+	}
+	if _, err := a.volumes("default", []api.PodVolume{{Name: "data", MountPath: "/data"}}); err != nil {
+		t.Fatal(err)
 	}
 }

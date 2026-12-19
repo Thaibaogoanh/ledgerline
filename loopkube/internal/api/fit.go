@@ -33,7 +33,11 @@ func Fit(node *Object, bound []*Object, pod *PodSpec) (Usage, error) {
 		return Usage{}, misfit(ReasonCordoned, "node %s is cordoned", node.Metadata.Name)
 	}
 	for _, k := range sortedKeys(pod.NodeSelector) {
-		if v, ok := node.Metadata.Labels[k]; !ok || v != pod.NodeSelector[k] {
+		v, ok := node.Metadata.Labels[k]
+		if k == NodeNameKey {
+			v, ok = node.Metadata.Name, true
+		}
+		if !ok || v != pod.NodeSelector[k] {
 			return Usage{}, misfit(ReasonSelector, "node %s does not have label %s=%s", node.Metadata.Name, k, pod.NodeSelector[k])
 		}
 	}

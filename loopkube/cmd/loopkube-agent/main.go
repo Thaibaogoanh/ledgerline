@@ -3,7 +3,8 @@
 //
 //	loopkube-agent --api http://127.0.0.1:6443 --token-file /etc/loopkube/node-token \
 //	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
-//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]...
+//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]... \
+//	    [--volume-root /var/lib/loopkube/volumes]
 //
 // The token is read from a file (never from the command line). It must
 // belong to the identity node:<--node>: the API server lets it write only
@@ -89,6 +90,7 @@ func run() error {
 	resync := flag.Duration("resync", time.Second, "longest time between reconciles")
 	backoffBase := flag.Duration("backoff-base", 10*time.Second, "first restart delay")
 	backoffMax := flag.Duration("backoff-max", 5*time.Minute, "longest restart delay")
+	volumeRoot := flag.String("volume-root", "/var/lib/loopkube/volumes", "where pod volumes live: DIR/<namespace>/<volume>")
 	labels := labelFlag{}
 	flag.Var(labels, "label", "KEY=VALUE label of the Node, for nodeSelector (repeatable)")
 	flag.Parse()
@@ -121,6 +123,7 @@ func run() error {
 		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem},
 		MaxPods:     *maxPods,
 		Labels:      labels,
+		VolumeRoot:  *volumeRoot,
 		Address:     *address,
 		Heartbeat:   *heartbeat,
 		Resync:      *resync,

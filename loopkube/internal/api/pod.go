@@ -19,6 +19,7 @@ type PodSpec struct {
 	LivenessProbe  *Probe            `json:"livenessProbe,omitempty"`
 	ReadinessProbe *Probe            `json:"readinessProbe,omitempty"`
 	NodeSelector   map[string]string `json:"nodeSelector,omitempty"`
+	Volumes        []PodVolume       `json:"volumes,omitempty"`
 }
 
 // Amounts are requests the scheduler counts and limits loopbox enforces:
@@ -77,6 +78,10 @@ type NodeStatus struct {
 	Ready         bool   `json:"ready"`
 	Address       string `json:"address,omitempty"`
 	AgentVersion  string `json:"agentVersion,omitempty"`
+	// NotReadySince is set by the node lifecycle controller when the lease
+	// expires (RFC 3339, its clock); the agent's next renewal clears it.
+	NotReadySince string `json:"notReadySince,omitempty"`
+	Message       string `json:"message,omitempty"`
 }
 
 // Decode reads a typed spec or status; empty means the zero value.
@@ -121,7 +126,7 @@ func (s *PodSpec) Validate() error {
 	if s.Resources.MilliCPU < 0 || s.Resources.MemoryBytes < 0 || s.Resources.Pids < 0 {
 		return fmt.Errorf("resources cannot be negative")
 	}
-	return nil
+	return validateVolumes(s.Volumes)
 }
 
 func (s *PodSpec) Policy() string {

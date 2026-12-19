@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"time"
@@ -34,6 +36,9 @@ type Config struct {
 	// Labels are set when the agent creates its Node (pods select nodes
 	// by them). On an existing Node they are the admin's to change.
 	Labels map[string]string
+	// VolumeRoot holds pod volumes: <VolumeRoot>/<namespace>/<name>
+	// (default /var/lib/loopkube/volumes). Deleting a pod keeps its data.
+	VolumeRoot string
 
 	Heartbeat time.Duration // lease renewal (default 2 s)
 	Resync    time.Duration // longest wait between reconciles (default 1 s)
@@ -71,12 +76,19 @@ func (c *Config) defaults() {
 	if c.Log == nil {
 		c.Log = log.Default()
 	}
+	if c.VolumeRoot == "" {
+		c.VolumeRoot = "/var/lib/loopkube/volumes"
+	}
 }
 
 type Agent struct {
 	cfg   Config
 	pods  *client.Informer
 	state map[string]*podState // by pod uid
+	// holdVolumes: a container whose pod is gone could not be removed in
+	// this reconcile, so no pod with volumes starts: the old container
+	// might still be writing to the same data.
+	holdVolumes bool
 }
 
 // podState is what the agent tracks about one pod between reconciles.
@@ -197,6 +209,24 @@ func (a *Agent) heartbeats(ctx context.Context) {
 	}
 }
 
+// volumes makes sure each volume's directory exists and resolves it.
+// Names are DNS labels (validated by the API server), so the path cannot
+// leave VolumeRoot.
+func (a *Agent) volumes(namespace string, vs []api.PodVolume) ([]Mount, error) {
+	var mounts []Mount
+	for _, v := range vs {
+		if api.ValidNamespace(namespace) != nil || api.ValidNamespace(v.Name) != nil {
+			return nil, fmt.Errorf("volume %q in namespace %q: bad name", v.Name, namespace)
+		}
+		dir := filepath.Join(a.cfg.VolumeRoot, namespace, v.Name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("volume %s: %w", v.Name, err)
+		}
+		mounts = append(mounts, Mount{Host: dir, Path: v.MountPath, ReadOnly: v.ReadOnly})
+	}
+	return mounts, nil
+}
+
 func (a *Agent) backoff(crashes int) time.Duration {
 	d := a.cfg.BackoffBase
 	for i := 1; i < crashes && d < a.cfg.BackoffMax; i++ {
@@ -241,10 +271,12 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 
 	// Containers whose pod is gone, or now bound elsewhere: remove.
 	var errs []error
+	a.holdVolumes = false
 	for id := range running {
 		if _, ok := mine[id]; !ok {
 			if err := a.cfg.Runtime.Remove(ctx, id); err != nil {
 				errs = append(errs, err)
+				a.holdVolumes = true
 				continue
 			}
 			a.cfg.Log.Printf("removed container %s: its pod is gone", id)
@@ -342,7 +374,14 @@ func (a *Agent) syncPod(ctx context.Context, pod *api.Object, c *Container) erro
 		if now.Before(st.nextStart) {
 			break // backing off
 		}
-		if err := a.cfg.Runtime.Start(ctx, id, &spec); err != nil {
+		if a.holdVolumes && len(spec.Volumes) > 0 {
+			break // see holdVolumes
+		}
+		mounts, err := a.volumes(pod.Metadata.Namespace, spec.Volumes)
+		if err == nil {
+			err = a.cfg.Runtime.Start(ctx, id, &spec, mounts)
+		}
+		if err != nil {
 			a.cfg.Log.Printf("start %s: %v", id, err)
 			a.exited(st, &spec, -1, false, now, "StartError")
 			st.reason = "StartError: " + err.Error()

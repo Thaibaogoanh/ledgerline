@@ -14,13 +14,14 @@ import (
 	"loopkube/internal/store"
 )
 
-// Identity is who a request comes from: "admin", "scheduler" or
-// "node:<name>". B6 adds the controllers.
+// Identity is who a request comes from: "admin", "scheduler",
+// "controller" or "node:<name>".
 type Identity string
 
 const (
-	Admin     Identity = "admin"
-	Scheduler Identity = "scheduler"
+	Admin      Identity = "admin"
+	Scheduler  Identity = "scheduler"
+	Controller Identity = "controller"
 )
 
 // Node returns the node's name for a node identity.
@@ -60,8 +61,8 @@ func LoadTokens(r io.Reader) (*Tokens, error) {
 			if err := api.ValidName(node); err != nil {
 				return nil, fmt.Errorf("tokens line %d: %v", n, err)
 			}
-		} else if id != Admin && id != Scheduler {
-			return nil, fmt.Errorf("tokens line %d: identity must be admin, scheduler or node:<name>, not %q", n, id)
+		} else if id != Admin && id != Scheduler && id != Controller {
+			return nil, fmt.Errorf("tokens line %d: identity must be admin, scheduler, controller or node:<name>, not %q", n, id)
 		}
 		var h [32]byte
 		copy(h[:], raw)
@@ -126,6 +127,9 @@ func authorize(id Identity, verb string, res api.Resource, name string) (store.G
 		return nil, nil
 	}
 	read := verb == verbGet || verb == verbList || verb == verbWatch
+	if id == Controller {
+		return nil, controllerRights(verb, res, name, read)
+	}
 	if id == Scheduler {
 		switch {
 		case (res.Plural == "nodes" || res.Plural == "pods") && read:
@@ -170,6 +174,25 @@ func authorize(id Identity, verb string, res api.Resource, name string) (store.G
 		}
 	}
 	return nil, forbidden(id, verb, res, name)
+}
+
+// controllerRights: the controllers read what they reconcile, create and
+// delete pods (ReplicaSet, StatefulSet, eviction of a lost node's pods),
+// and write the status of what they own: replica sets, stateful sets, and
+// nodes (NotReady when the lease expires). Never secrets, never binding,
+// never a spec they do not own.
+func controllerRights(verb string, res api.Resource, name string, read bool) error {
+	switch res.Plural {
+	case "nodes", "replicasets", "statefulsets":
+		if read || verb == verbUpdateStatus {
+			return nil
+		}
+	case "pods":
+		if read || verb == verbCreate || verb == verbDelete {
+			return nil
+		}
+	}
+	return forbidden(Controller, verb, res, name)
 }
 
 func forbidden(id Identity, verb string, res api.Resource, name string) error {

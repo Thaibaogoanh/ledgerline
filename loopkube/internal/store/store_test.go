@@ -669,8 +669,63 @@ func TestPodSpecIsValidated(t *testing.T) {
 	if _, err := s.Update(ctx, pods, "default", &bad, true); err != nil {
 		t.Errorf("a status update does not look at the spec: %v", err)
 	}
+	// Pod volumes.
+	for _, spec := range []string{
+		`{"image":"i","volumes":[{"name":"Bad","mountPath":"/d"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"rel"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"/a/../b"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"/proc/x"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"/"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"/a"},{"name":"d","mountPath":"/b"}]}`,
+		`{"image":"i","volumes":[{"name":"d","mountPath":"/a"},{"name":"e","mountPath":"/a"}]}`,
+	} {
+		o := &api.Object{Metadata: api.Meta{Name: "v"}, Spec: json.RawMessage(spec)}
+		if _, err := s.Create(ctx, pods, "default", o); !errors.Is(err, ErrInvalid) {
+			t.Errorf("create with spec %s: %v", spec, err)
+		}
+	}
+	testdb.Must(s.Create(ctx, pods, "default", pod("v", `{"volumes":[{"name":"data","mountPath":"/data","readOnly":true}]}`)))
+
+	// The kinds controllers act on.
+	tmpl := `"template":{"labels":{"app":"x"},"spec":{"image":"i"}}`
+	for plural, specs := range map[string][]string{
+		"replicasets": {
+			`{"replicas":1,` + tmpl + `}`,                                                       // no selector
+			`{"replicas":1,"selector":{"app":"y"},` + tmpl + `}`,                                // selector does not match
+			`{"replicas":-1,"selector":{"app":"x"},` + tmpl + `}`,                               // negative
+			`{"replicas":1,"selector":{"app":"x"},"template":{"labels":{"app":"x"},"spec":{}}}`, // bad pod spec
+			`{"replicas":1,"selector":{"app":"x"},"template":{"labels":{"app":"x"},"spec":{"image":"i","restartPolicy":"Never"}}}`,
+			`{"replicas":1,"selector":{"app":"x"},"template":{"labels":{"app":"x"},"spec":{"image":"i","nodeName":"n"}}}`,
+		},
+		"statefulsets": {
+			`{"replicas":-1,` + tmpl + `}`,
+			`{"replicas":1,"volumeMount":"data",` + tmpl + `}`,
+			`{"replicas":1,"volumeMount":"/dev/x",` + tmpl + `}`,
+			`{"replicas":1,"volumeMount":"/d","template":{"spec":{"image":"i","volumes":[{"name":"v","mountPath":"/d"}]}}}`,
+			`{"replicas":1,"template":{"spec":{"image":"i","nodeSelector":{"loopkube/node-name":"n"}}}}`,
+		},
+	} {
+		for _, spec := range specs {
+			o := &api.Object{Metadata: api.Meta{Name: "w"}, Spec: json.RawMessage(spec)}
+			if _, err := s.Create(ctx, mustRes(plural), "default", o); !errors.Is(err, ErrInvalid) {
+				t.Errorf("create %s with spec %s: %v", plural, spec, err)
+			}
+		}
+	}
+	testdb.Must(s.Create(ctx, mustRes("replicasets"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"replicas":2,"selector":{"app":"x"},` + tmpl + `}`)}))
+	testdb.Must(s.Create(ctx, mustRes("statefulsets"), "default", &api.Object{Metadata: api.Meta{Name: "s"}, Spec: json.RawMessage(`{"replicas":2,"volumeMount":"/data",` + tmpl + `}`)}))
+	// A stateful set's name ends up in pod and volume names: a DNS label
+	// of at most 50 characters (room for "-<ordinal>" and "data-").
+	ssSpec := json.RawMessage(`{"replicas":1,` + tmpl + `}`)
+	for _, name := range []string{strings.Repeat("a", 51), "Bad", "a.b"} {
+		if _, err := s.Create(ctx, mustRes("statefulsets"), "default", &api.Object{Metadata: api.Meta{Name: name}, Spec: ssSpec}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("stateful set named %q: %v", name, err)
+		}
+	}
+	testdb.Must(s.Create(ctx, mustRes("statefulsets"), "default", &api.Object{Metadata: api.Meta{Name: strings.Repeat("a", 50)}, Spec: ssSpec}))
+
 	// Other kinds are not interpreted.
-	testdb.Must(s.Create(ctx, mustRes("replicasets"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"anything":1}`)}))
+	testdb.Must(s.Create(ctx, mustRes("services"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"anything":1}`)}))
 }
 
 // A guard sees the stored object inside the transaction and can refuse.
@@ -729,6 +784,12 @@ func TestBindChecksTheNode(t *testing.T) {
 	refused("to-nowhere", "", "nowhere", "does not exist")
 	refused("wrong-label", `{"nodeSelector":{"disk":"hdd"}}`, "small", "disk=hdd")
 	refused("no-label", `{"nodeSelector":{"zone":"a"}}`, "small", "zone=a")
+	// The node-name key matches the name, never a label: a node claiming
+	// the label cannot take a pod pinned to another node.
+	readyNode(t, s, "spoof", api.Amounts{MilliCPU: 8000}, 0, map[string]string{api.NodeNameKey: "small"})
+	refused("pinned", `{"nodeSelector":{"loopkube/node-name":"small"}}`, "spoof", "loopkube/node-name=small")
+	testdb.Must(s.Create(ctx, pods, "default", pod("pinned-ok", `{"nodeSelector":{"loopkube/node-name":"spoof"}}`)))
+	testdb.Must(s.Bind(ctx, "default", "pinned-ok", "spoof"))
 	refused("too-big-cpu", `{"resources":{"milliCPU":1001}}`, "small", "cpu")
 	refused("too-big-mem", `{"resources":{"memoryBytes":1073741825}}`, "small", "memory")
 	refused("too-big-pids", `{"resources":{"pids":101}}`, "small", "pids")

@@ -11,8 +11,8 @@
 // against that CA.
 //
 // Requests carry bearer tokens (--tokens-file holds only their SHA-256).
-// The identities are admin, scheduler and node:<name>; B6 adds TLS and
-// the controller identity. Until then keep --listen on
+// The identities are admin, scheduler, controller and node:<name>; B6
+// adds TLS. Until then keep --listen on
 // loopback: tokens over plain HTTP can be sniffed.
 package main
 
@@ -151,7 +151,7 @@ func serve(args []string) error {
 	retain := fs.Int64("retain", 100_000, "events kept for watches; a watcher further behind gets 410")
 	compactEvery := fs.Duration("compact-every", time.Minute, "how often old events are compacted")
 	maxConns := fs.Int("max-conns", 8, "loopdb connections at most")
-	tokensFile := fs.String("tokens-file", "", `bearer tokens: lines "<sha256 hex of a token> <admin|scheduler|node:NAME>"`)
+	tokensFile := fs.String("tokens-file", "", `bearer tokens: lines "<sha256 hex of a token> <admin|scheduler|controller|node:NAME>"`)
 	noAuth := fs.Bool("insecure-no-auth", false, "serve without authentication: every caller is admin (tests only)")
 	fs.Parse(args)
 	var tokens *apiserver.Tokens

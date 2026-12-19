@@ -220,3 +220,10 @@ func (in *Informer) Put(o *api.Object) {
 	}
 	in.items[key(o)] = o
 }
+
+// Drop records a delete this process made, like Put does for writes.
+func (in *Informer) Drop(o *api.Object) {
+	if in.items != nil {
+		delete(in.items, key(o))
+	}
+}

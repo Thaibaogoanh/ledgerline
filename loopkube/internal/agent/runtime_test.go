@@ -23,7 +23,7 @@ func TestOnlyLoopkubeContainersAreTouched(t *testing.T) {
 	// Refused before loopbox is even run (the binary does not exist).
 	lb := &Loopbox{Binary: "/nonexistent/loopbox"}
 	for _, err := range []error{
-		lb.Start(context.Background(), "box-1", &api.PodSpec{Image: "x"}),
+		lb.Start(context.Background(), "box-1", &api.PodSpec{Image: "x"}, nil),
 		lb.Remove(context.Background(), "box-1"),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "not a loopkube container") {
@@ -39,5 +39,20 @@ func TestBackoffSchedule(t *testing.T) {
 		if got := int(a.backoff(i + 1).Seconds()); got != w {
 			t.Errorf("crash %d: %d s, want %d s", i+1, got, w)
 		}
+	}
+}
+
+func TestCreateArgs(t *testing.T) {
+	lb := &Loopbox{Net: "none"}
+	spec := &api.PodSpec{Image: "busybox", Command: []string{"sleep", "1"},
+		Resources: api.Amounts{MilliCPU: 250, MemoryBytes: 1 << 20, Pids: 8}, Env: map[string]string{"B": "2", "A": "1"}}
+	got := strings.Join(lb.createArgs("lk-x", spec, []Mount{
+		{Host: "/v/default/data", Path: "/data"},
+		{Host: "/v/default/conf", Path: "/etc/app", ReadOnly: true},
+	}), " ")
+	want := "create --name lk-x --image busybox --net none --memory 1048576 --cpus 0.250 --pids 8 --env A=1 --env B=2 " +
+		"--volume /v/default/data:/data --volume /v/default/conf:/etc/app:ro -- sleep 1"
+	if got != want {
+		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
 }

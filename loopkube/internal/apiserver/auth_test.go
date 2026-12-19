@@ -13,7 +13,7 @@ import (
 // refused.
 func TestUnknownIdentitiesAreRefused(t *testing.T) {
 	pods, _ := api.ResourceByPlural("pods")
-	for _, id := range []Identity{"", "controller", "Scheduler", "scheduler:x", "nodes:a", "Admin"} {
+	for _, id := range []Identity{"", "controllers", "Scheduler", "scheduler:x", "nodes:a", "Admin"} {
 		for _, verb := range []string{verbGet, verbList, verbCreate, verbUpdateStatus, verbDelete} {
 			if _, err := authorize(id, verb, pods, "p"); !errors.Is(err, store.ErrForbidden) {
 				t.Errorf("%q %s: %v", id, verb, err)
@@ -44,5 +44,27 @@ func TestSchedulerRights(t *testing.T) {
 	bound := &api.Object{Spec: api.Encode(api.PodSpec{Image: "i", NodeName: "n"})}
 	if guard == nil || guard(unbound) != nil || !errors.Is(guard(bound), store.ErrForbidden) {
 		t.Fatal("the scheduler must write the status of unbound pods only")
+	}
+}
+
+func TestControllerRights(t *testing.T) {
+	allowed := map[[2]string]bool{}
+	for _, p := range []string{"nodes", "replicasets", "statefulsets", "pods"} {
+		for _, v := range []string{verbGet, verbList, verbWatch} {
+			allowed[[2]string{p, v}] = true
+		}
+	}
+	for _, p := range []string{"nodes", "replicasets", "statefulsets"} {
+		allowed[[2]string{p, verbUpdateStatus}] = true
+	}
+	allowed[[2]string{"pods", verbCreate}] = true
+	allowed[[2]string{"pods", verbDelete}] = true
+	for _, r := range api.Resources {
+		for _, verb := range []string{verbGet, verbList, verbWatch, verbCreate, verbUpdate, verbUpdateStatus, verbDelete, verbBind} {
+			_, err := authorize(Controller, verb, r, "x")
+			if allowed[[2]string{r.Plural, verb}] != (err == nil) {
+				t.Errorf("controller %s %s: %v", verb, r.Plural, err)
+			}
+		}
 	}
 }

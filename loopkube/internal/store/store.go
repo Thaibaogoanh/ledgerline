@@ -308,6 +308,11 @@ func (s *Store) Create(ctx context.Context, res api.Resource, namespace string, 
 	if err := validateSpec(res, obj.Spec); err != nil {
 		return nil, err
 	}
+	// A stateful set's name becomes part of its pods' names and volume
+	// names ("data-<set>-<i>"), which are DNS labels.
+	if res.Plural == "statefulsets" && (api.ValidNamespace(obj.Metadata.Name) != nil || len(obj.Metadata.Name) > 50) {
+		return nil, fmt.Errorf("%w: a stateful set's name must be a DNS label of at most 50 characters", ErrInvalid)
+	}
 	out := *obj
 	out.APIVersion, out.Kind = api.APIVersion, res.Kind
 	out.Metadata.Namespace = namespace
@@ -402,12 +407,23 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 
 // validateSpec checks the specs of the kinds loopkube itself acts on.
 func validateSpec(res api.Resource, spec json.RawMessage) error {
-	if res.Plural != "pods" {
-		return nil
-	}
-	ps, err := api.Decode[api.PodSpec](spec)
-	if err == nil {
-		err = ps.Validate()
+	var err error
+	switch res.Plural {
+	case "pods":
+		var ps api.PodSpec
+		if ps, err = api.Decode[api.PodSpec](spec); err == nil {
+			err = ps.Validate()
+		}
+	case "replicasets":
+		var rs api.ReplicaSetSpec
+		if rs, err = api.Decode[api.ReplicaSetSpec](spec); err == nil {
+			err = rs.Validate()
+		}
+	case "statefulsets":
+		var ss api.StatefulSetSpec
+		if ss, err = api.Decode[api.StatefulSetSpec](spec); err == nil {
+			err = ss.Validate()
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)

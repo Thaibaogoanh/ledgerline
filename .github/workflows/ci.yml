@@ -105,7 +105,8 @@ jobs:
 
   loopkube-node:
     # The node agent against the real loopbox: containers, cgroups, kill -9
-    # of the agent. Root, so only on this throwaway runner VM. Pods use
+    # of the agent; two agents with the scheduler and controllers (a lost
+    # node, stateless pods moved, the stateful pod and its volume kept). Root, so only on this throwaway runner VM. Pods use
     # --net none: the runner's network is not changed.
     name: loopkube / node agent on loopbox (root)
     runs-on: ubuntu-24.04
@@ -144,7 +145,7 @@ jobs:
         run: |
           if ls -d /sys/fs/cgroup/loopbox/lk-* 2>/dev/null; then echo "stray cgroup"; exit 1; fi
           if pgrep -fa '^sleep 1000$|loopkube-agent'; then echo "stray process"; exit 1; fi
-          if ls -d /tmp/loopkube-agent-* 2>/dev/null; then echo "stray state root or image store"; exit 1; fi
+          if ls -d /tmp/loopkube-agent-* /tmp/loopkube-b4-* 2>/dev/null; then echo "stray state root or image store"; exit 1; fi
           if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
 
   loopdb-compat:

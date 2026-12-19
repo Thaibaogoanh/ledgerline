@@ -9,8 +9,15 @@
 #   20 migrate: tables, and the worker account's rights, as the owner
 #   30 fund:    deposits for accounts 1..20
 #   40 app:     two settlement workers (a ReplicaSet) and a publisher of
-#               2000 executions of seed 42
-#   50 report:  exactly 2000 settled, ledger invariants hold
+#               3000 executions of seed 42, 100 a second
+#   50 report:  exactly 3000 settled, none rejected, ledger invariants hold
+#
+# With CHAOS_SEED=N (and CHAOS_ROUNDS, default 3), stage 40 runs under
+# faults: rounds of one of each (pod deleted, a process killed -9 inside its
+# container, OOM, agent killed -9, the whole node lost, the API server or
+# the control plane's loopdb killed -9), order, victims and pauses fixed by
+# the seed. Meanwhile a monitor fails the run if two loopdb-server or two
+# loopmq-broker processes ever run at once.
 #
 # Run as root, inside a private network namespace (the bridge and veths of
 # the pods never touch the machine's own network):
@@ -45,7 +52,8 @@ podroot=$(mktemp -d /run/ledgerline-c1-pods.XXXXXX)
 secrets=$(mktemp -d /run/ledgerline-c1-secrets.XXXXXX)
 lbroot=$work/loopbox
 store=$work/store
-pids=()
+# Background processes by role, so chaos can kill and restart one of them.
+declare -A pid=()
 
 say() { printf '\n== %s\n' "$*"; }
 
@@ -65,9 +73,13 @@ for o in json.load(sys.stdin)["items"]:
         done
         for f in "$work"/*.log; do echo "--- $f"; tail -20 "$f"; done
     fi
-    # The agent first, so it does not start what is being removed.
-    for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
-    for p in "${pids[@]}"; do wait "$p" 2>/dev/null; done
+    # The chaos monitor and the agent first, so nothing starts what is
+    # being removed.
+    for r in monitor agent; do
+        [ -n "${pid[$r]:-}" ] && { kill "${pid[$r]}"; wait "${pid[$r]}"; } 2>/dev/null
+    done
+    for p in "${pid[@]}"; do kill "$p" 2>/dev/null; done
+    for p in "${pid[@]}"; do wait "$p" 2>/dev/null; done
     for c in $("$LOOPBOX" --root "$lbroot" ps 2>/dev/null | awk 'NR > 1 {print $1}'); do
         "$LOOPBOX" --root "$lbroot" delete --force "$c" >/dev/null 2>&1
     done
@@ -116,30 +128,48 @@ random >"$work/cp-admin.pw"
 random >"$work/cp-kube.pw"
 "$LOOPDB_PASSWD" "$work/cp.auth" admin --superuser <"$work/cp-admin.pw" >/dev/null
 "$LOOPDB_PASSWD" "$work/cp.auth" kube <"$work/cp-kube.pw" >/dev/null
-"$LOOPDB_SERVER" --data "$work/cp.db" --auth-file "$work/cp.auth" --listen 127.0.0.1:16432 >"$work/cp-loopdb.log" 2>&1 &
-pids+=($!)
-for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/16432) 2>/dev/null && break; sleep 0.1; done
+# port_open PORT TENTHS: wait until 127.0.0.1:PORT accepts.
+port_open() {
+    for _ in $(seq "$2"); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.1; done
+    return 1
+}
+start_cpdb() {
+    "$LOOPDB_SERVER" --data "$work/cp.db" --auth-file "$work/cp.auth" --listen 127.0.0.1:16432 >>"$work/cp-loopdb.log" 2>&1 &
+    pid[cpdb]=$!
+    port_open 16432 100
+}
+start_apiserver() {
+    "$LOOPKUBE_BIN/loopkube-apiserver" serve --listen 127.0.0.1:6443 --db 127.0.0.1:16432 --db-user kube \
+        --db-password-file "$work/cp-kube.pw" --tls-cert "$work/pki/apiserver.pem" --tls-key "$work/pki/apiserver-key.pem" \
+        --tokens-file "$work/pki/tokens" >>"$work/apiserver.log" 2>&1 &
+    pid[apiserver]=$!
+    port_open 6443 100
+}
+start_agent() {
+    "$LOOPKUBE_BIN/loopkube-agent" "${api[@]}" --token-file "$work/pki/token-node-node-1" --node node-1 \
+        --loopbox "$LOOPBOX" --root "$lbroot" --store "$store" --net bridge \
+        --volume-root "$work/volumes" --pod-root "$podroot" --cpus 4 --memory 6g \
+        --resync 300ms --heartbeat 1s --backoff-base 1s --backoff-max 10s >>"$work/agent.log" 2>&1 &
+    pid[agent]=$!
+}
+start_cpdb
 "$LOOPKUBE_BIN/loopkube-apiserver" init --dir "$work/pki" --san 127.0.0.1 --node node-1 >/dev/null
 "$LOOPKUBE_BIN/loopkube-apiserver" migrate --db 127.0.0.1:16432 --admin-user admin \
     --admin-password-file "$work/cp-admin.pw" --api-user kube >/dev/null 2>&1
-"$LOOPKUBE_BIN/loopkube-apiserver" serve --listen 127.0.0.1:6443 --db 127.0.0.1:16432 --db-user kube \
-    --db-password-file "$work/cp-kube.pw" --tls-cert "$work/pki/apiserver.pem" --tls-key "$work/pki/apiserver-key.pem" \
-    --tokens-file "$work/pki/tokens" >"$work/apiserver.log" 2>&1 &
-pids+=($!)
-for _ in $(seq 100); do grep -q "listening on" "$work/apiserver.log" && break; sleep 0.1; done
+start_apiserver
 export LOOPKUBE_API=https://127.0.0.1:6443 LOOPKUBE_CA=$work/pki/ca.pem LOOPKUBE_TOKEN_FILE=$work/pki/token-admin
 api=(--api "$LOOPKUBE_API" --ca "$LOOPKUBE_CA")
 "$LOOPKUBE_BIN/loopkube-scheduler" "${api[@]}" --token-file "$work/pki/token-scheduler" --resync 300ms >"$work/scheduler.log" 2>&1 &
-pids+=($!)
-"$LOOPKUBE_BIN/loopkube-controller-manager" "${api[@]}" --token-file "$work/pki/token-controller" --resync 300ms >"$work/controller.log" 2>&1 &
-pids+=($!)
+pid[scheduler]=$!
+# A node is NotReady 4 s after its last heartbeat (1 s apart), and its
+# stateless pods are evicted 6 s later: short, so that chaos's node loss
+# goes through the whole node lifecycle.
+"$LOOPKUBE_BIN/loopkube-controller-manager" "${api[@]}" --token-file "$work/pki/token-controller" --resync 300ms \
+    --lease-grace 4s --evict-after 6s >"$work/controller.log" 2>&1 &
+pid[controller]=$!
 
 say "node-1: agent on loopbox, bridge networking, service proxy on 10.88.0.1"
-"$LOOPKUBE_BIN/loopkube-agent" "${api[@]}" --token-file "$work/pki/token-node-node-1" --node node-1 \
-    --loopbox "$LOOPBOX" --root "$lbroot" --store "$store" --net bridge \
-    --volume-root "$work/volumes" --pod-root "$podroot" --cpus 4 --memory 6g \
-    --resync 300ms --heartbeat 1s --backoff-base 1s --backoff-max 10s >"$work/agent.log" 2>&1 &
-pids+=($!)
+start_agent
 for _ in $(seq 100); do ctl get nodes 2>/dev/null | grep -q 'node-1.*true' && break; sleep 0.2; done
 ctl get nodes
 
@@ -173,6 +203,143 @@ print(json.dumps([
 PY
 ctl apply -f "$secrets/secrets.json"
 
+# ---- chaos (CHAOS_SEED set): faults while executions are published and settled
+
+cgroups=/sys/fs/cgroup/loopbox
+
+# running_pods [REGEX]: "name uid" of the Running pods whose name matches.
+running_pods() {
+    ctl get pods -n ledgerline -o json 2>/dev/null | python3 -c '
+import json, re, sys
+for o in json.load(sys.stdin)["items"]:
+    m = o["metadata"]
+    if (o.get("status") or {}).get("phase") == "Running" and re.fullmatch(sys.argv[1], m["name"]):
+        print(m["name"], m["uid"])' "${1:-.*}" 2>/dev/null | sort
+}
+
+# pick N REGEX: the (N mod count)-th Running pod matching REGEX, as "name uid";
+# retried for 15 s, because the API may be down from the previous fault.
+pick() {
+    local n=$1 re=$2 lines i
+    for _ in $(seq 30); do
+        mapfile -t lines < <(running_pods "$re")
+        if [ ${#lines[@]} -gt 0 ]; then echo "${lines[$((n % ${#lines[@]}))]}"; return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# procs_named CGROUP COMM: host pids of the processes called COMM in it.
+procs_named() {
+    local p
+    for p in $(cat "$1/cgroup.procs" 2>/dev/null); do
+        [ "$(cat "/proc/$p/comm" 2>/dev/null)" = "$2" ] && echo "$p"
+    done
+}
+
+# One writer per store, ever: neither loopdb nor loopmq locks its data
+# directory, so two copies of a StatefulSet pod running at once would both
+# write. Sampled every 100 ms for the whole run.
+monitor() {
+    local comm n
+    while :; do
+        for comm in loopdb-server loopmq-broker; do
+            n=$(cat "$cgroups"/lk-*/cgroup.procs 2>/dev/null | while read -r p; do cat "/proc/$p/comm" 2>/dev/null; done | grep -cx "$comm") || true
+            if [ "$n" -gt 1 ]; then echo "$(date +%T.%N) $n x $comm" >>"$work/two-writers"; fi
+        done
+        sleep 0.1
+    done
+}
+
+declare -A done_count=()
+fault() {
+    local kind=$1 n=$2 victim name uid cg p comm
+    case $kind in
+    delete-pod)
+        # Not ledger-publish: a bare pod, nothing would recreate it.
+        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*') || { echo "no running victim, skipped"; return 0; }
+        read -r name uid <<<"$victim"
+        ctl delete pod "$name" -n ledgerline >/dev/null 2>&1 || return 0
+        echo "deleted pod $name"
+        ;;
+    kill-process)
+        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*|ledger-publish') || { echo "no running victim, skipped"; return 0; }
+        read -r name uid <<<"$victim"
+        cg=$cgroups/lk-$uid
+        case $name in
+            loopdb-0) comm=loopdb-server; [ $(((n / 7) % 2)) = 1 ] && comm=loopdb-tls ;;
+            loopmq-0) comm=loopmq-broker ;;
+            *) comm=java ;;
+        esac
+        p=$(procs_named "$cg" "$comm" | head -1) || true
+        [ -n "$p" ] || { echo "kill-process: no $comm in $name yet, skipped"; return 0; }
+        kill -9 "$p" 2>/dev/null || return 0
+        echo "kill -9 $comm (host pid $p) in $name"
+        ;;
+    oom)
+        victim=$(pick "$n" 'ledger-worker-.*|ledger-publish') || { echo "no running victim, skipped"; return 0; }
+        read -r name uid <<<"$victim"
+        cg=$cgroups/lk-$uid
+        # Below what a running JVM holds: the kernel reclaims, fails, and
+        # OOM-kills inside the write.
+        echo $((24 << 20)) >"$cg/memory.max" 2>/dev/null || return 0
+        echo "memory.max of $name lowered to 24M: oom_kill=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null || echo gone)"
+        ;;
+    kill-agent)
+        kill -9 "${pid[agent]}"; wait "${pid[agent]}" 2>/dev/null || true
+        sleep "0.$(printf %03d $((n % 1000)))"
+        start_agent
+        echo "kill -9 agent, restarted"
+        ;;
+    node-loss)
+        # The agent and every container at once (cgroup.kill: init and all
+        # its children; the pods' network namespaces go with them). Down
+        # for longer than lease-grace + evict-after.
+        kill -9 "${pid[agent]}"; wait "${pid[agent]}" 2>/dev/null || true
+        for cg in "$cgroups"/lk-*/; do echo 1 >"$cg/cgroup.kill" 2>/dev/null || true; done
+        sleep 12
+        echo "node-1 down for 12s: $(ctl get nodes 2>/dev/null | awk '$1 == "node-1" {print "ready=" $2}')"
+        start_agent
+        ;;
+    control-plane)
+        local role=apiserver
+        [ $((n % 2)) = 1 ] && role=cpdb
+        kill -9 "${pid[$role]}"; wait "${pid[$role]}" 2>/dev/null || true
+        sleep "0.$(printf %03d $((n % 1000)))"
+        "start_$role" || { echo "control plane: $role did not come back" >&2; return 1; }
+        echo "kill -9 $role (control plane), restarted"
+        ;;
+    esac
+    done_count[$kind]=$(( ${done_count[$kind]:-0} + 1 ))
+}
+
+chaos() {
+    say "chaos, seed $CHAOS_SEED: ${CHAOS_ROUNDS:-3} rounds of every fault, in an order and with victims the seed fixes"
+    monitor &
+    pid[monitor]=$!
+    local t0=$SECONDS kind n gap
+    # Each round is one of each fault, shuffled; then a victim number and a pause.
+    while read -r kind n gap; do
+        printf '  t+%3ss %-13s ' $((SECONDS - t0)) "$kind"
+        fault "$kind" "$n" </dev/null
+        sleep "$((gap / 1000)).$(printf %03d $((gap % 1000)))"
+    done < <(python3 - "$CHAOS_SEED" "${CHAOS_ROUNDS:-3}" <<'PY'
+import random, sys
+r = random.Random(int(sys.argv[1]))
+kinds = ["delete-pod", "kill-process", "oom", "kill-agent", "node-loss", "control-plane"]
+for _ in range(int(sys.argv[2])):
+    r.shuffle(kinds)
+    for k in kinds:
+        print(k, r.randrange(1000), r.randint(1500, 4000))
+PY
+)
+    printf '\nfaults done in %ss:' $((SECONDS - t0))
+    for kind in delete-pod kill-process oom kill-agent node-loss control-plane; do
+        printf ' %s=%s' "$kind" "${done_count[$kind]:-0}"
+    done
+    echo
+}
+
 say "10 data: loopdb behind loopdb-tls, loopmq"
 ctl apply -f "$manifests/10-data.json"
 wait_for loopdb-0 ready 120
@@ -189,6 +356,16 @@ fi
 echo "loopdb $db_ip:5433 (plain text) not reachable from the node: ok"
 
 if [ -z "$ledger" ]; then
+    if [ -n "${CHAOS_SEED:-}" ]; then
+        # The faults against the data stores alone: no ledger to check, but
+        # the machinery (and the one-writer rule) is exercised.
+        chaos
+        wait_for loopdb-0 ready 180
+        wait_for loopmq-0 ready 180
+        kill "${pid[monitor]}"; wait "${pid[monitor]}" 2>/dev/null || true; unset 'pid[monitor]'
+        [ ! -s "$work/two-writers" ] || { cat "$work/two-writers" >&2; exit 1; }
+        echo "one loopdb-server and one loopmq-broker at most: ok"
+    fi
     say "no LEDGER_JARS: stopping after stage 10"
     exit 0
 fi
@@ -201,7 +378,14 @@ wait_for ledger-fund Succeeded 240
 
 say "40 app: two workers settle what the publisher sends"
 ctl apply -f "$manifests/40-app.json"
-wait_for ledger-publish Succeeded 300
+if [ -n "${CHAOS_SEED:-}" ]; then
+    chaos
+    say "after the faults: everything comes back by itself"
+    wait_for loopdb-0 ready 180
+    wait_for loopmq-0 ready 180
+fi
+wait_for ledger-publish Succeeded 600
+for _ in $(seq 360); do ctl get rs ledger-worker -n ledgerline 2>/dev/null | grep -q ' 2/2 ' && break; sleep 0.5; done
 ctl get rs -n ledgerline
 
 say "50 report: every execution settled once, invariants hold"
@@ -223,7 +407,17 @@ for attempt in $(seq 30); do
     ctl delete pod ledger-report -n ledgerline >/dev/null
     sleep 2
 done
-[ -n "$ok" ] || { echo "the ledger never reached 2000 settled executions" >&2; exit 1; }
+[ -n "$ok" ] || { echo "the ledger never reached 3000 settled executions" >&2; exit 1; }
+# Every account was funded far beyond what 3000 trades move: a rejection
+# would mean a trade applied against a wrong balance.
+"$LOOPBOX" --root "$lbroot" logs "$id" | grep -q 'REJECTED=0$' || { echo "trades were rejected" >&2; exit 1; }
+if [ -n "${CHAOS_SEED:-}" ]; then
+    kill "${pid[monitor]}"; wait "${pid[monitor]}" 2>/dev/null || true; unset 'pid[monitor]'
+    if [ -s "$work/two-writers" ]; then
+        echo "two writers on one store:" >&2; cat "$work/two-writers" >&2; exit 1
+    fi
+    echo "one loopdb-server and one loopmq-broker at most, sampled every 100 ms: ok"
+fi
 
 say "the passwords are in no process's command line or environment"
 # The values are read from their files, so the checker's own command line

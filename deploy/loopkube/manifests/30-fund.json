@@ -1,6 +1,6 @@
 {"kind": "Pod", "metadata": {"name": "ledger-fund", "namespace": "ledgerline"},
  "spec": {"image": "ledgerline-ledger", "restartPolicy": "OnFailure",
-          "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "fund", "--db", "jdbc:postgresql://loopdb:5432/ledger?sslmode=verify-full&sslrootcert=/secrets/owner/ca.crt", "--accounts", "1-20", "--usd", "10000000", "--asset", "ACME:1000"],
+          "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "fund", "--db", "jdbc:postgresql://loopdb:5432/ledger?sslmode=verify-full&sslrootcert=/secrets/owner/ca.crt", "--accounts", "1-20", "--usd", "10000000", "--asset", "ACME:5000"],
           "env": {"PGUSER": "ledger_owner", "PGPASSWORD_FILE": "/secrets/owner/password"},
           "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256},
           "volumes": [{"name": "owner", "mountPath": "/secrets/owner", "secret": "ledger-owner"}]}}

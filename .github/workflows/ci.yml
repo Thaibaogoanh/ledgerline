@@ -164,7 +164,10 @@ jobs:
     # C1: Ledgerline deployed on loopkube with loopctl and JSON manifests:
     # loopdb (behind loopdb-tls) and loopmq as StatefulSets, migrate and
     # fund pods, two settlement workers and a publisher, then a report that
-    # demands exactly 2000 settled executions and the ledger invariants.
+    # demands exactly 3000 settled executions and the ledger invariants.
+    # C2: all of it under faults (CHAOS_SEED): pods deleted, processes
+    # killed -9 in their containers, OOM, agent and whole node lost, API
+    # server and control-plane loopdb killed -9.
     # Root, bridge networking, so inside a private network namespace only.
     name: ledgerline / on loopkube (root)
     runs-on: ubuntu-24.04
@@ -206,9 +209,9 @@ jobs:
           mvn -B -ntp -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$RUNNER_TEMP/jars"
           cp target/ledger-*.jar "$RUNNER_TEMP/jars/"
           ls "$RUNNER_TEMP/jars"
-      - name: Ledgerline on loopkube (as root, private network namespace)
+      - name: Ledgerline on loopkube under chaos (as root, private network namespace)
         run: |
-          sudo env LOOPBOX="$GITHUB_WORKSPACE/loopbox/target/release/loopbox" \
+          sudo env CHAOS_SEED=1 CHAOS_ROUNDS=3 LOOPBOX="$GITHUB_WORKSPACE/loopbox/target/release/loopbox" \
             LOOPDB_SERVER="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-server" \
             LOOPDB_PASSWD="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-passwd" \
             LOOPDB_TLS="$RUNNER_TEMP/bin/loopdb-tls" \

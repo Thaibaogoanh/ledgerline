@@ -21,8 +21,10 @@ import java.util.Random;
  *   settle   --bus URI --db JDBC_URL [--group ledger] [--topic trading-executions]
  *            run the settlement worker until Ctrl+C
  *   publish  --bus URI [--topic trading-executions] [--accounts 20] [--trades 2000] [--seed 1]
+ *            [--rate PER_SECOND] [--give-up-after SECONDS]
  *            publish the seed's executions and stop (ids fixed by the seed:
- *            publishing again after a crash repeats the same ids)
+ *            publishing again after a crash repeats the same ids); each one is
+ *            resent until the broker acknowledges it (see Publisher)
  *   simulate --bus URI --db JDBC_URL [--accounts 20] [--trades 2000] [--seed 1]
  *            [--batch 100] [--tx per-batch|per-record]
  *            deposit, publish random executions, settle them, check invariants
@@ -107,14 +109,19 @@ public final class Main {
     private static void publish(Map<String, String> o) {
         long seed = Long.parseLong(o.get("seed"));
         Execution[] all = Executions.fromSeed(seed, Integer.parseInt(o.get("trades")), Integer.parseInt(o.get("accounts")));
-        try (EventBus bus = EventBuses.open(o.get("bus"))) {
-            long t0 = System.nanoTime();
-            for (Execution e : all) {
-                bus.publish(o.get("topic"), Long.toString(e.executionId()), ExecutionCodec.encode(e));
-            }
-            System.out.printf("published %d executions of seed %d to %s on %s in %.0f ms%n",
-                    all.length, seed, o.get("topic"), bus.name(), (System.nanoTime() - t0) / 1e6);
+        int rate = Integer.parseInt(o.getOrDefault("rate", "0"));
+        long giveUp = Duration.ofSeconds(Long.parseLong(o.getOrDefault("give-up-after", "120"))).toNanos();
+        long t0 = System.nanoTime();
+        Publisher.Result r;
+        try {
+            r = Publisher.publishAll(() -> EventBuses.open(o.get("bus")), o.get("topic"), all, rate, giveUp,
+                    Publisher.SYSTEM);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted", e);
         }
+        System.out.printf("published %d executions of seed %d to %s on %s in %.0f ms (%d retries)%n",
+                r.published(), seed, o.get("topic"), o.get("bus"), (System.nanoTime() - t0) / 1e6, r.retries());
     }
 
     private static void simulate(Map<String, String> o) {
@@ -228,7 +235,7 @@ public final class Main {
     }
 
     private static void usage() {
-        System.err.println("usage: publish --bus loopmq://h:p|kafka://h:p [--topic T] [--accounts N] [--trades N] [--seed S]\n"
+        System.err.println("usage: publish --bus loopmq://h:p|kafka://h:p [--topic T] [--accounts N] [--trades N] [--seed S] [--rate N] [--give-up-after S]\n"
                 + "       (settle|simulate) --bus inmemory:|loopmq://h:p|kafka://h:p "
                 + "--db jdbc:postgresql://h:p/db [--group G] [--topic T] [--accounts N] [--trades N] [--seed S]\n"
                 + "       fund --db URL --accounts 1-4 [--usd N] [--asset SYM:N]\n"

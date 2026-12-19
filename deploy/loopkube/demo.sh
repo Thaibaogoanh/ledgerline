@@ -63,6 +63,7 @@ cleanup() {
     if [ $status -ne 0 ]; then
         say "FAILED (exit $status): pods and the logs of their containers"
         [ -n "${LOOPKUBE_TOKEN_FILE:-}" ] && ctl get pods -n ledgerline 2>&1
+        [ -n "${LOOPKUBE_TOKEN_FILE:-}" ] && ctl get jobs -n ledgerline 2>&1
         [ -n "${LOOPKUBE_TOKEN_FILE:-}" ] && ctl get pods -n ledgerline -o json 2>/dev/null | python3 -c '
 import json, sys
 for o in json.load(sys.stdin)["items"]:
@@ -98,6 +99,40 @@ pod_field() {
 import json, sys
 s = json.load(sys.stdin).get("status") or {}
 print(s.get("phase", "-"), str(s.get("ready", False)).lower(), s.get("restartCount", 0), s.get("reason", "-"))' 2>/dev/null || echo "- false 0 -"
+}
+
+# job_state NAME: "condition active succeeded failed" of a job.
+job_state() {
+    ctl get job "$1" -n ledgerline -o json 2>/dev/null | python3 -c '
+import json, sys
+s = json.load(sys.stdin).get("status") or {}
+print(s.get("condition") or "-", s.get("active", 0), s.get("succeeded", 0), s.get("failed", 0))' 2>/dev/null || echo "- 0 0 0"
+}
+
+# wait_job NAME SECONDS: until the job is Complete; Failed is an error.
+wait_job() {
+    local name=$1 limit=$2 t0=$SECONDS f
+    while :; do
+        read -r -a f <<<"$(job_state "$name")"
+        [ "${f[0]}" = Complete ] && break
+        [ "${f[0]}" = Failed ] && { echo "job $name failed: ${f[*]}" >&2; return 1; }
+        if [ $((SECONDS - t0)) -ge "$limit" ]; then
+            echo "job $name: not Complete after ${limit}s (condition active succeeded failed: ${f[*]})" >&2
+            return 1
+        fi
+        sleep 0.5
+    done
+    printf '%-16s Complete after %ss (pods: %s succeeded, %s failed)\n' "$name" $((SECONDS - t0)) "${f[2]}" "${f[3]}"
+}
+
+# job_pods NAME: the job's pods, oldest first, as "name uid phase".
+job_pods() {
+    ctl get pods -n ledgerline -o json 2>/dev/null | python3 -c '
+import json, sys
+pods = [o for o in json.load(sys.stdin)["items"]
+        if any(r.get("kind") == "Job" and r.get("name") == sys.argv[1] for r in o["metadata"].get("ownerReferences") or [])]
+for o in sorted(pods, key=lambda o: o["metadata"].get("creationTimestamp", "")):
+    print(o["metadata"]["name"], o["metadata"]["uid"], (o.get("status") or {}).get("phase", "-"))' "$1"
 }
 
 # wait_for NAME ready|Succeeded SECONDS
@@ -256,14 +291,16 @@ fault() {
     local kind=$1 n=$2 victim name uid cg p comm
     case $kind in
     delete-pod)
-        # Not ledger-publish: a bare pod, nothing would recreate it.
-        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*') || { echo "no running victim, skipped"; return 0; }
+        # Every pod here has a controller that replaces it: the publisher
+        # is a Job (a bare pod evicted from a lost node is gone for good:
+        # the first chaos run lost its publisher that way).
+        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*|ledger-publish-.*') || { echo "no running victim, skipped"; return 0; }
         read -r name uid <<<"$victim"
         ctl delete pod "$name" -n ledgerline >/dev/null 2>&1 || return 0
         echo "deleted pod $name"
         ;;
     kill-process)
-        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*|ledger-publish') || { echo "no running victim, skipped"; return 0; }
+        victim=$(pick "$n" 'loopdb-0|loopmq-0|ledger-worker-.*|ledger-publish-.*') || { echo "no running victim, skipped"; return 0; }
         read -r name uid <<<"$victim"
         cg=$cgroups/lk-$uid
         case $name in
@@ -277,13 +314,13 @@ fault() {
         echo "kill -9 $comm (host pid $p) in $name"
         ;;
     oom)
-        victim=$(pick "$n" 'ledger-worker-.*|ledger-publish') || { echo "no running victim, skipped"; return 0; }
+        victim=$(pick "$n" 'ledger-worker-.*|ledger-publish-.*') || { echo "no running victim, skipped"; return 0; }
         read -r name uid <<<"$victim"
         cg=$cgroups/lk-$uid
         # Below what a running JVM holds: the kernel reclaims, fails, and
         # OOM-kills inside the write.
-        echo $((24 << 20)) >"$cg/memory.max" 2>/dev/null || return 0
-        echo "memory.max of $name lowered to 24M: oom_kill=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null || echo gone)"
+        echo $((8 << 20)) >"$cg/memory.max" 2>/dev/null || return 0
+        echo "memory.max of $name lowered to 8M: oom_kill=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null || echo gone)"
         ;;
     kill-agent)
         kill -9 "${pid[agent]}"; wait "${pid[agent]}" 2>/dev/null || true
@@ -370,11 +407,11 @@ if [ -z "$ledger" ]; then
     exit 0
 fi
 
-say "20 migrate, 30 fund (one-shot pods, as the owner)"
+say "20 migrate, 30 fund (jobs, as the owner)"
 ctl apply -f "$manifests/20-migrate.json"
-wait_for ledger-migrate Succeeded 240
+wait_job ledger-migrate 240
 ctl apply -f "$manifests/30-fund.json"
-wait_for ledger-fund Succeeded 240
+wait_job ledger-fund 240
 
 say "40 app: two workers settle what the publisher sends"
 ctl apply -f "$manifests/40-app.json"
@@ -384,7 +421,8 @@ if [ -n "${CHAOS_SEED:-}" ]; then
     wait_for loopdb-0 ready 180
     wait_for loopmq-0 ready 180
 fi
-wait_for ledger-publish Succeeded 600
+wait_job ledger-publish 600
+echo "publisher pods: $(job_pods ledger-publish | awk '{printf "%s(%s) ", $1, $3}')"
 for _ in $(seq 360); do ctl get rs ledger-worker -n ledgerline 2>/dev/null | grep -q ' 2/2 ' && break; sleep 0.5; done
 ctl get rs -n ledgerline
 
@@ -393,18 +431,21 @@ ok=""
 for attempt in $(seq 30); do
     ctl apply -f "$manifests/50-report.json" >/dev/null
     for _ in $(seq 240); do
-        read -r -a f <<<"$(pod_field ledger-report)"
-        case ${f[0]} in Succeeded | Failed) break ;; esac
+        read -r -a f <<<"$(job_state ledger-report)"
+        case ${f[0]} in Complete | Failed) break ;; esac
         sleep 0.5
     done
-    id=lk-$(ctl get pod ledger-report -n ledgerline -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["uid"])')
-    if [ "${f[0]}" = Succeeded ]; then
+    # backoffLimit 0: one pod, and its log is the report.
+    id=lk-$(job_pods ledger-report | awk 'NR == 1 {print $2}')
+    if [ "${f[0]}" = Complete ]; then
         "$LOOPBOX" --root "$lbroot" logs "$id" | grep -E 'journal|invariants'
         ok=yes
         break
     fi
     echo "report $attempt: $("$LOOPBOX" --root "$lbroot" logs "$id" 2>&1 | grep -E 'journal|VIOLATED|expected' | tr '\n' ' ')"
-    ctl delete pod ledger-report -n ledgerline >/dev/null
+    # Deleting the job deletes its pod (garbage collection by owner).
+    ctl delete job ledger-report -n ledgerline >/dev/null
+    for _ in $(seq 40); do [ -z "$(job_pods ledger-report)" ] && break; sleep 0.25; done
     sleep 2
 done
 [ -n "$ok" ] || { echo "the ledger never reached 3000 settled executions" >&2; exit 1; }
@@ -439,4 +480,5 @@ print(f"checked {n} processes: ok")
 PY
 
 say "done"
+ctl get jobs -n ledgerline
 ctl get pods -n ledgerline

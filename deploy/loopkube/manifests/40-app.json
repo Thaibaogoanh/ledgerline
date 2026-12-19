@@ -7,8 +7,11 @@
                                   "env": {"PGUSER": "ledger_worker", "PGPASSWORD_FILE": "/secrets/worker/password"},
                                   "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256},
                                   "volumes": [{"name": "worker", "mountPath": "/secrets/worker", "secret": "ledger-worker"}]}}}},
-  {"kind": "Pod", "metadata": {"name": "ledger-publish", "namespace": "ledgerline"},
-   "spec": {"image": "ledgerline-ledger", "restartPolicy": "OnFailure",
-            "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "publish", "--bus", "loopmq://loopmq:9092", "--trades", "3000", "--rate", "100", "--seed", "42", "--accounts", "20"],
-            "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256}}}
+  {"kind": "Job", "metadata": {"name": "ledger-publish", "namespace": "ledgerline"},
+   "spec": {"template": {"labels": {"job": "ledger-publish"},
+                          "spec": {
+                            "image": "ledgerline-ledger",
+                            "restartPolicy": "OnFailure",
+                            "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "publish", "--bus", "loopmq://loopmq:9092", "--trades", "3000", "--rate", "100", "--seed", "42", "--accounts", "20"],
+                            "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256}}}}}
 ]

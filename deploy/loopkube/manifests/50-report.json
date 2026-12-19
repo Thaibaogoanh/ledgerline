@@ -1,6 +1,9 @@
-{"kind": "Pod", "metadata": {"name": "ledger-report", "namespace": "ledgerline"},
- "spec": {"image": "ledgerline-ledger", "restartPolicy": "Never",
-          "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "report", "--db", "jdbc:postgresql://loopdb:5432/ledger?sslmode=verify-full&sslrootcert=/secrets/owner/ca.crt", "--accounts", "1-20", "--expect", "3000"],
-          "env": {"PGUSER": "ledger_owner", "PGPASSWORD_FILE": "/secrets/owner/password"},
-          "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256},
-          "volumes": [{"name": "owner", "mountPath": "/secrets/owner", "secret": "ledger-owner"}]}}
+{"kind": "Job", "metadata": {"name": "ledger-report", "namespace": "ledgerline"},
+ "spec": {"backoffLimit": 0, "template": {"labels": {"job": "ledger-report"},
+                        "spec": {
+                          "image": "ledgerline-ledger",
+                          "restartPolicy": "Never",
+                          "command": ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main", "report", "--db", "jdbc:postgresql://loopdb:5432/ledger?sslmode=verify-full&sslrootcert=/secrets/owner/ca.crt", "--accounts", "1-20", "--expect", "3000"],
+                          "env": {"PGUSER": "ledger_owner", "PGPASSWORD_FILE": "/secrets/owner/password"},
+                          "resources": {"milliCPU": 250, "memoryBytes": 536870912, "pids": 256},
+                          "volumes": [{"name": "owner", "mountPath": "/secrets/owner", "secret": "ledger-owner"}]}}}}

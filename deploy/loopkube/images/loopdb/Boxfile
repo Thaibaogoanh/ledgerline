@@ -1,0 +1,8 @@
+# loopdb-server and loopdb-tls in one image: the pod runs
+# loopdb-tls ... -- loopdb-server ..., so plain text to loopdb never leaves
+# the container (docs/ops/01-ledgerline-on-loopkube.md).
+# rootfs/ is assembled by build-images.sh: the two binaries and the shared
+# libraries ldd lists for them, nothing else (no shell, no package manager).
+FROM scratch
+COPY rootfs /
+ENTRYPOINT ["/bin/loopdb-tls", "--help"]

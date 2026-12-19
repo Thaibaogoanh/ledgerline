@@ -1,0 +1,4 @@
+# loopmq-broker and the C++ runtime it links (libstdc++, libgcc_s, libc).
+FROM scratch
+COPY rootfs /
+ENTRYPOINT ["/bin/loopmq-broker", "--data", "/data", "--host", "0.0.0.0", "--port", "9092"]

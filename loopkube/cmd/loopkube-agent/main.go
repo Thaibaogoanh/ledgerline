@@ -4,7 +4,7 @@
 //	loopkube-agent --api https://127.0.0.1:6443 --ca /etc/loopkube/ca.pem \
 //	    --token-file /etc/loopkube/token-node-node-1 \
 //	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
-//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]... \
+//	    [--net bridge] [--cpus 4] [--memory 8g] [--pids 4096] [--max-pods 110] [--label disk=ssd]... \
 //	    [--volume-root /var/lib/loopkube/volumes] [--pod-root /run/loopkube/pods] \
 //	    [--service-ip 10.88.0.1] [--service-proxy=true]
 //
@@ -95,6 +95,7 @@ func run() error {
 	cpus := flag.Float64("cpus", 1, "CPU capacity offered to pods, in cores")
 	memory := flag.String("memory", "1g", "memory capacity offered to pods")
 	maxPods := flag.Int64("max-pods", 110, "most pods on this node")
+	pids := flag.Int64("pids", 4096, "processes and threads offered to pods (pods that set resources.pids count against it)")
 	heartbeat := flag.Duration("heartbeat", 2*time.Second, "lease renewal period")
 	resync := flag.Duration("resync", time.Second, "longest time between reconciles")
 	backoffBase := flag.Duration("backoff-base", 10*time.Second, "first restart delay")
@@ -136,7 +137,7 @@ func run() error {
 		Node:        *node,
 		Client:      cl,
 		Runtime:     &agent.Loopbox{Binary: *loopbox, Root: *root, Store: *storeDir, Net: *netMode},
-		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem},
+		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem, Pids: *pids},
 		MaxPods:     *maxPods,
 		Labels:      labels,
 		VolumeRoot:  *volumeRoot,

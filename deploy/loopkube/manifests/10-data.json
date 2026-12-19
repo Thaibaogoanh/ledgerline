@@ -1,0 +1,25 @@
+[
+  {"kind": "Service", "metadata": {"name": "loopdb", "namespace": "ledgerline"},
+   "spec": {"selector": {"app": "loopdb"}, "port": 5432}},
+  {"kind": "StatefulSet", "metadata": {"name": "loopdb", "namespace": "ledgerline"},
+   "spec": {"replicas": 1, "volumeMount": "/data",
+            "template": {"labels": {"app": "loopdb"},
+                         "spec": {"image": "ledgerline-loopdb",
+                                  "command": ["/bin/loopdb-tls", "--listen", "0.0.0.0:5432", "--backend", "127.0.0.1:5433",
+                                              "--cert", "/secrets/loopdb/tls.crt", "--key", "/secrets/loopdb/tls.key", "--",
+                                              "/bin/loopdb-server", "--data", "/data/ledger.db",
+                                              "--auth-file", "/secrets/loopdb/users.auth", "--listen", "127.0.0.1:5433"],
+                                  "resources": {"milliCPU": 250, "memoryBytes": 268435456, "pids": 128},
+                                  "readinessProbe": {"tcpPort": 5432, "periodSeconds": 1},
+                                  "volumes": [{"name": "tls-and-users", "mountPath": "/secrets/loopdb", "secret": "loopdb-server"}]}}}},
+
+  {"kind": "Service", "metadata": {"name": "loopmq", "namespace": "ledgerline"},
+   "spec": {"selector": {"app": "loopmq"}, "port": 9092}},
+  {"kind": "StatefulSet", "metadata": {"name": "loopmq", "namespace": "ledgerline"},
+   "spec": {"replicas": 1, "volumeMount": "/data",
+            "template": {"labels": {"app": "loopmq"},
+                         "spec": {"image": "ledgerline-loopmq",
+                                  "command": ["/bin/loopmq-broker", "--data", "/data", "--host", "0.0.0.0", "--port", "9092"],
+                                  "resources": {"milliCPU": 250, "memoryBytes": 134217728, "pids": 64},
+                                  "readinessProbe": {"tcpPort": 9092, "periodSeconds": 1}}}}}
+]

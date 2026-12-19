@@ -160,6 +160,69 @@ jobs:
           if ip link show loopbr0 2>/dev/null; then echo "loopbr0 on the runner's own network"; exit 1; fi
           if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
 
+  ledgerline-on-loopkube:
+    # C1: Ledgerline deployed on loopkube with loopctl and JSON manifests:
+    # loopdb (behind loopdb-tls) and loopmq as StatefulSets, migrate and
+    # fund pods, two settlement workers and a publisher, then a report that
+    # demands exactly 2000 settled executions and the ledger invariants.
+    # Root, bridge networking, so inside a private network namespace only.
+    name: ledgerline / on loopkube (root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Cache Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('ledger/pom.xml', 'exchange/**/pom.xml') }}
+          restore-keys: maven-${{ runner.os }}-
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build loopbox, loopdb, loopmq-broker
+        run: |
+          (cd loopbox && cargo build --release --locked)
+          (cd loopdb && cargo build --release --bin loopdb-server --bin loopdb-passwd)
+          (cd loopmq && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel --target loopmq-broker)
+      - name: Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: loopkube/go.mod
+          cache: false
+      - name: Build loopkube, loopctl and loopdb-tls (static)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for c in loopkube-apiserver loopkube-scheduler loopkube-controller-manager loopkube-agent loopctl; do
+            (cd loopkube && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/$c" ./cmd/$c)
+          done
+          (cd loopdb/tls-proxy && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/loopdb-tls" .)
+      - name: Build the ledger and collect its jars
+        working-directory: ledger
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mvn -B -ntp -q package -DskipTests
+          mvn -B -ntp -q dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$RUNNER_TEMP/jars"
+          cp target/ledger-*.jar "$RUNNER_TEMP/jars/"
+          ls "$RUNNER_TEMP/jars"
+      - name: Ledgerline on loopkube (as root, private network namespace)
+        run: |
+          sudo env LOOPBOX="$GITHUB_WORKSPACE/loopbox/target/release/loopbox" \
+            LOOPDB_SERVER="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-server" \
+            LOOPDB_PASSWD="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-passwd" \
+            LOOPDB_TLS="$RUNNER_TEMP/bin/loopdb-tls" \
+            LOOPMQ_BROKER="$GITHUB_WORKSPACE/loopmq/build/loopmq-broker" \
+            LOOPKUBE_BIN="$RUNNER_TEMP/bin" LEDGER_JARS="$RUNNER_TEMP/jars" JAVA_HOME="$JAVA_HOME_21_X64" \
+            unshare -n sh -c 'ip link set lo up && exec "$0"' deploy/loopkube/demo.sh
+      - name: Nothing left behind
+        run: |
+          if ls -d /sys/fs/cgroup/loopbox/lk-* 2>/dev/null; then echo "stray cgroup"; exit 1; fi
+          if pgrep -fa 'loopkube-|loopdb-server|loopdb-tls|loopmq-broker|dev.ledgerline'; then echo "stray process"; exit 1; fi
+          if ls -d /tmp/ledgerline-c1.* /tmp/ledgerline-images.* /run/ledgerline-c1-* 2>/dev/null; then echo "stray state"; exit 1; fi
+          if ip link show loopbr0 2>/dev/null; then echo "loopbr0 on the runner's own network"; exit 1; fi
+          if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
+
   loopdb-compat:
     # The SQL layer against outside references: SQLite (differential) and
     # the real PostgreSQL JDBC driver.

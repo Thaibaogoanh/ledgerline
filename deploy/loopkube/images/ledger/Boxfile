@@ -1,0 +1,7 @@
+# The ledger CLI on a JRE made by jlink with only the modules it needs,
+# plus the libraries the JRE links. The pod's command picks the
+# subcommand (migrate, fund, settle, publish, report).
+FROM scratch
+COPY rootfs /
+ENV JAVA_TOOL_OPTIONS=-XX:+UseSerialGC -XX:MaxRAMPercentage=50 -Xshare:off
+ENTRYPOINT ["/jre/bin/java", "-cp", "/app/*", "dev.ledgerline.Main"]

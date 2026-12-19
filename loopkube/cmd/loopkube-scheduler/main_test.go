@@ -28,7 +28,7 @@ func TestRunNeedsAToken(t *testing.T) {
 	}
 	empty := filepath.Join(t.TempDir(), "token")
 	os.WriteFile(empty, []byte("\n"), 0o600)
-	if err := run([]string{"--token-file", empty}); err == nil || !strings.Contains(err.Error(), "empty") {
+	if err := run([]string{"--api", "http://127.0.0.1:6443", "--token-file", empty}); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty token file: %v", err)
 	}
 }

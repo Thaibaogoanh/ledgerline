@@ -1,6 +1,7 @@
 // loopkube-scheduler places pending pods on nodes.
 //
-//	loopkube-scheduler --api http://127.0.0.1:6443 --token-file /etc/loopkube/scheduler-token \
+//	loopkube-scheduler --api https://127.0.0.1:6443 --ca /etc/loopkube/ca.pem \
+//	    --token-file /etc/loopkube/token-scheduler \
 //	    [--lease-grace 40s] [--resync 1s]
 //
 // The token is read from a file (never from the command line) and must
@@ -20,7 +21,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -38,27 +38,21 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("loopkube-scheduler", flag.ContinueOnError)
-	apiURL := fs.String("api", "http://127.0.0.1:6443", "API server URL")
+	apiURL := fs.String("api", client.DefaultAPI, "API server URL")
+	caFile := fs.String("ca", "", "the cluster's CA certificate (required for https)")
 	tokenFile := fs.String("token-file", "", "file holding the scheduler's bearer token")
 	grace := fs.Duration("lease-grace", 40*time.Second, "a node whose heartbeat is older gets no new pods")
 	resync := fs.Duration("resync", time.Second, "longest time between scheduling rounds")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *tokenFile == "" {
-		return errors.New("--token-file is required")
-	}
-	raw, err := os.ReadFile(*tokenFile)
+	cl, err := client.Load(*apiURL, *tokenFile, *caFile)
 	if err != nil {
-		return fmt.Errorf("--token-file: %w", err)
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" {
-		return errors.New("the token file is empty")
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s := scheduler.New(scheduler.Config{Client: client.New(*apiURL, token), LeaseGrace: *grace, Resync: *resync})
+	s := scheduler.New(scheduler.Config{Client: cl, LeaseGrace: *grace, Resync: *resync})
 	log.Printf("scheduler, API %s", *apiURL)
 	return s.Run(ctx)
 }

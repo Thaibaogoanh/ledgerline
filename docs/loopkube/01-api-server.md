@@ -22,12 +22,16 @@ printf '%s\n' "$ADMIN_PW" | loopkube-apiserver migrate \
     --db 127.0.0.1:5433 --admin-user admin --admin-password-file - --api-user kube
 
 # Chạy. --db-ca bật TLS tới loopdb-tls và kiểm chứng chỉ theo CA đó.
+# Từ B6, phía client cũng là TLS: chứng chỉ, khóa và token do `init` tạo
+# (xem loopkube 06).
 loopkube-apiserver serve --db 127.0.0.1:5434 --db-ca ca.pem \
-    --db-user kube --db-password-file /run/secrets/kube-pw --listen 127.0.0.1:6443
+    --db-user kube --db-password-file /run/secrets/kube-pw --listen 127.0.0.1:6443 \
+    --tls-cert cluster/apiserver.pem --tls-key cluster/apiserver-key.pem --tokens-file cluster/tokens
 
-curl -X POST localhost:6443/api/v1/namespaces/default/pods \
-    -d '{"metadata":{"name":"web"},"spec":{"image":"nginx"}}'
-curl 'localhost:6443/api/v1/watch/pods?resourceVersion=1&timeoutSeconds=30'
+loopctl --api https://127.0.0.1:6443 --ca cluster/ca.pem --token-file cluster/token-admin \
+    apply -f web.json
+curl --cacert cluster/ca.pem -H "Authorization: Bearer $(cat cluster/token-admin)" \
+    'https://127.0.0.1:6443/api/v1/watch/pods?resourceVersion=1&timeoutSeconds=30'
 ```
 
 Mật khẩu chỉ đọc từ file hoặc stdin. Không có cờ `--db-password`, và test kiểm điều đó: một tham số dòng lệnh thì mọi user trên máy đều đọc được qua `/proc/<pid>/cmdline`.

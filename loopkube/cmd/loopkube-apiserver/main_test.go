@@ -119,7 +119,7 @@ func post(t *testing.T, url, body string) int {
 }
 
 func serveArgs(db *testdb.DB, extra ...string) []string {
-	return append([]string{"serve", "--insecure-no-auth", "--listen", "127.0.0.1:0", "--db", db.Addr, "--db-user", kube.Name, "--db-password-file", "-"}, extra...)
+	return append([]string{"serve", "--insecure-no-auth", "--insecure-http", "--listen", "127.0.0.1:0", "--db", db.Addr, "--db-user", kube.Name, "--db-password-file", "-"}, extra...)
 }
 
 func migrateDB(t *testing.T, bin string, db *testdb.DB, extra ...string) {
@@ -275,7 +275,7 @@ func TestPasswordNeverOnTheCommandLine(t *testing.T) {
 	}
 	empty := filepath.Join(t.TempDir(), "pw")
 	os.WriteFile(empty, nil, 0o600)
-	out, err = exec.Command(bin, "serve", "--insecure-no-auth", "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", empty).CombinedOutput()
+	out, err = exec.Command(bin, "serve", "--insecure-no-auth", "--insecure-http", "--db", "127.0.0.1:1", "--db-user", "kube", "--db-password-file", empty).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "empty") {
 		t.Fatalf("empty password file: %v %s", err, out)
 	}

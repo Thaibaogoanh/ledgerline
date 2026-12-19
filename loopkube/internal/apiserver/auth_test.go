@@ -1,7 +1,10 @@
 package apiserver
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"loopkube/internal/api"
@@ -72,5 +75,20 @@ func TestControllerRights(t *testing.T) {
 				t.Errorf("controller %s %s: %v", verb, r.Plural, err)
 			}
 		}
+	}
+}
+
+// Identify is exported (pki's tests use it): an empty token is no one,
+// whatever the HTTP layer does with blank headers.
+func TestIdentifyRefusesEmpty(t *testing.T) {
+	tokens, err := LoadTokens(strings.NewReader(fmt.Sprintf("%x admin\n", sha256.Sum256([]byte("tok")))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := tokens.Identify(""); ok || id != "" {
+		t.Fatalf("empty token: %q %v", id, ok)
+	}
+	if id, ok := tokens.Identify("tok"); !ok || id != Admin {
+		t.Fatalf("tok: %q %v", id, ok)
 	}
 }

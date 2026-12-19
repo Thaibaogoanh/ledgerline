@@ -16,11 +16,14 @@ Test: [agent_test.go](../../loopkube/internal/agent/agent_test.go) (runtime gi�
 
 ```bash
 # Trên API server: file token chỉ chứa SHA-256 của token, không chứa token.
+# Từ B6, `loopkube-apiserver init` tạo file này cùng CA và chứng chỉ (loopkube 06).
 printf '%s' "$NODE1_TOKEN" | sha256sum | awk '{print $1" node:node-1"}' >> tokens
-loopkube-apiserver serve --tokens-file tokens --db ... --db-user kube --db-password-file pw
+loopkube-apiserver serve --tokens-file tokens --tls-cert apiserver.pem --tls-key apiserver-key.pem \
+    --db ... --db-user kube --db-password-file pw
 
 # Trên node (root, vì loopbox cần root):
-loopkube-agent --api http://10.0.0.1:6443 --token-file /etc/loopkube/node-token \
+loopkube-agent --api https://10.0.0.1:6443 --ca /etc/loopkube/ca.pem \
+    --token-file /etc/loopkube/token-node-node-1 \
     --node node-1 --loopbox /usr/local/bin/loopbox --cpus 4 --memory 8g
 ```
 

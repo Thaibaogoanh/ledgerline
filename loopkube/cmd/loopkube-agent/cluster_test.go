@@ -8,8 +8,10 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -25,6 +27,7 @@ import (
 	"loopkube/internal/client"
 	"loopkube/internal/controller"
 	"loopkube/internal/pg"
+	"loopkube/internal/pki"
 	"loopkube/internal/scheduler"
 	"loopkube/internal/store"
 	"loopkube/internal/testdb"
@@ -83,9 +86,31 @@ func TestControllersOnLoopbox(t *testing.T) {
 	}
 	srv := apiserver.New(st)
 	srv.Tokens = tokens
-	ts := httptest.NewServer(srv)
+	// Over TLS, as a real cluster runs: a certificate from the cluster's
+	// own CA, which the agents are given with --ca (B6).
+	pkiDir := filepath.Join(t.TempDir(), "pki")
+	if _, err := pki.Init(pkiDir, pki.InitOptions{IPs: []net.IP{net.ParseIP("127.0.0.1")}}); err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(pkiDir, pki.CAFile)
+	cert, err := tls.LoadX509KeyPair(filepath.Join(pkiDir, pki.ServerFile), filepath.Join(pkiDir, pki.ServerKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+	ts.StartTLS()
 	defer ts.Close()
-	adm := client.New(ts.URL, "admin-token")
+	as := func(token string) *client.Client {
+		f := filepath.Join(t.TempDir(), "token")
+		os.WriteFile(f, []byte(token+"\n"), 0o600)
+		c, err := client.Load(ts.URL, f, caFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	adm := as("admin-token")
 
 	agentBin := os.Getenv("LOOPKUBE_AGENT_BIN")
 	if agentBin == "" {
@@ -97,7 +122,7 @@ func TestControllersOnLoopbox(t *testing.T) {
 	startAgent := func(n *testNode) {
 		tokenFile := filepath.Join(t.TempDir(), "token")
 		os.WriteFile(tokenFile, []byte(n.name+"-token\n"), 0o600)
-		cmd := exec.Command(agentBin, "--api", ts.URL, "--token-file", tokenFile, "--node", n.name,
+		cmd := exec.Command(agentBin, "--api", ts.URL, "--ca", caFile, "--token-file", tokenFile, "--node", n.name,
 			"--loopbox", bin, "--root", n.lb.Root, "--store", n.lb.Store, "--net", "none", "--volume-root", n.volumes, "--pod-root", n.podRoot,
 			"--resync", "200ms", "--heartbeat", "300ms", "--cpus", "2", "--memory", "1g")
 		if testing.Verbose() {
@@ -118,11 +143,11 @@ func TestControllersOnLoopbox(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		scheduler.New(scheduler.Config{Client: client.New(ts.URL, "sched-token"), Resync: 200 * time.Millisecond, LeaseGrace: 2 * time.Second}).Run(bg)
+		scheduler.New(scheduler.Config{Client: as("sched-token"), Resync: 200 * time.Millisecond, LeaseGrace: 2 * time.Second}).Run(bg)
 	}()
 	go func() {
 		defer wg.Done()
-		controller.New(controller.Config{Client: client.New(ts.URL, "ctl-token"), Resync: 200 * time.Millisecond,
+		controller.New(controller.Config{Client: as("ctl-token"), Resync: 200 * time.Millisecond,
 			LeaseGrace: 2 * time.Second, EvictAfter: 2 * time.Second}).Run(bg)
 	}()
 

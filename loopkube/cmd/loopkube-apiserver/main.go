@@ -1,8 +1,11 @@
 // loopkube-apiserver serves loopkube's REST API, keeping all state in
 // loopdb.
 //
+//	loopkube-apiserver init    --dir DIR --san 10.0.0.5 --san api.local [--node node-1]...
 //	loopkube-apiserver migrate --db HOST:PORT --admin-user U --admin-password-file F --api-user kube [--db-ca CA.pem]
 //	loopkube-apiserver serve   --db HOST:PORT --db-user kube --db-password-file F [--db-ca CA.pem]
+//	                           --tls-cert DIR/apiserver.pem --tls-key DIR/apiserver-key.pem
+//	                           --tokens-file DIR/tokens
 //	                           [--listen 127.0.0.1:6443] [--retain 100000] [--compact-every 1m]
 //
 // Passwords are read from a file ("-" for stdin), never from the command
@@ -10,10 +13,15 @@
 // --db-ca the connection to loopdb is TLS (through loopdb-tls), verified
 // against that CA.
 //
-// Requests carry bearer tokens (--tokens-file holds only their SHA-256).
-// The identities are admin, scheduler, controller and node:<name>; B6
-// adds TLS. Until then keep --listen on
-// loopback: tokens over plain HTTP can be sniffed.
+// init makes the cluster's own CA, the API server's certificate (signed
+// by it, for the --san names) and one random token per identity, in a new
+// directory; it prints file names only, never a token.
+//
+// serve speaks TLS 1.3 only. Requests carry bearer tokens (--tokens-file
+// holds only their SHA-256); the identities are admin, scheduler,
+// controller and node:<name>. Plain HTTP exists for tests, and only on
+// loopback (--insecure-http): a token over HTTP on a network is a token
+// given away.
 package main
 
 import (
@@ -30,12 +38,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"loopkube/internal/api"
 	"loopkube/internal/apiserver"
+	"loopkube/internal/client"
 	"loopkube/internal/pg"
+	"loopkube/internal/pki"
 	"loopkube/internal/store"
 )
 
@@ -46,6 +58,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "init":
+		err = initCluster(os.Args[2:])
 	case "migrate":
 		err = migrate(os.Args[2:])
 	case "serve":
@@ -60,7 +74,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: loopkube-apiserver migrate|serve [flags] (see -h)")
+	fmt.Fprintln(os.Stderr, "usage: loopkube-apiserver init|migrate|serve [flags] (see -h)")
 	os.Exit(2)
 }
 
@@ -143,7 +157,10 @@ func migrate(args []string) error {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:6443", "HTTP address (keep it on loopback until B6 adds TLS and tokens)")
+	listen := fs.String("listen", "127.0.0.1:6443", "address to serve on")
+	certFile := fs.String("tls-cert", "", "the API server's certificate (apiserver.pem from init)")
+	keyFile := fs.String("tls-key", "", "its private key (apiserver-key.pem from init; mode 0600)")
+	plain := fs.Bool("insecure-http", false, "serve plain HTTP instead of TLS: tests only, and only on a loopback address")
 	db := fs.String("db", "", "loopdb address host:port")
 	user := fs.String("db-user", "", "loopdb user")
 	pwFile := fs.String("db-password-file", "", "file holding the password (- for stdin)")
@@ -171,6 +188,10 @@ func serve(args []string) error {
 	case !*noAuth:
 		return errors.New("--tokens-file is required (or --insecure-no-auth, for tests)")
 	}
+	tlsConf, err := serverTLS(*listen, *certFile, *keyFile, *plain)
+	if err != nil {
+		return err
+	}
 	cfg, err := dbConfig(*db, *user, *pwFile, *ca)
 	if err != nil {
 		return err
@@ -181,6 +202,11 @@ func serve(args []string) error {
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
+	}
+	if tlsConf != nil {
+		ln = tls.NewListener(ln, tlsConf)
+	} else {
+		log.Printf("WARNING: plain HTTP (--insecure-http): tests only")
 	}
 	// Tests and scripts read the real address from this line (port 0).
 	log.Printf("listening on %s", ln.Addr())
@@ -231,4 +257,80 @@ func serve(args []string) error {
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return hs.Shutdown(shutdown)
+}
+
+// serverTLS checks how serve is asked to listen: TLS with a certificate
+// and a key nobody else can read, or, for tests, plain HTTP on loopback.
+func serverTLS(listen, certFile, keyFile string, plain bool) (*tls.Config, error) {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return nil, fmt.Errorf("--listen: %w", err)
+	}
+	if plain {
+		if certFile != "" || keyFile != "" {
+			return nil, errors.New("--insecure-http and --tls-cert/--tls-key exclude each other")
+		}
+		if !client.Loopback(host) {
+			return nil, fmt.Errorf("--insecure-http only on a loopback address, not %q: tokens would cross the network in clear text", host)
+		}
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("--tls-cert and --tls-key are required (from `loopkube-apiserver init`; --insecure-http on loopback is for tests)")
+	}
+	if err := pki.CheckPrivate(keyFile); err != nil {
+		return nil, fmt.Errorf("--tls-key: %w", err)
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("--tls-cert/--tls-key: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}, nil
+}
+
+// listFlag collects a repeatable flag.
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+func initCluster(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	dir := fs.String("dir", "", "new (or empty) directory for the CA, the API server's certificate and the tokens")
+	name := fs.String("name", "loopkube-ca", "the CA's name")
+	var sans, nodes listFlag
+	fs.Var(&sans, "san", "a DNS name or IP address clients reach the API server at (repeatable)")
+	fs.Var(&nodes, "node", "a node to make a token for (repeatable)")
+	fs.Parse(args)
+	if *dir == "" {
+		return errors.New("--dir is required")
+	}
+	o := pki.InitOptions{Name: *name}
+	for _, san := range sans {
+		if ip := net.ParseIP(san); ip != nil {
+			o.IPs = append(o.IPs, ip)
+		} else if err := api.ValidName(san); err == nil {
+			o.DNSNames = append(o.DNSNames, san)
+		} else {
+			return fmt.Errorf("--san %q is neither an IP address nor a DNS name", san)
+		}
+	}
+	if len(sans) == 0 {
+		return errors.New("--san is required (e.g. --san 127.0.0.1 --san localhost): the names clients will use")
+	}
+	for _, n := range nodes {
+		if err := api.ValidName(n); err != nil {
+			return fmt.Errorf("--node: %v", err)
+		}
+	}
+	o.Nodes = nodes
+	files, err := pki.Init(*dir, o)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		fmt.Printf("wrote %s\n", filepath.Join(*dir, f))
+	}
+	fmt.Printf("give each component only its own token-* file and %s; keep %s off the API server's machine once done\n", pki.CAFile, pki.CAKeyFile)
+	return nil
 }

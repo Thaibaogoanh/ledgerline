@@ -1,7 +1,8 @@
 // loopkube-agent runs on each node: it registers the node, renews its
 // lease, and runs the pods bound to it with loopbox.
 //
-//	loopkube-agent --api http://127.0.0.1:6443 --token-file /etc/loopkube/node-token \
+//	loopkube-agent --api https://127.0.0.1:6443 --ca /etc/loopkube/ca.pem \
+//	    --token-file /etc/loopkube/token-node-node-1 \
 //	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
 //	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]... \
 //	    [--volume-root /var/lib/loopkube/volumes] [--pod-root /run/loopkube/pods] \
@@ -82,7 +83,8 @@ func (l labelFlag) Set(s string) error {
 }
 
 func run() error {
-	apiURL := flag.String("api", "http://127.0.0.1:6443", "API server URL")
+	apiURL := flag.String("api", client.DefaultAPI, "API server URL")
+	caFile := flag.String("ca", "", "the cluster's CA certificate (required for https)")
 	tokenFile := flag.String("token-file", "", "file holding this node's bearer token")
 	node := flag.String("node", "", "node name (the token must be node:<name>)")
 	loopbox := flag.String("loopbox", "loopbox", "loopbox binary")
@@ -111,13 +113,9 @@ func run() error {
 	if *netMode != "bridge" && *netMode != "none" {
 		return fmt.Errorf("--net must be bridge or none")
 	}
-	raw, err := os.ReadFile(*tokenFile)
+	cl, err := client.Load(*apiURL, *tokenFile, *caFile)
 	if err != nil {
-		return fmt.Errorf("--token-file: %w", err)
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" {
-		return errors.New("the token file is empty")
+		return err
 	}
 	mem, err := parseSize(*memory)
 	if err != nil {
@@ -130,7 +128,6 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cl := client.New(*apiURL, token)
 	if *serviceProxy {
 		p := proxy.New(proxy.Config{Client: cl, Node: *node, ListenIP: *serviceIP, Resync: *resync})
 		go p.Run(ctx)

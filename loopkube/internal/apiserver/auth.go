@@ -85,7 +85,16 @@ func LoadTokens(r io.Reader) (*Tokens, error) {
 // caller sent, nothing about stored tokens.
 func (t *Tokens) authenticate(r *http.Request) (Identity, bool) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || token == "" {
+	if !ok {
+		return "", false
+	}
+	return t.Identify(token)
+}
+
+// Identify maps a token to its identity. The map is keyed by the hash, so
+// the lookup never compares the token itself byte by byte.
+func (t *Tokens) Identify(token string) (Identity, bool) {
+	if token == "" {
 		return "", false
 	}
 	id, ok := t.byHash[sha256.Sum256([]byte(token))]

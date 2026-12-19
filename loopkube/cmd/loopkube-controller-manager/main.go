@@ -1,8 +1,8 @@
 // loopkube-controller-manager runs the control loops: ReplicaSet,
 // StatefulSet, node lifecycle and garbage collection.
 //
-//	loopkube-controller-manager --api http://127.0.0.1:6443 \
-//	    --token-file /etc/loopkube/controller-token \
+//	loopkube-controller-manager --api https://127.0.0.1:6443 --ca /etc/loopkube/ca.pem \
+//	    --token-file /etc/loopkube/token-controller \
 //	    [--lease-grace 40s] [--evict-after 5m] [--resync 1s]
 //
 // The token is read from a file and must belong to the identity
@@ -19,7 +19,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -37,7 +36,8 @@ func main() {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("loopkube-controller-manager", flag.ContinueOnError)
-	apiURL := fs.String("api", "http://127.0.0.1:6443", "API server URL")
+	apiURL := fs.String("api", client.DefaultAPI, "API server URL")
+	caFile := fs.String("ca", "", "the cluster's CA certificate (required for https)")
 	tokenFile := fs.String("token-file", "", "file holding the controller's bearer token")
 	grace := fs.Duration("lease-grace", 40*time.Second, "a node whose heartbeat is older becomes NotReady")
 	evict := fs.Duration("evict-after", 5*time.Minute, "how long a node is NotReady before its pods are deleted")
@@ -45,23 +45,16 @@ func run(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *tokenFile == "" {
-		return errors.New("--token-file is required")
-	}
-	raw, err := os.ReadFile(*tokenFile)
-	if err != nil {
-		return fmt.Errorf("--token-file: %w", err)
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" {
-		return errors.New("the token file is empty")
-	}
 	if *evict < *grace {
 		return errors.New("--evict-after shorter than --lease-grace would evict before a node is even NotReady for long")
 	}
+	cl, err := client.Load(*apiURL, *tokenFile, *caFile)
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	m := controller.New(controller.Config{Client: client.New(*apiURL, token), LeaseGrace: *grace, EvictAfter: *evict, Resync: *resync})
+	m := controller.New(controller.Config{Client: cl, LeaseGrace: *grace, EvictAfter: *evict, Resync: *resync})
 	log.Printf("controller manager, API %s", *apiURL)
 	return m.Run(ctx)
 }

@@ -10,11 +10,20 @@ import (
 // MountPath (loopbox --volume). The data stays on that node when the pod
 // is deleted; a later pod with the same volume name, on the same node,
 // finds it.
+//
+// With Secret set it is a secret volume instead: one file per key of that
+// Secret (same namespace), written by the agent to a tmpfs and mounted
+// read-only. It lives as long as the pod's container.
 type PodVolume struct {
 	Name      string `json:"name"`
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
+	Secret    string `json:"secret,omitempty"`
 }
+
+// HostsPath is where the agent mounts the pod's hosts file (the services'
+// names); no volume may take it.
+const HostsPath = "/etc/hosts"
 
 // NodeNameKey in a nodeSelector matches the node's name, not a label. A
 // node can change its own labels; it cannot change its name, so a pin made
@@ -86,6 +95,14 @@ func validateVolumes(vs []PodVolume) error {
 		}
 		if err := validPath(v.MountPath); err != nil {
 			return fmt.Errorf("volume %s: mountPath %v", v.Name, err)
+		}
+		if v.MountPath == HostsPath {
+			return fmt.Errorf("volume %s: %s is the agent's (the services' names)", v.Name, HostsPath)
+		}
+		if v.Secret != "" {
+			if err := ValidName(v.Secret); err != nil {
+				return fmt.Errorf("volume %s: secret %v", v.Name, err)
+			}
 		}
 		if names[v.Name] || paths[v.MountPath] {
 			return fmt.Errorf("volume %s or its mountPath appears twice", v.Name)

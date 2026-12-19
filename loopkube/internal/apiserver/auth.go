@@ -159,6 +159,18 @@ func authorize(id Identity, verb string, res api.Resource, name string) (store.G
 		if (verb == verbCreate || verb == verbUpdate || verb == verbUpdateStatus) && name == node {
 			return nil, nil
 		}
+	case "services", "endpoints":
+		// The node's proxy and the pods' /etc/hosts.
+		if read {
+			return nil, nil
+		}
+	case "secrets":
+		// One secret by name, and only one a pod bound to this node
+		// uses: the get handler checks that against the stored pods
+		// (nodeMayReadSecret). Never a list or a watch.
+		if verb == verbGet {
+			return nil, nil
+		}
 	case "pods":
 		if read {
 			return nil, nil
@@ -178,8 +190,8 @@ func authorize(id Identity, verb string, res api.Resource, name string) (store.G
 
 // controllerRights: the controllers read what they reconcile, create and
 // delete pods (ReplicaSet, StatefulSet, eviction of a lost node's pods),
-// and write the status of what they own: replica sets, stateful sets, and
-// nodes (NotReady when the lease expires). Never secrets, never binding,
+// write the status of what they own: replica sets, stateful sets, and
+// nodes (NotReady when the lease expires), and write endpoints whole. Never secrets, never binding,
 // never a spec they do not own.
 func controllerRights(verb string, res api.Resource, name string, read bool) error {
 	switch res.Plural {
@@ -189,6 +201,15 @@ func controllerRights(verb string, res api.Resource, name string, read bool) err
 		}
 	case "pods":
 		if read || verb == verbCreate || verb == verbDelete {
+			return nil
+		}
+	case "services":
+		if read {
+			return nil
+		}
+	case "endpoints":
+		// The endpoints controller owns them whole.
+		if read || verb == verbCreate || verb == verbUpdate || verb == verbDelete {
 			return nil
 		}
 	}

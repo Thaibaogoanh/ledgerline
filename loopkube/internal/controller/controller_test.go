@@ -583,3 +583,134 @@ func TestNotReadyIsNotEvictedBeforeItsTime(t *testing.T) {
 		t.Fatalf("evicted before evict-after: %v, %d", err, m.Evicted.Load())
 	}
 }
+
+var (
+	svcRes2 = svcRes
+	epRes2  = epRes
+)
+
+func (c *cluster) endpointsOf(name string) ([]string, *api.Object) {
+	c.t.Helper()
+	o, err := c.admin.Get(ctx, epRes2, "default", name)
+	if client.Code(err) == 404 {
+		return nil, nil
+	}
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	spec, _ := api.Decode[api.EndpointsSpec](o.Spec)
+	var out []string
+	for _, a := range spec.Addresses {
+		out = append(out, fmt.Sprintf("%s=%s:%d@%s", a.Pod, a.IP, a.Port, a.Node))
+	}
+	return out, o
+}
+
+func TestEndpointsFollowReadyPods(t *testing.T) {
+	c := newCluster(t)
+	c.node("n1", time.Now().Add(time.Hour))
+	svc := c.create(svcRes2, "web", api.ServiceSpec{Selector: map[string]string{"app": "web"}, Port: 80, TargetPort: 8080})
+	labelled := func(name string, labels map[string]string) {
+		if _, err := c.admin.Create(ctx, podsRes, "default", &api.Object{Metadata: api.Meta{Name: name, Labels: labels}, Spec: api.Encode(api.PodSpec{Image: "i"})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web := map[string]string{"app": "web", "tier": "front"}
+	labelled("a", web)
+	labelled("b", web)
+	labelled("unbound", web)
+	labelled("other", map[string]string{"app": "db"})
+	if _, err := c.admin.Create(ctx, podsRes, "elsewhere", &api.Object{Metadata: api.Meta{Name: "x", Labels: web}, Spec: api.Encode(api.PodSpec{Image: "i"})}); err != nil {
+		t.Fatal(err)
+	}
+	// Bound, Ready, with an IP: everything but the namespace.
+	if _, err := c.admin.Bind(ctx, "elsewhere", "x", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if x, err := c.admin.Get(ctx, podsRes, "elsewhere", "x"); err != nil {
+		t.Fatal(err)
+	} else {
+		x.Status = api.Encode(api.PodStatus{Phase: api.PodRunning, Ready: true, PodIP: "10.88.0.8"})
+		if _, err := c.admin.UpdateStatus(ctx, podsRes, x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"a", "b", "other"} {
+		c.bind(name, "n1")
+	}
+	up := func(name, ip string) { c.setPod(name, api.PodStatus{Phase: api.PodRunning, Ready: true, PodIP: ip}) }
+	up("a", "10.88.0.2")
+	up("b", "10.88.0.3")
+	up("other", "10.88.0.4")
+	c.setPod("unbound", api.PodStatus{Phase: api.PodRunning, Ready: true, PodIP: "10.88.0.9"}) // not bound: never counts
+	c.start(nil)
+
+	want := func(addrs ...string) func() bool {
+		return func() bool {
+			got, _ := c.endpointsOf("web")
+			return strings.Join(got, " ") == strings.Join(addrs, " ")
+		}
+	}
+	eventually(t, 10*time.Second, "a and b", want("a=10.88.0.2:8080@n1", "b=10.88.0.3:8080@n1"))
+	// No targetPort: the pods' port is the service's.
+	c.create(svcRes2, "plain", api.ServiceSpec{Selector: map[string]string{"app": "web"}, Port: 81})
+	eventually(t, 10*time.Second, "plain on port 81", func() bool {
+		got, _ := c.endpointsOf("plain")
+		return strings.Join(got, " ") == "a=10.88.0.2:81@n1 b=10.88.0.3:81@n1"
+	})
+	_, ep := c.endpointsOf("web")
+	if r := controllerOf(ep); r == nil || r.UID != svc.Metadata.UID || r.Kind != "Service" {
+		t.Fatalf("owner %+v", ep.Metadata.OwnerReferences)
+	}
+
+	// Not Ready, then back; no IP; finished.
+	c.setPod("b", api.PodStatus{Phase: api.PodRunning, Ready: false, PodIP: "10.88.0.3"})
+	eventually(t, 10*time.Second, "b not ready", want("a=10.88.0.2:8080@n1"))
+	up("b", "10.88.0.3")
+	eventually(t, 10*time.Second, "b ready again", want("a=10.88.0.2:8080@n1", "b=10.88.0.3:8080@n1"))
+	c.setPod("a", api.PodStatus{Phase: api.PodRunning, Ready: true})
+	eventually(t, 10*time.Second, "a without an IP", want("b=10.88.0.3:8080@n1"))
+	c.setPod("b", api.PodStatus{Phase: api.PodSucceeded, Ready: true, PodIP: "10.88.0.3"})
+	eventually(t, 10*time.Second, "b finished", want())
+	if got, ep := c.endpointsOf("web"); ep == nil || len(got) != 0 {
+		t.Fatalf("an empty service keeps an empty endpoints object: %v %v", got, ep)
+	}
+
+	// The service goes: so do its endpoints. Made again under the same
+	// name: new endpoints, owned by the new uid.
+	if err := c.admin.Delete(ctx, svcRes2, "default", "web", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "endpoints collected", func() bool { _, ep := c.endpointsOf("web"); return ep == nil })
+	up("a", "10.88.0.2")
+	again := c.create(svcRes2, "web", api.ServiceSpec{Selector: map[string]string{"tier": "front"}, Port: 80, TargetPort: 8080})
+	eventually(t, 10*time.Second, "new endpoints", func() bool {
+		got, ep := c.endpointsOf("web")
+		return ep != nil && controllerOf(ep).UID == again.Metadata.UID && strings.Join(got, " ") == "a=10.88.0.2:8080@n1"
+	})
+}
+
+// Endpoints left by an older service of the same name (the controller was
+// down while it was deleted and made again) are taken over, not left with
+// the old owner.
+func TestEndpointsOfAnOlderServiceAreTakenOver(t *testing.T) {
+	c := newCluster(t)
+	svc := c.create(svcRes2, "web", api.ServiceSpec{Selector: map[string]string{"app": "web"}, Port: 80})
+	// Exactly what the new service wants (no pods), only the owner is old:
+	// the owner alone must be reason enough to write.
+	old, err := c.admin.Create(ctx, epRes2, "default", &api.Object{Metadata: api.Meta{Name: "web",
+		OwnerReferences: []api.OwnerReference{{Kind: "Service", Name: "web", UID: "00000000-0000-4000-8000-000000000000", Controller: true}}},
+		Spec: api.Encode(api.EndpointsSpec{Addresses: []api.EndpointAddress{}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.start(nil)
+	eventually(t, 10*time.Second, "taken over", func() bool {
+		got, ep := c.endpointsOf("web")
+		return ep != nil && controllerOf(ep).UID == svc.Metadata.UID && len(got) == 0
+	})
+	// Taken over means rewritten in place, not deleted and made again.
+	if _, ep := c.endpointsOf("web"); ep.Metadata.UID != old.Metadata.UID {
+		t.Fatal("the old endpoints were deleted and made again")
+	}
+}

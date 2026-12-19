@@ -72,7 +72,7 @@ Ghi vào volume `:ro` thất bại, và file trên host không đổi.
 
 ## 4. Volume là một file
 
-loopkube cần đặt `/etc/hosts` của pod (tên Service → địa chỉ proxy trên node, mốc B5 của loopkube). Mount cả thư mục `/etc` của host vào thì quá nhiều. Vì vậy HOST được phép là một file thường, bind đè lên đúng một file:
+loopkube cần đặt `/etc/hosts` của pod (tên Service → địa chỉ proxy trên node, [loopkube 05](../loopkube/05-services-secrets.md)). Mount cả thư mục `/etc` của host vào thì quá nhiều. Vì vậy HOST được phép là một file thường, bind đè lên đúng một file:
 
 ```bash
 sudo loopbox run --image app --volume /run/loopkube/pods/<uid>/hosts:/etc/hosts:ro -- app

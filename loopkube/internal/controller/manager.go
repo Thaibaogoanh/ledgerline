@@ -51,6 +51,7 @@ type Config struct {
 type Manager struct {
 	cfg                       Config
 	nodes, pods, rsets, ssets *client.Informer
+	svcs, eps                 *client.Informer
 
 	Created, Deleted, Evicted atomic.Int64
 }
@@ -60,6 +61,8 @@ var (
 	nodesRes, _ = api.ResourceByPlural("nodes")
 	rsRes, _    = api.ResourceByPlural("replicasets")
 	ssRes, _    = api.ResourceByPlural("statefulsets")
+	svcRes, _   = api.ResourceByPlural("services")
+	epRes, _    = api.ResourceByPlural("endpoints")
 )
 
 func New(cfg Config) *Manager {
@@ -84,6 +87,8 @@ func New(cfg Config) *Manager {
 		pods:  client.NewInformer(cfg.Client, podsRes, ""),
 		rsets: client.NewInformer(cfg.Client, rsRes, ""),
 		ssets: client.NewInformer(cfg.Client, ssRes, ""),
+		svcs:  client.NewInformer(cfg.Client, svcRes, ""),
+		eps:   client.NewInformer(cfg.Client, epRes, ""),
 	}
 }
 
@@ -114,7 +119,7 @@ func (m *Manager) Run(ctx context.Context) error {
 // pods, the collection that changes most.
 func (m *Manager) sync(ctx context.Context) (bool, error) {
 	anyChanged := false
-	for _, in := range []*client.Informer{m.nodes, m.rsets, m.ssets} {
+	for _, in := range []*client.Informer{m.nodes, m.rsets, m.ssets, m.svcs, m.eps} {
 		changed, err := in.Sync(ctx, 0)
 		if err != nil {
 			return false, err
@@ -143,6 +148,7 @@ func (m *Manager) Round(ctx context.Context) error {
 		m.replicaSets(ctx),
 		m.statefulSets(ctx),
 		m.nodeLifecycle(ctx),
+		m.endpoints(ctx),
 		m.collectGarbage(ctx),
 	)
 }
@@ -206,7 +212,12 @@ func (m *Manager) createPod(ctx context.Context, owner *api.Object, name string,
 // deletePod deletes exactly this version of the pod. A 404 or 409 means
 // it is gone or was replaced meanwhile: nothing to do.
 func (m *Manager) deletePod(ctx context.Context, p *api.Object, why string) error {
-	err := m.cfg.Client.Delete(ctx, podsRes, p.Metadata.Namespace, p.Metadata.Name, p.Metadata.ResourceVersion)
+	return m.deleteObject(ctx, m.pods, podsRes, p, why)
+}
+
+// deleteObject deletes exactly this version of an object.
+func (m *Manager) deleteObject(ctx context.Context, in *client.Informer, res api.Resource, p *api.Object, why string) error {
+	err := m.cfg.Client.Delete(ctx, res, p.Metadata.Namespace, p.Metadata.Name, p.Metadata.ResourceVersion)
 	switch client.Code(err) {
 	case 0:
 		if err != nil {
@@ -217,9 +228,11 @@ func (m *Manager) deletePod(ctx context.Context, p *api.Object, why string) erro
 	default:
 		return err
 	}
-	m.Deleted.Add(1)
-	m.pods.Drop(p)
-	m.cfg.Log.Printf("deleted pod %s/%s: %s", p.Metadata.Namespace, p.Metadata.Name, why)
+	if res == podsRes {
+		m.Deleted.Add(1)
+	}
+	in.Drop(p)
+	m.cfg.Log.Printf("deleted %s %s/%s: %s", res.Kind, p.Metadata.Namespace, p.Metadata.Name, why)
 	return nil
 }
 

@@ -141,11 +141,23 @@ jobs:
             LOOPKUBE_AGENT_BIN="$RUNNER_TEMP/loopkube-agent" \
             LOOPKUBE_REQUIRE_DB=1 LOOPKUBE_REQUIRE_LOOPBOX=1 \
             "$RUNNER_TEMP/agenttest" -test.v -test.count=1 -test.timeout 10m
+      - name: Services and secrets, bridge networking in a private network namespace (as root)
+        # loopbr0, the veths and the proxy's 10.88.0.1 exist only inside
+        # this namespace; the test refuses to run outside one.
+        working-directory: loopkube/cmd/loopkube-agent
+        run: |
+          sudo env LOOPDB_SERVER="$GITHUB_WORKSPACE/loopdb/target/release/loopdb-server" \
+            LOOPKUBE_LOOPBOX="$GITHUB_WORKSPACE/loopbox/target/release/loopbox" \
+            LOOPKUBE_AGENT_BIN="$RUNNER_TEMP/loopkube-agent" \
+            LOOPKUBE_REQUIRE_DB=1 LOOPKUBE_REQUIRE_LOOPBOX=1 LOOPKUBE_REQUIRE_NETNS=1 \
+            unshare -n sh -c 'ip link set lo up && exec "$0" -test.v -test.count=1 -test.run TestServicesOnLoopbox -test.timeout 10m' \
+            "$RUNNER_TEMP/agenttest"
       - name: No stray containers, cgroups, processes or state left behind
         run: |
           if ls -d /sys/fs/cgroup/loopbox/lk-* 2>/dev/null; then echo "stray cgroup"; exit 1; fi
-          if pgrep -fa '^sleep 1000$|loopkube-agent'; then echo "stray process"; exit 1; fi
-          if ls -d /tmp/loopkube-agent-* /tmp/loopkube-b4-* 2>/dev/null; then echo "stray state root or image store"; exit 1; fi
+          if pgrep -fa '^sleep 1000$|httpd|loopkube-agent'; then echo "stray process"; exit 1; fi
+          if ls -d /tmp/loopkube-agent-* /tmp/loopkube-b4-* /tmp/loopkube-b5-* /run/loopkube-* 2>/dev/null; then echo "stray state root, image store or pod root"; exit 1; fi
+          if ip link show loopbr0 2>/dev/null; then echo "loopbr0 on the runner's own network"; exit 1; fi
           if grep ' overlay ' /proc/self/mountinfo | grep loopbox; then echo "stray overlay mount"; exit 1; fi
 
   loopdb-compat:

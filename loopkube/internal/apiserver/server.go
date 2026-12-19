@@ -195,6 +195,12 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	if _, ok := allow(w, r, verbGet, res, r.PathValue("name")); !ok {
 		return
 	}
+	if node, ok := identityOf(r.Context()).Node(); ok && res.Plural == "secrets" {
+		if err := s.nodeMayReadSecret(r.Context(), node, ns, r.PathValue("name")); err != nil {
+			failStore(w, err)
+			return
+		}
+	}
 	obj, err := s.store.Get(r.Context(), res, ns, r.PathValue("name"))
 	if err != nil {
 		failStore(w, err)
@@ -327,3 +333,29 @@ func (s *Server) watch(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, http.StatusOK, result)
 }
+
+// nodeMayReadSecret: a node reads a secret only while a pod bound to it,
+// in the secret's namespace, has a volume from that secret (Kubernetes'
+// Node authorizer has the same rule). A stolen node token then reaches
+// the secrets of that node's pods, not every secret in the cluster.
+// Whether the secret exists is not told either way: the answer is 403.
+func (s *Server) nodeMayReadSecret(ctx context.Context, node, namespace, name string) error {
+	pods, err := s.store.List(ctx, podsRes, namespace)
+	if err != nil {
+		return err
+	}
+	for _, p := range pods.Items {
+		spec, err := api.Decode[api.PodSpec](p.Spec)
+		if err != nil || spec.NodeName != node {
+			continue
+		}
+		for _, v := range spec.Volumes {
+			if v.Secret == name {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: no pod on node %s uses secret %s/%s", store.ErrForbidden, node, namespace, name)
+}
+
+var podsRes, _ = api.ResourceByPlural("pods")

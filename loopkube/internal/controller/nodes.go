@@ -81,23 +81,36 @@ func (m *Manager) evict(ctx context.Context, node string) error {
 }
 
 // collectGarbage deletes pods whose controlling replica set or stateful
-// set no longer exists (deleting a replica set deletes its pods). The
-// owner is read again before: a copy that has not seen a new owner yet
-// must not cost its pods.
+// set no longer exists (deleting a replica set deletes its pods), and
+// endpoints whose service is gone. The owner is read again before: a copy
+// that has not seen a new owner yet must not cost its dependents.
 func (m *Manager) collectGarbage(ctx context.Context) error {
 	exists := map[string]bool{}
-	for _, in := range []*client.Informer{m.rsets, m.ssets} {
+	for _, in := range []*client.Informer{m.rsets, m.ssets, m.svcs} {
 		for _, o := range in.Items() {
 			exists[o.Metadata.UID] = true
 		}
 	}
 	var errs []error
+	type dependent struct {
+		obj *api.Object
+		in  *client.Informer
+		res api.Resource
+	}
+	var all []dependent
 	for _, p := range sorted(m.pods.Items()) {
+		all = append(all, dependent{p, m.pods, podsRes})
+	}
+	for _, e := range sorted(m.eps.Items()) {
+		all = append(all, dependent{e, m.eps, epRes})
+	}
+	for _, d := range all {
+		p := d.obj
 		r := controllerOf(p)
 		if r == nil || exists[r.UID] {
 			continue
 		}
-		res, ok := map[string]api.Resource{"ReplicaSet": rsRes, "StatefulSet": ssRes}[r.Kind]
+		res, ok := map[string]api.Resource{"ReplicaSet": rsRes, "StatefulSet": ssRes, "Service": svcRes}[r.Kind]
 		if !ok {
 			continue
 		}
@@ -109,7 +122,7 @@ func (m *Manager) collectGarbage(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := m.deletePod(ctx, p, fmt.Sprintf("its %s %s is gone", r.Kind, r.Name)); err != nil {
+		if err := m.deleteObject(ctx, d.in, d.res, p, fmt.Sprintf("its %s %s is gone", r.Kind, r.Name)); err != nil {
 			errs = append(errs, err)
 		}
 	}

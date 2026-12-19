@@ -39,6 +39,16 @@ type Config struct {
 	// VolumeRoot holds pod volumes: <VolumeRoot>/<namespace>/<name>
 	// (default /var/lib/loopkube/volumes). Deleting a pod keeps its data.
 	VolumeRoot string
+	// PodRoot holds each pod's /etc/hosts and secret volumes:
+	// <PodRoot>/<container id>/ (default /run/loopkube/pods, a tmpfs).
+	PodRoot string
+	// PodRootCheck vets PodRoot before a secret is written there (default
+	// RequireTmpfs).
+	PodRootCheck func(dir string) error
+	// ServiceIP is where this node's proxy serves the services; the pods'
+	// /etc/hosts maps every service name to it (default 10.88.0.1, the
+	// loopbox bridge's gateway).
+	ServiceIP string
 
 	Heartbeat time.Duration // lease renewal (default 2 s)
 	Resync    time.Duration // longest wait between reconciles (default 1 s)
@@ -79,11 +89,21 @@ func (c *Config) defaults() {
 	if c.VolumeRoot == "" {
 		c.VolumeRoot = "/var/lib/loopkube/volumes"
 	}
+	if c.PodRoot == "" {
+		c.PodRoot = "/run/loopkube/pods"
+	}
+	if c.PodRootCheck == nil {
+		c.PodRootCheck = RequireTmpfs
+	}
+	if c.ServiceIP == "" {
+		c.ServiceIP = "10.88.0.1"
+	}
 }
 
 type Agent struct {
 	cfg   Config
 	pods  *client.Informer
+	svcs  *client.Informer     // for /etc/hosts
 	state map[string]*podState // by pod uid
 	// holdVolumes: a container whose pod is gone could not be removed in
 	// this reconcile, so no pod with volumes starts: the old container
@@ -109,16 +129,23 @@ type podState struct {
 var (
 	podsRes, _  = api.ResourceByPlural("pods")
 	nodesRes, _ = api.ResourceByPlural("nodes")
+	svcRes, _   = api.ResourceByPlural("services")
 )
 
 func New(cfg Config) *Agent {
 	cfg.defaults()
-	return &Agent{cfg: cfg, pods: client.NewInformer(cfg.Client, podsRes, ""), state: map[string]*podState{}}
+	return &Agent{cfg: cfg, pods: client.NewInformer(cfg.Client, podsRes, ""),
+		svcs: client.NewInformer(cfg.Client, svcRes, ""), state: map[string]*podState{}}
 }
 
 // Run works until ctx ends. Losing the API server is not fatal: the agent
 // keeps the containers as they are and tries again.
 func (a *Agent) Run(ctx context.Context) error {
+	lock, err := LockPodRoot(a.cfg.PodRoot)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	for {
 		if err := a.register(ctx); err == nil {
 			break
@@ -132,7 +159,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.heartbeats(ctx)
 	for ctx.Err() == nil {
 		began := time.Now()
-		changed, err := a.pods.Sync(ctx, a.cfg.Resync)
+		_, err := a.svcs.Sync(ctx, 0)
+		changed := false
+		if err == nil {
+			changed, err = a.pods.Sync(ctx, a.cfg.Resync)
+		}
 		if err == nil && !changed {
 			// The watch waits in whole seconds; never spin faster than
 			// Resync when nothing happens.
@@ -142,7 +173,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			a.cfg.Log.Printf("sync pods: %v", err)
+			a.cfg.Log.Printf("sync: %v", err)
 			sleep(ctx, a.cfg.Resync)
 			continue
 		}
@@ -287,6 +318,21 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 			delete(a.state, uid)
 		}
 	}
+	// Directories of containers that are gone; a container that could not
+	// be removed keeps its own.
+	keep := map[string]bool{}
+	for id := range running {
+		keep[id] = true
+	}
+	for id := range mine {
+		keep[id] = true
+	}
+	if err := a.sweepPodDirs(keep); err != nil {
+		errs = append(errs, err)
+	}
+	if err := a.refreshHosts(mine, running); err != nil {
+		errs = append(errs, err)
+	}
 
 	ids := make([]string, 0, len(mine))
 	for id := range mine {
@@ -377,9 +423,9 @@ func (a *Agent) syncPod(ctx context.Context, pod *api.Object, c *Container) erro
 		if a.holdVolumes && len(spec.Volumes) > 0 {
 			break // see holdVolumes
 		}
-		mounts, err := a.volumes(pod.Metadata.Namespace, spec.Volumes)
+		mounts, err := a.mounts(ctx, pod, &spec)
 		if err == nil {
-			err = a.cfg.Runtime.Start(ctx, id, &spec, mounts)
+			err = a.cfg.Runtime.Start(ctx, id, &spec, StartOptions{Hostname: PodHostname(pod.Metadata.Name), Mounts: mounts})
 		}
 		if err != nil {
 			a.cfg.Log.Printf("start %s: %v", id, err)

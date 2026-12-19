@@ -34,6 +34,7 @@ type testNode struct {
 	name    string
 	lb      *agent.Loopbox
 	volumes string
+	podRoot string
 	proc    *exec.Cmd
 }
 
@@ -48,7 +49,10 @@ func TestControllersOnLoopbox(t *testing.T) {
 		stateDir, _ := os.MkdirTemp("/tmp", "loopkube-b4-state-")
 		storeDir, _ := os.MkdirTemp("/tmp", "loopkube-b4-images-")
 		volumes, _ := os.MkdirTemp("/tmp", "loopkube-b4-volumes-")
-		n := &testNode{name: name, lb: &agent.Loopbox{Binary: bin, Root: stateDir, Store: storeDir, Net: "none"}, volumes: volumes}
+		// Each agent its own pod root: an agent removes the directories in
+		// it that do not belong to its containers.
+		podRoot, _ := os.MkdirTemp("/run", "loopkube-b4-pods-")
+		n := &testNode{name: name, lb: &agent.Loopbox{Binary: bin, Root: stateDir, Store: storeDir, Net: "none"}, volumes: volumes, podRoot: podRoot}
 		nodes[name] = n
 		t.Cleanup(func() {
 			for _, id := range ourContainers(t, n.lb) {
@@ -57,6 +61,7 @@ func TestControllersOnLoopbox(t *testing.T) {
 			os.RemoveAll(stateDir)
 			os.RemoveAll(storeDir)
 			os.RemoveAll(volumes)
+			os.RemoveAll(podRoot)
 		})
 		if out, err := exec.Command(bin, "--store", storeDir, "import", "-t", "busybox", image).CombinedOutput(); err != nil {
 			t.Fatalf("import: %v %s", err, out)
@@ -93,7 +98,7 @@ func TestControllersOnLoopbox(t *testing.T) {
 		tokenFile := filepath.Join(t.TempDir(), "token")
 		os.WriteFile(tokenFile, []byte(n.name+"-token\n"), 0o600)
 		cmd := exec.Command(agentBin, "--api", ts.URL, "--token-file", tokenFile, "--node", n.name,
-			"--loopbox", bin, "--root", n.lb.Root, "--store", n.lb.Store, "--net", "none", "--volume-root", n.volumes,
+			"--loopbox", bin, "--root", n.lb.Root, "--store", n.lb.Store, "--net", "none", "--volume-root", n.volumes, "--pod-root", n.podRoot,
 			"--resync", "200ms", "--heartbeat", "300ms", "--cpus", "2", "--memory", "1g")
 		if testing.Verbose() {
 			cmd.Stderr = os.Stderr

@@ -75,7 +75,7 @@ func busyboxTar(t *testing.T) []byte {
 	add(&tar.Header{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0o755})
 	add(&tar.Header{Name: "bin/busybox", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(data))})
 	tw.Write(data)
-	for _, applet := range []string{"sh", "sleep", "true", "false", "cat", "test"} {
+	for _, applet := range []string{"sh", "sleep", "true", "false", "cat", "test", "mkdir", "touch", "rm", "hostname", "httpd", "wget"} {
 		add(&tar.Header{Name: "bin/" + applet, Typeflag: tar.TypeSymlink, Linkname: "busybox", Mode: 0o777})
 	}
 	add(&tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 0o755})
@@ -128,6 +128,7 @@ func TestAgentOnLoopbox(t *testing.T) {
 
 	stateDir, _ := os.MkdirTemp("/tmp", "loopkube-agent-state-")
 	storeDir, _ := os.MkdirTemp("/tmp", "loopkube-agent-images-")
+	podRoot, _ := os.MkdirTemp("/run", "loopkube-agent-pods-")
 	lb := &agent.Loopbox{Binary: bin, Root: stateDir, Store: storeDir, Net: "none"}
 	t.Cleanup(func() {
 		// Whatever the test did, leave no container, then no directory.
@@ -136,6 +137,7 @@ func TestAgentOnLoopbox(t *testing.T) {
 		}
 		os.RemoveAll(stateDir)
 		os.RemoveAll(storeDir)
+		os.RemoveAll(podRoot)
 	})
 
 	image := filepath.Join(t.TempDir(), "busybox.tar")
@@ -173,7 +175,7 @@ func TestAgentOnLoopbox(t *testing.T) {
 	os.WriteFile(tokenFile, []byte("node-token\n"), 0o600)
 	startAgent := func() *exec.Cmd {
 		cmd := exec.Command(agentBin, "--api", ts.URL, "--token-file", tokenFile, "--node", "node-1",
-			"--loopbox", bin, "--root", stateDir, "--store", storeDir, "--net", "none",
+			"--loopbox", bin, "--root", stateDir, "--store", storeDir, "--net", "none", "--pod-root", podRoot,
 			"--resync", "200ms", "--heartbeat", "500ms", "--backoff-base", "500ms", "--backoff-max", "2s",
 			"--cpus", "2", "--memory", "1g", "--label", "disk=ssd")
 		if testing.Verbose() {

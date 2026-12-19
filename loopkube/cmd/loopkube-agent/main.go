@@ -4,7 +4,12 @@
 //	loopkube-agent --api http://127.0.0.1:6443 --token-file /etc/loopkube/node-token \
 //	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
 //	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]... \
-//	    [--volume-root /var/lib/loopkube/volumes]
+//	    [--volume-root /var/lib/loopkube/volumes] [--pod-root /run/loopkube/pods] \
+//	    [--service-ip 10.88.0.1] [--service-proxy=true]
+//
+// With --service-proxy (the default) the agent also runs the node's
+// service proxy: each Service on <service-ip>:<port>, forwarded to the
+// Ready pods of this node (internal/proxy).
 //
 // The token is read from a file (never from the command line). It must
 // belong to the identity node:<--node>: the API server lets it write only
@@ -20,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -30,6 +36,7 @@ import (
 	"loopkube/internal/agent"
 	"loopkube/internal/api"
 	"loopkube/internal/client"
+	"loopkube/internal/proxy"
 )
 
 func main() {
@@ -91,6 +98,9 @@ func run() error {
 	backoffBase := flag.Duration("backoff-base", 10*time.Second, "first restart delay")
 	backoffMax := flag.Duration("backoff-max", 5*time.Minute, "longest restart delay")
 	volumeRoot := flag.String("volume-root", "/var/lib/loopkube/volumes", "where pod volumes live: DIR/<namespace>/<volume>")
+	podRoot := flag.String("pod-root", "/run/loopkube/pods", "per-pod files (/etc/hosts, secrets); must be a tmpfs for secrets")
+	serviceIP := flag.String("service-ip", "10.88.0.1", "where the service proxy listens and /etc/hosts points service names")
+	serviceProxy := flag.Bool("service-proxy", true, "run the node's service proxy")
 	labels := labelFlag{}
 	flag.Var(labels, "label", "KEY=VALUE label of the Node, for nodeSelector (repeatable)")
 	flag.Parse()
@@ -114,16 +124,27 @@ func run() error {
 		return fmt.Errorf("--memory: %w", err)
 	}
 
+	if ip := net.ParseIP(*serviceIP); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("--service-ip must be an IPv4 address")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	cl := client.New(*apiURL, token)
+	if *serviceProxy {
+		p := proxy.New(proxy.Config{Client: cl, Node: *node, ListenIP: *serviceIP, Resync: *resync})
+		go p.Run(ctx)
+	}
 	a := agent.New(agent.Config{
 		Node:        *node,
-		Client:      client.New(*apiURL, token),
+		Client:      cl,
 		Runtime:     &agent.Loopbox{Binary: *loopbox, Root: *root, Store: *storeDir, Net: *netMode},
 		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem},
 		MaxPods:     *maxPods,
 		Labels:      labels,
 		VolumeRoot:  *volumeRoot,
+		PodRoot:     *podRoot,
+		ServiceIP:   *serviceIP,
 		Address:     *address,
 		Heartbeat:   *heartbeat,
 		Resync:      *resync,

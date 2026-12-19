@@ -194,7 +194,7 @@ func TestRoutesAndStatusCodes(t *testing.T) {
 func TestConcurrentPutsExactlyOne409(t *testing.T) {
 	f := setup(t, store.Options{})
 	const path = "/api/v1/namespaces/default/services/svc"
-	cur := obj(t, f.expect("POST", "/api/v1/namespaces/default/services", `{"metadata":{"name":"svc"},"spec":{"port":1}}`, 201))
+	cur := obj(t, f.expect("POST", "/api/v1/namespaces/default/services", `{"metadata":{"name":"svc"},"spec":{"selector":{"app":"x"},"port":1000}}`, 201))
 	for round := range 30 {
 		var wg sync.WaitGroup
 		codes := make([]int, 2)
@@ -204,7 +204,7 @@ func TestConcurrentPutsExactlyOne409(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				o := *cur
-				o.Spec = json.RawMessage(fmt.Sprintf(`{"port":%d}`, round*2+i))
+				o.Spec = json.RawMessage(fmt.Sprintf(`{"selector":{"app":"x"},"port":%d}`, round*2+i+1))
 				req, _ := http.NewRequest("PUT", f.url+path, bytes.NewReader([]byte(mustJSON(&o))))
 				resp, err := http.DefaultClient.Do(req)
 				if err != nil {

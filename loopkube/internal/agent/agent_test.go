@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type fakeRuntime struct {
 	removes    map[string]int
 	execs      map[string]int
 	mounts     map[string][]Mount // by container id, at its last start
+	hostnames  map[string]string
 	failStart  bool
 	failRemove bool
 }
@@ -48,7 +50,7 @@ type fakeContainer struct {
 }
 
 func newFake() *fakeRuntime {
-	return &fakeRuntime{containers: map[string]*fakeContainer{}, starts: map[string][]time.Time{}, removes: map[string]int{}, execs: map[string]int{}, mounts: map[string][]Mount{}}
+	return &fakeRuntime{containers: map[string]*fakeContainer{}, starts: map[string][]time.Time{}, removes: map[string]int{}, execs: map[string]int{}, mounts: map[string][]Mount{}, hostnames: map[string]string{}}
 }
 
 func (f *fakeRuntime) List(ctx context.Context) ([]Container, error) {
@@ -72,7 +74,7 @@ func (f *fakeRuntime) List(ctx context.Context) ([]Container, error) {
 	return out, nil
 }
 
-func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error {
+func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec, opts StartOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failStart {
@@ -85,7 +87,8 @@ func (f *fakeRuntime) Start(ctx context.Context, id string, spec *api.PodSpec, m
 	now := time.Now()
 	f.containers[id] = &fakeContainer{Container{ID: id, Running: true, IP: "127.0.0.1", StartedAt: now.Truncate(time.Second)}, spec.Command, now}
 	f.starts[id] = append(f.starts[id], time.Now())
-	f.mounts[id] = mounts
+	f.mounts[id] = opts.Mounts
+	f.hostnames[id] = opts.Hostname
 	return nil
 }
 
@@ -176,6 +179,8 @@ func (c *cluster) startAgent(node string, rt Runtime, tweak func(*Config)) conte
 		BackoffBase: 200 * time.Millisecond, BackoffMax: 1600 * time.Millisecond, BackoffReset: time.Hour,
 		ProbeUnit: 50 * time.Millisecond,
 		Log:       log.New(io.Discard, "", 0),
+		// Never the real /run; secrets go to a plain temp dir here.
+		PodRoot: c.t.TempDir(), PodRootCheck: func(string) error { return nil },
 	}
 	if testing.Verbose() {
 		cfg.Log = log.New(testWriter{c.t}, node+": ", log.Lmicroseconds)
@@ -646,6 +651,11 @@ func TestPodVolumes(t *testing.T) {
 		{Host: filepath.Join(root, "default", "db-data"), Path: "/data"},
 		{Host: filepath.Join(root, "default", "conf"), Path: "/etc/db", ReadOnly: true},
 	}
+	// The first mount is always the pod's /etc/hosts (TestHostsFile).
+	if len(got) == 0 || got[0].Path != "/etc/hosts" || !got[0].ReadOnly {
+		t.Fatalf("mounts %v: no read-only /etc/hosts first", got)
+	}
+	got = got[1:]
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("mounts %v, want %v", got, want)
 	}
@@ -711,5 +721,239 @@ func TestVolumeNamesAreCheckedOnTheNode(t *testing.T) {
 	}
 	if _, err := a.volumes("default", []api.PodVolume{{Name: "data", MountPath: "/data"}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func (c *cluster) service(name string, port int) {
+	c.t.Helper()
+	if _, err := c.admin.Create(context.Background(), svcRes, "default", &api.Object{Metadata: api.Meta{Name: name},
+		Spec: api.Encode(api.ServiceSpec{Selector: map[string]string{"app": name}, Port: port})}); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// Each pod gets an /etc/hosts naming the services of its namespace at the
+// service IP, mounted read-only; a new service is added to the file of a
+// running pod in place (same inode, which is what the bind mount holds).
+func TestHostsFile(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	c.service("db", 5432)
+	if _, err := c.admin.Create(context.Background(), svcRes, "other", &api.Object{Metadata: api.Meta{Name: "elsewhere"},
+		Spec: api.Encode(api.ServiceSpec{Selector: map[string]string{"app": "x"}, Port: 99})}); err != nil {
+		t.Fatal(err)
+	}
+	c.startAgent("node-a", rt, func(cfg *Config) { cfg.ServiceIP = "10.88.0.1" })
+	p := c.pod("app", "node-a", `{"command":["sleep","1000"]}`)
+	id := ContainerID(p.Metadata.UID)
+	eventually(t, 5*time.Second, "started", func() bool { return rt.has(id) })
+	rt.mu.Lock()
+	hosts := rt.mounts[id][0]
+	rt.mu.Unlock()
+	if hosts.Path != "/etc/hosts" || !hosts.ReadOnly {
+		t.Fatalf("hosts mount %+v", hosts)
+	}
+	rt.mu.Lock()
+	if h := rt.hostnames[id]; h != "app" {
+		t.Errorf("hostname %q, want the pod's name", h)
+	}
+	rt.mu.Unlock()
+	read := func() string { b, _ := os.ReadFile(hosts.Host); return string(b) }
+	want := "127.0.0.1\tlocalhost\n::1\tlocalhost\n10.88.0.1\tdb db.default\n"
+	if got := read(); got != want {
+		t.Fatalf("hosts:\n%s\nwant:\n%s", got, want)
+	}
+	// Held open, as the container's bind mount holds it: the new content
+	// must show through this handle, i.e. the same file was rewritten.
+	held, err := os.Open(hosts.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	c.service("cache", 6379)
+	eventually(t, 5*time.Second, "cache added", func() bool { return strings.Contains(read(), "10.88.0.1\tcache cache.default\n") })
+	held.Seek(0, io.SeekStart)
+	if b, _ := io.ReadAll(held); !strings.Contains(string(b), "cache") {
+		t.Fatalf("the hosts file was replaced, not rewritten: the container would keep %q", b)
+	}
+	if strings.Contains(read(), "elsewhere") {
+		t.Fatal("a service of another namespace is in the file")
+	}
+
+	// The pod goes: its directory goes with its container. What is not a
+	// container's directory stays (the pod root may hold other things).
+	dir := filepath.Dir(hosts.Host)
+	foreign := filepath.Join(filepath.Dir(dir), "not-a-pod")
+	os.Mkdir(foreign, 0o700)
+	held.Close()
+	if err := c.admin.Delete(context.Background(), podsRes, "default", "app", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "pod directory removed", func() bool { _, err := os.Stat(dir); return os.IsNotExist(err) })
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("a directory that is not a pod's was removed: %v", err)
+	}
+}
+
+// A pod's directory stays while its container does: a container that
+// could not be removed may still be using its /etc/hosts and secrets.
+func TestPodDirectoryOutlivesItsContainerOnly(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	var root string
+	c.startAgent("node-a", rt, func(cfg *Config) { root = cfg.PodRoot })
+	p := c.pod("app", "node-a", `{"command":["sleep","1000"]}`)
+	id := ContainerID(p.Metadata.UID)
+	eventually(t, 5*time.Second, "started", func() bool { return rt.has(id) })
+	dir := filepath.Join(root, id)
+	rt.mu.Lock()
+	rt.failRemove = true
+	rt.mu.Unlock()
+	if err := c.admin.Delete(context.Background(), podsRes, "default", "app", ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // about 10 reconciles, each failing to remove it
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the directory went while its container is still there: %v", err)
+	}
+	rt.mu.Lock()
+	rt.failRemove = false
+	rt.mu.Unlock()
+	eventually(t, 5*time.Second, "directory removed with the container", func() bool { _, err := os.Stat(dir); return os.IsNotExist(err) })
+}
+
+// A secret volume: one read-only file per key, in the pod's directory,
+// mounted read-only. The value never reaches a log line, an argument or
+// an error; the files go when the pod goes.
+func TestSecretVolumes(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	const value = "s3cr3t-value-7f3a9c"
+	var logs strings.Builder
+	var logMu sync.Mutex
+	c.startAgent("node-a", rt, func(cfg *Config) {
+		cfg.Log = log.New(writerFunc(func(b []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(b) }), "", 0)
+	})
+	p := c.pod("db", "node-a", `{"command":["sleep","1000"],"volumes":[{"name":"creds","mountPath":"/run/secrets/db","secret":"db-creds"}]}`)
+	id := ContainerID(p.Metadata.UID)
+
+	// The secret does not exist yet: the pod waits, saying why.
+	eventually(t, 5*time.Second, "waiting for the secret", func() bool {
+		o, _ := c.admin.Get(context.Background(), podsRes, "default", "db")
+		st, _ := api.Decode[api.PodStatus](o.Status)
+		return strings.Contains(st.Message+st.Reason, "db-creds")
+	})
+	if rt.has(id) {
+		t.Fatal("started without its secret")
+	}
+	if _, err := c.admin.Create(context.Background(), secretsRes, "default", &api.Object{Metadata: api.Meta{Name: "db-creds"},
+		Data: map[string]string{"password": value, "user": "ledger"}}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "started with the secret", func() bool { return rt.has(id) })
+	rt.mu.Lock()
+	mounts := rt.mounts[id]
+	rt.mu.Unlock()
+	var m Mount
+	for _, x := range mounts {
+		if x.Path == "/run/secrets/db" {
+			m = x
+		}
+	}
+	if !m.ReadOnly || m.Host == "" {
+		t.Fatalf("secret mount %+v in %+v", m, mounts)
+	}
+	for k, v := range map[string]string{"password": value, "user": "ledger"} {
+		b, err := os.ReadFile(filepath.Join(m.Host, k))
+		if err != nil || string(b) != v {
+			t.Fatalf("%s: %q %v", k, b, err)
+		}
+		if runtime.GOOS != "windows" {
+			if fi, _ := os.Stat(filepath.Join(m.Host, k)); fi.Mode().Perm() != 0o444 {
+				t.Fatalf("%s: mode %v", k, fi.Mode())
+			}
+		}
+	}
+	logMu.Lock()
+	if strings.Contains(logs.String(), value) {
+		t.Fatalf("the secret's value is in the agent's log:\n%s", logs.String())
+	}
+	logMu.Unlock()
+	o, _ := c.admin.Get(context.Background(), podsRes, "default", "db")
+	if strings.Contains(string(o.Status), value) {
+		t.Fatal("the secret's value is in the pod's status")
+	}
+
+	if err := c.admin.Delete(context.Background(), podsRes, "default", "db", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "secret files removed", func() bool { _, err := os.Stat(m.Host); return os.IsNotExist(err) })
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// A secret is written only to a directory that passes PodRootCheck (a
+// tmpfs): never to a disk. Pods without secrets do not care.
+func TestSecretsNeedTmpfs(t *testing.T) {
+	c := newCluster(t)
+	rt := newFake()
+	c.startAgent("node-a", rt, func(cfg *Config) {
+		cfg.PodRootCheck = func(dir string) error { return fmt.Errorf("%s is not on a tmpfs", dir) }
+	})
+	if _, err := c.admin.Create(context.Background(), secretsRes, "default", &api.Object{Metadata: api.Meta{Name: "s"}, Data: map[string]string{"k": "v"}}); err != nil {
+		t.Fatal(err)
+	}
+	withSecret := c.pod("with", "node-a", `{"command":["sleep","1000"],"volumes":[{"name":"s","mountPath":"/s","secret":"s"}]}`)
+	plain := c.pod("plain", "node-a", `{"command":["sleep","1000"]}`)
+	eventually(t, 5*time.Second, "plain started", func() bool { return rt.has(ContainerID(plain.Metadata.UID)) })
+	eventually(t, 5*time.Second, "refused", func() bool {
+		o, _ := c.admin.Get(context.Background(), podsRes, "default", "with")
+		st, _ := api.Decode[api.PodStatus](o.Status)
+		return strings.Contains(st.Message+st.Reason, "tmpfs")
+	})
+	if rt.has(ContainerID(withSecret.Metadata.UID)) {
+		t.Fatal("started with its secret on a disk")
+	}
+}
+
+// A node reads a secret only while a pod bound to it uses it: not a
+// secret of another node's pod, not one no pod uses, never by list or
+// watch. Missing and forbidden look the same (403).
+func TestNodeReadsOnlyItsPodsSecrets(t *testing.T) {
+	c := newCluster(t)
+	ctx := context.Background()
+	for _, name := range []string{"mine", "theirs", "unused"} {
+		if _, err := c.admin.Create(ctx, secretsRes, "default", &api.Object{Metadata: api.Meta{Name: name}, Data: map[string]string{"k": name + "-value"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.pod("a", "node-a", `{"volumes":[{"name":"s","mountPath":"/s","secret":"mine"}]}`)
+	c.pod("b", "node-b", `{"volumes":[{"name":"s","mountPath":"/s","secret":"theirs"}]}`)
+	c.pod("pending", "", `{"volumes":[{"name":"s","mountPath":"/s","secret":"unused"}]}`) // not bound
+	a := client.New(c.url, "token-a")
+	if s, err := a.Get(ctx, secretsRes, "default", "mine"); err != nil || s.Data["k"] != "mine-value" {
+		t.Fatalf("own pod's secret: %v", err)
+	}
+	for _, name := range []string{"theirs", "unused", "missing"} {
+		if _, err := a.Get(ctx, secretsRes, "default", name); client.Code(err) != 403 {
+			t.Errorf("secret %s: %v, want 403", name, err)
+		} else if strings.Contains(err.Error(), "-value") {
+			t.Errorf("a refusal quotes data: %v", err)
+		}
+	}
+	if _, err := a.List(ctx, secretsRes, "default"); client.Code(err) != 403 {
+		t.Errorf("list secrets: %v", err)
+	}
+	if _, err := a.Get(ctx, secretsRes, "other", "mine"); client.Code(err) != 403 {
+		t.Errorf("same name, other namespace: %v", err)
+	}
+	// The pod goes: so does the right.
+	if err := c.admin.Delete(ctx, podsRes, "default", "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Get(ctx, secretsRes, "default", "mine"); client.Code(err) != 403 {
+		t.Errorf("after the pod is gone: %v", err)
 	}
 }

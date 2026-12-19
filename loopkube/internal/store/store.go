@@ -305,7 +305,7 @@ func (s *Store) Create(ctx context.Context, res api.Resource, namespace string, 
 	if obj.Metadata.Namespace != "" && obj.Metadata.Namespace != namespace {
 		return nil, fmt.Errorf("%w: the object's namespace does not match the URL", ErrInvalid)
 	}
-	if err := validateSpec(res, obj.Spec); err != nil {
+	if err := validateObject(res, obj); err != nil {
 		return nil, err
 	}
 	// A stateful set's name becomes part of its pods' names and volume
@@ -321,6 +321,9 @@ func (s *Store) Create(ctx context.Context, res api.Resource, namespace string, 
 	out.Metadata.CreationTimestamp = time.Now().UTC().Format(time.RFC3339)
 	key := api.Key(res.Plural, namespace, out.Metadata.Name)
 	err := s.write(ctx, func(c *pg.Conn, rv int64) error {
+		if err := portFree(ctx, c, res, key, &out); err != nil {
+			return err
+		}
 		out.Metadata.ResourceVersion = strconv.FormatInt(rv, 10)
 		body, err := json.Marshal(&out)
 		if err != nil {
@@ -405,6 +408,47 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 	return list, nil
 }
 
+// validateObject checks what a create or a (non-status) update writes: the
+// spec, and a Secret's keys. Errors never quote a Secret's values.
+func validateObject(res api.Resource, obj *api.Object) error {
+	if err := validateSpec(res, obj.Spec); err != nil {
+		return err
+	}
+	if res.Plural == "secrets" {
+		if err := api.ValidSecretData(obj.Data); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+	} else if len(obj.Data) > 0 {
+		return fmt.Errorf("%w: only a Secret has data", ErrInvalid)
+	}
+	return nil
+}
+
+// portFree: a service's port is unique in the cluster (every service
+// listens on the same service IP of each node). Checked inside the write
+// transaction, which loopdb runs one at a time, so two creates cannot both
+// take a port.
+func portFree(ctx context.Context, c *pg.Conn, res api.Resource, key string, obj *api.Object) error {
+	if res.Plural != "services" {
+		return nil
+	}
+	want, err := api.Decode[api.ServiceSpec](obj.Spec)
+	if err != nil {
+		return err
+	}
+	all, err := loadRange(ctx, c, "services/")
+	if err != nil {
+		return err
+	}
+	for _, o := range all {
+		other, err := api.Decode[api.ServiceSpec](o.Spec)
+		if err == nil && other.Port == want.Port && api.Key("services", o.Metadata.Namespace, o.Metadata.Name) != key {
+			return fmt.Errorf("%w: port %d is taken by service %s/%s", ErrConflict, want.Port, o.Metadata.Namespace, o.Metadata.Name)
+		}
+	}
+	return nil
+}
+
 // validateSpec checks the specs of the kinds loopkube itself acts on.
 func validateSpec(res api.Resource, spec json.RawMessage) error {
 	var err error
@@ -423,6 +467,16 @@ func validateSpec(res api.Resource, spec json.RawMessage) error {
 		var ss api.StatefulSetSpec
 		if ss, err = api.Decode[api.StatefulSetSpec](spec); err == nil {
 			err = ss.Validate()
+		}
+	case "services":
+		var svc api.ServiceSpec
+		if svc, err = api.Decode[api.ServiceSpec](spec); err == nil {
+			err = svc.Validate()
+		}
+	case "endpoints":
+		var ep api.EndpointsSpec
+		if ep, err = api.Decode[api.EndpointsSpec](spec); err == nil {
+			err = ep.Validate()
 		}
 	}
 	if err != nil {
@@ -453,7 +507,7 @@ func (s *Store) UpdateIf(ctx context.Context, res api.Resource, namespace string
 		return nil, err
 	}
 	if !status {
-		if err := validateSpec(res, obj.Spec); err != nil {
+		if err := validateObject(res, obj); err != nil {
 			return nil, err
 		}
 	}
@@ -485,6 +539,9 @@ func (s *Store) UpdateIf(ctx context.Context, res api.Resource, namespace string
 		if status {
 			next.Status = obj.Status
 		} else {
+			if err := portFree(ctx, c, res, key, obj); err != nil {
+				return err
+			}
 			next.Spec = obj.Spec
 			next.Data = obj.Data
 			next.Metadata.Labels = obj.Metadata.Labels

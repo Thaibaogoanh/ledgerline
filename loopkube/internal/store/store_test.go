@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -602,7 +603,7 @@ func TestWatchFiltersByKind(t *testing.T) {
 	ctx := context.Background()
 	testdb.Must(s.Create(ctx, nodes, "", pod("n1", "")))
 	testdb.Must(s.Create(ctx, pods, "default", pod("p1", "")))
-	testdb.Must(s.Create(ctx, mustRes("services"), "default", pod("svc", "")))
+	testdb.Must(s.Create(ctx, mustRes("services"), "default", &api.Object{Metadata: api.Meta{Name: "svc"}, Spec: json.RawMessage(`{"selector":{"app":"x"},"port":80}`)}))
 	res := testdb.Must(s.Watch(ctx, pods, "", 0, 0))
 	if len(res.Events) != 1 || res.Events[0].Object.Kind != "Pod" {
 		t.Fatalf("pod watch: %+v", res.Events)
@@ -724,8 +725,97 @@ func TestPodSpecIsValidated(t *testing.T) {
 	}
 	testdb.Must(s.Create(ctx, mustRes("statefulsets"), "default", &api.Object{Metadata: api.Meta{Name: strings.Repeat("a", 50)}, Spec: ssSpec}))
 
-	// Other kinds are not interpreted.
-	testdb.Must(s.Create(ctx, mustRes("services"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"anything":1}`)}))
+	// Services, endpoints, secrets.
+	for plural, specs := range map[string][]string{
+		"services": {
+			`{"port":80}`, // no selector
+			`{"selector":{"app":"x"}}`,
+			`{"selector":{"app":"x"},"port":65536}`,
+			`{"selector":{"app":"x"},"port":80,"targetPort":-1}`,
+		},
+		"endpoints": {
+			`{"addresses":[{"ip":"x","port":80,"pod":"a"}]}`,
+			`{"addresses":[{"ip":"::1","port":80,"pod":"a"}]}`,
+			`{"addresses":[{"ip":"10.0.0.1","port":0,"pod":"a"}]}`,
+			`{"addresses":[{"ip":"10.0.0.1","port":80,"pod":"b"},{"ip":"10.0.0.2","port":80,"pod":"a"}]}`,
+		},
+	} {
+		for _, spec := range specs {
+			o := &api.Object{Metadata: api.Meta{Name: "w"}, Spec: json.RawMessage(spec)}
+			if _, err := s.Create(ctx, mustRes(plural), "default", o); !errors.Is(err, ErrInvalid) {
+				t.Errorf("create %s with spec %s: %v", plural, spec, err)
+			}
+		}
+	}
+	testdb.Must(s.Create(ctx, mustRes("services"), "default", &api.Object{Metadata: api.Meta{Name: "svc"}, Spec: json.RawMessage(`{"selector":{"app":"x"},"port":80}`)}))
+	testdb.Must(s.Create(ctx, mustRes("endpoints"), "default", &api.Object{Metadata: api.Meta{Name: "svc"},
+		Spec: json.RawMessage(`{"addresses":[{"ip":"10.88.0.2","port":80,"pod":"a","node":"n"},{"ip":"10.88.0.3","port":80,"pod":"b","node":"n"}]}`)}))
+	for _, key := range []string{"../x", "a/b", "..data", "", "a b"} {
+		o := &api.Object{Metadata: api.Meta{Name: "sec"}, Data: map[string]string{key: "hunter2"}}
+		_, err := s.Create(ctx, mustRes("secrets"), "default", o)
+		if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("secret key %q: %v", key, err)
+		}
+	}
+	if _, err := s.Create(ctx, pods, "default", &api.Object{Metadata: api.Meta{Name: "data"}, Spec: pod("x", "").Spec, Data: map[string]string{"a": "b"}}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("a pod with data: %v", err)
+	}
+	testdb.Must(s.Create(ctx, mustRes("secrets"), "default", &api.Object{Metadata: api.Meta{Name: "sec"}, Data: map[string]string{"password": "p", "tls.crt": "c"}}))
+	// Secret volumes, and /etc/hosts is the agent's.
+	for _, spec := range []string{
+		`{"image":"i","volumes":[{"name":"s","mountPath":"/s","secret":"Bad_Name"}]}`,
+		`{"image":"i","volumes":[{"name":"h","mountPath":"/etc/hosts"}]}`,
+	} {
+		if _, err := s.Create(ctx, pods, "default", &api.Object{Metadata: api.Meta{Name: "sv"}, Spec: json.RawMessage(spec)}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("create pod with spec %s: %v", spec, err)
+		}
+	}
+	testdb.Must(s.Create(ctx, pods, "default", pod("sv", `{"volumes":[{"name":"s","mountPath":"/run/secrets/db","secret":"sec"}]}`)))
+}
+
+// A service's port is the cluster's: taken once, by create or update,
+// also when many try at the same time.
+func TestServicePortsAreUnique(t *testing.T) {
+	_, s := setup(t, Options{})
+	ctx := context.Background()
+	svcs := mustRes("services")
+	mk := func(ns, name string, port int) (*api.Object, error) {
+		return s.Create(ctx, svcs, ns, &api.Object{Metadata: api.Meta{Name: name},
+			Spec: json.RawMessage(fmt.Sprintf(`{"selector":{"app":"x"},"port":%d}`, port))})
+	}
+	a := testdb.Must(mk("default", "a", 80))
+	if _, err := mk("other", "b", 80); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "default/a") {
+		t.Fatalf("second service on port 80: %v", err)
+	}
+	b := testdb.Must(mk("other", "b", 81))
+	// Updating a service to its own port is fine; to another's is not.
+	a.Spec = json.RawMessage(`{"selector":{"app":"y"},"port":80}`)
+	a = testdb.Must(s.Update(ctx, svcs, "default", a, false))
+	b.Spec = json.RawMessage(`{"selector":{"app":"x"},"port":80}`)
+	if _, err := s.Update(ctx, svcs, "other", b, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update to a taken port: %v", err)
+	}
+	// Racing creates: exactly one wins each port.
+	var wg sync.WaitGroup
+	var won atomic.Int64
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := mk("default", fmt.Sprintf("race-%d", i), 9000); err == nil {
+				won.Add(1)
+			} else if !errors.Is(err, ErrConflict) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if won.Load() != 1 {
+		t.Fatalf("%d services got port 9000", won.Load())
+	}
+	// A deleted service frees its port.
+	testdb.Must(s.Delete(ctx, svcs, "default", "a", ""))
+	testdb.Must(mk("other", "c", 80))
 }
 
 // A guard sees the stored object inside the transaction and can refuse.

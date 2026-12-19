@@ -23,6 +23,24 @@ const Prefix = "lk-"
 // must not inherit the old container.
 func ContainerID(podUID string) string { return Prefix + podUID }
 
+// StartOptions: what the agent resolved for a pod's container besides its
+// spec.
+type StartOptions struct {
+	// Hostname inside the container: the pod's name, like Kubernetes.
+	Hostname string
+	// Mounts: /etc/hosts, the volumes and the secret volumes.
+	Mounts []Mount
+}
+
+// PodHostname is a pod's name as a hostname: at most 63 characters, not
+// ending in '-' or '.' (pod names are DNS subdomains, so the rest holds).
+func PodHostname(name string) string {
+	if len(name) > 63 {
+		name = name[:63]
+	}
+	return strings.TrimRight(name, "-.")
+}
+
 // Mount is a pod volume on this node: Host is mounted at Path.
 type Mount struct {
 	Host     string
@@ -46,8 +64,8 @@ type Runtime interface {
 	// List returns loopkube's containers on this node.
 	List(ctx context.Context) ([]Container, error)
 	// Start creates and starts the container for a pod, with the pod's
-	// volumes already resolved to host directories.
-	Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error
+	// volumes already resolved to host paths.
+	Start(ctx context.Context, id string, spec *api.PodSpec, opts StartOptions) error
 	// Remove kills the container if it runs, then deletes it. Removing a
 	// container that does not exist is not an error.
 	Remove(ctx context.Context, id string) error
@@ -155,11 +173,11 @@ func (l *Loopbox) state(ctx context.Context, id string) (Container, error) {
 	return c, nil
 }
 
-func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec, mounts []Mount) error {
+func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec, opts StartOptions) error {
 	if err := ownID(id); err != nil {
 		return err
 	}
-	if _, err := l.run(ctx, l.createArgs(id, spec, mounts)...); err != nil {
+	if _, err := l.run(ctx, l.createArgs(id, spec, opts)...); err != nil {
 		return err
 	}
 	if _, err := l.run(ctx, "start", id); err != nil {
@@ -170,12 +188,15 @@ func (l *Loopbox) Start(ctx context.Context, id string, spec *api.PodSpec, mount
 }
 
 // createArgs is the `loopbox create` command line for a pod.
-func (l *Loopbox) createArgs(id string, spec *api.PodSpec, mounts []Mount) []string {
+func (l *Loopbox) createArgs(id string, spec *api.PodSpec, opts StartOptions) []string {
 	net := l.Net
 	if net == "" {
 		net = "bridge"
 	}
 	args := []string{"create", "--name", id, "--image", spec.Image, "--net", net}
+	if opts.Hostname != "" {
+		args = append(args, "--hostname", opts.Hostname)
+	}
 	{
 		r := spec.Resources
 		if r.MemoryBytes > 0 {
@@ -191,7 +212,7 @@ func (l *Loopbox) createArgs(id string, spec *api.PodSpec, mounts []Mount) []str
 	for _, k := range sortedKeys(spec.Env) {
 		args = append(args, "--env", k+"="+spec.Env[k])
 	}
-	for _, m := range mounts {
+	for _, m := range opts.Mounts {
 		v := m.Host + ":" + m.Path
 		if m.ReadOnly {
 			v += ":ro"

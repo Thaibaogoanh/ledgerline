@@ -59,6 +59,12 @@ func TestControllerRights(t *testing.T) {
 	}
 	allowed[[2]string{"pods", verbCreate}] = true
 	allowed[[2]string{"pods", verbDelete}] = true
+	for _, v := range []string{verbGet, verbList, verbWatch} {
+		allowed[[2]string{"services", v}] = true
+	}
+	for _, v := range []string{verbGet, verbList, verbWatch, verbCreate, verbUpdate, verbDelete} {
+		allowed[[2]string{"endpoints", v}] = true
+	}
 	for _, r := range api.Resources {
 		for _, verb := range []string{verbGet, verbList, verbWatch, verbCreate, verbUpdate, verbUpdateStatus, verbDelete, verbBind} {
 			_, err := authorize(Controller, verb, r, "x")

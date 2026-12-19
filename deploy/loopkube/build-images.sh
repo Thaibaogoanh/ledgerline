@@ -72,8 +72,13 @@ if [ -n "${LEDGER_JARS:-}" ]; then
     # Only the modules the code uses (jdeps), plus what no static analysis
     # sees: elliptic-curve TLS for loopdb-tls's certificate.
     cp_jars=$(printf '%s:' "$dir"/rootfs/app/*.jar)
+    # jdeps prints warnings (split packages, from a jar being both a
+    # target and on the class path) on stdout too: the answer is the last
+    # line, and it must look like a module list before jlink sees it.
     modules=$("$JAVA_HOME/bin/jdeps" --print-module-deps --ignore-missing-deps --multi-release 21 \
-        --class-path "${cp_jars%:}" "$dir"/rootfs/app/*.jar)
+        --class-path "${cp_jars%:}" "$dir"/rootfs/app/*.jar | tail -n 1)
+    [[ $modules =~ ^[a-z][a-z0-9.]*(,[a-z][a-z0-9.]*)*$ ]] || {
+        echo "build-images: jdeps gave no module list: $modules" >&2; exit 1; }
     "$JAVA_HOME/bin/jlink" --add-modules "$modules,jdk.crypto.ec" \
         --strip-debug --no-header-files --no-man-pages --output "$dir/rootfs/jre"
     copy_libs "$dir/rootfs/jre/bin/java" "$dir/rootfs"

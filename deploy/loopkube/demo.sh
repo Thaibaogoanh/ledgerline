@@ -54,8 +54,8 @@ cleanup() {
     set +e
     if [ $status -ne 0 ]; then
         say "FAILED (exit $status): pods and the logs of their containers"
-        ctl get pods -n ledgerline 2>&1
-        ctl get pods -n ledgerline -o json 2>/dev/null | python3 -c '
+        [ -n "${LOOPKUBE_TOKEN_FILE:-}" ] && ctl get pods -n ledgerline 2>&1
+        [ -n "${LOOPKUBE_TOKEN_FILE:-}" ] && ctl get pods -n ledgerline -o json 2>/dev/null | python3 -c '
 import json, sys
 for o in json.load(sys.stdin)["items"]:
     s = o.get("status") or {}

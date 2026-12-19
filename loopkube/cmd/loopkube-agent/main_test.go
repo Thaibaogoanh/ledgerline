@@ -215,9 +215,11 @@ func TestAgentOnLoopbox(t *testing.T) {
 	execProbe := func(cmd ...string) *api.Probe {
 		return &api.Probe{Exec: cmd, PeriodSeconds: 1, FailureThreshold: 2}
 	}
-	mk("exec-ready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("sh", "-c", "test -e /bin/busybox")})
-	mk("exec-unready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("false")})
-	mk("exec-dead", api.PodSpec{Command: []string{"sleep", "1000"}, LivenessProbe: execProbe("false")})
+	probePods := []*api.Object{
+		mk("exec-ready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("sh", "-c", "test -e /bin/busybox")}),
+		mk("exec-unready", api.PodSpec{Command: []string{"sleep", "1000"}, ReadinessProbe: execProbe("false")}),
+		mk("exec-dead", api.PodSpec{Command: []string{"sleep", "1000"}, LivenessProbe: execProbe("false")}),
+	}
 	sleeperID := agent.ContainerID(sleeper.Metadata.UID)
 
 	eventually(t, 30*time.Second, "sleeper running", func() bool {
@@ -255,7 +257,18 @@ func TestAgentOnLoopbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, 30*time.Second, "probe pods removed", func() bool { return len(ourContainers(t, lb)) == 2 })
+	// Wait for these three containers to go. Not "two containers left":
+	// the crasher's container exists only for the moment between a start
+	// and the agent seeing it exit, so a count misses it most of the time.
+	eventually(t, 30*time.Second, "probe pods removed", func() bool {
+		left := strings.Join(ourContainers(t, lb), " ")
+		for _, p := range probePods {
+			if strings.Contains(left, agent.ContainerID(p.Metadata.UID)) {
+				return false
+			}
+		}
+		return true
+	})
 
 	// kill -9 the agent: the containers do not notice.
 	agentProc.Process.Signal(os.Kill)

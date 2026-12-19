@@ -158,7 +158,9 @@ func TestServeRefusesUnsafeListening(t *testing.T) {
 		{[]string{"--insecure-http", "--listen", "0.0.0.0:6443"}, "only on a loopback address"},
 		{[]string{"--insecure-http", "--listen", "10.0.0.5:6443"}, "only on a loopback address"},
 		{[]string{"--insecure-http", "--tls-cert", cert, "--tls-key", key}, "exclude each other"},
-		{[]string{"--tls-cert", key, "--tls-key", cert}, "--tls-cert/--tls-key"},
+		// Swapped: refused either way (on Linux, first because the "key",
+		// being a certificate, is 0644).
+		{[]string{"--tls-cert", key, "--tls-key", cert}, "--tls-key"},
 	}
 	if runtime.GOOS != "windows" {
 		open := filepath.Join(t.TempDir(), "key.pem")

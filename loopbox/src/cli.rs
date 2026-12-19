@@ -36,6 +36,8 @@ options:
   --env KEY=VALUE     add or override an environment variable (repeatable)
   --cwd DIR           working directory inside the container (default: /)
   --name NAME         container name, also its cgroup (default: box-<pid>)
+  --volume HOST:DIR[:ro]  bind the host directory HOST at DIR (nosuid,
+                      nodev; read-only with :ro); repeatable
   --memory SIZE       memory limit, e.g. 64m or 1g; no swap. Going over it
                       kills the whole container (OOM)
   --cpus N            CPU limit in cores, e.g. 0.5 or 2 (at least 0.01)
@@ -228,7 +230,57 @@ pub struct RunSpec {
     pub security: Security,
     /// `create` only: log size before rotation.
     pub log_max: u64,
+    /// `--volume HOST:CONTAINER[:ro]`, in order.
+    pub volumes: Vec<Volume>,
     pub argv: Vec<String>,
+}
+
+/// A host directory bind-mounted into the container. The mount is always
+/// nosuid and nodev: a volume never brings setuid programs or devices in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// Absolute; checked to be a directory when the container is prepared.
+    pub host: PathBuf,
+    /// Absolute, normal components only, not / and not under /proc or /dev.
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// Parses `HOST:CONTAINER` or `HOST:CONTAINER:ro`.
+pub fn parse_volume(value: &str) -> Result<Volume, String> {
+    let bad = |why: &str| format!("--volume {value:?}: {why}");
+    let parts: Vec<&str> = value.split(':').collect();
+    let (host, target, read_only) = match parts.as_slice() {
+        [host, target] => (*host, *target, false),
+        [host, target, "ro"] => (*host, *target, true),
+        [host, target, "rw"] => (*host, *target, false),
+        _ => return Err(bad("want HOST:CONTAINER or HOST:CONTAINER:ro")),
+    };
+    if value.contains('\0') {
+        return Err(bad("contains a NUL byte"));
+    }
+    for (what, path) in [("HOST", host), ("CONTAINER", target)] {
+        if !path.starts_with('/') {
+            return Err(bad(&format!("{what} must be an absolute path")));
+        }
+        let normal = path[1..]
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..");
+        if !normal {
+            return Err(bad(&format!(
+                "{what} must not contain empty, '.' or '..' components"
+            )));
+        }
+    }
+    let under = |dir: &str| target == dir || target.starts_with(&format!("{dir}/"));
+    if under("/proc") || under("/dev") {
+        return Err(bad("CONTAINER cannot be under /proc or /dev"));
+    }
+    Ok(Volume {
+        host: PathBuf::from(host),
+        target: target.to_string(),
+        read_only,
+    })
 }
 
 /// Where lifecycle state lives unless --root says otherwise. /run is a
@@ -491,6 +543,7 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
     let mut limits = Limits::default();
     let mut security = Security::default();
     let mut log_max = DEFAULT_LOG_MAX;
+    let mut volumes: Vec<Volume> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -554,6 +607,13 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
             "--name" => {
                 check_name(value)?;
                 name = Some(value.clone());
+            }
+            "--volume" => {
+                let volume = parse_volume(value)?;
+                if volumes.iter().any(|v| v.target == volume.target) {
+                    return Err(format!("two volumes at {}", volume.target));
+                }
+                volumes.push(volume);
             }
             "--memory" => limits.memory_bytes = Some(parse_size("--memory", value, 1 << 20)?),
             "--log-max" => log_max = parse_size("--log-max", value, 4 << 10)?,
@@ -625,6 +685,7 @@ fn parse_run(args: &[String], store: &std::path::Path) -> Result<RunSpec, String
         limits,
         security,
         log_max,
+        volumes,
         argv,
     })
 }
@@ -736,6 +797,69 @@ mod tests {
             Command::Run(spec) => Ok(*spec),
             other => panic!("expected run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn volumes() {
+        let spec = run(&[
+            "run",
+            "--rootfs",
+            "/r",
+            "--volume",
+            "/srv/data:/data",
+            "--volume",
+            "/etc/app:/etc/app:ro",
+            "--volume",
+            "/x:/y:rw",
+            "sh",
+        ])
+        .unwrap();
+        let got: Vec<(&str, &str, bool)> = spec
+            .volumes
+            .iter()
+            .map(|v| (v.host.to_str().unwrap(), v.target.as_str(), v.read_only))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("/srv/data", "/data", false),
+                ("/etc/app", "/etc/app", true),
+                ("/x", "/y", false)
+            ]
+        );
+        assert!(run(&["run", "--rootfs", "/r", "sh"])
+            .unwrap()
+            .volumes
+            .is_empty());
+        for bad in [
+            "/a",
+            "/a:/b:/c",
+            "/a:/b:rx",
+            "a:/b",
+            "/a:b",
+            "/a:/",
+            "/:/b",
+            "/a:/b/../etc",
+            "/a/./b:/c",
+            "/a:/b//c",
+            "/a:/b/",
+            "/a:/proc",
+            "/a:/proc/sys",
+            "/a:/dev/shm",
+            "/a:/b\0",
+        ] {
+            assert!(
+                run(&["run", "--rootfs", "/r", "--volume", bad, "sh"]).is_err(),
+                "--volume {bad} was accepted"
+            );
+        }
+        // /process and /devices are not /proc and /dev.
+        assert!(run(&["run", "--rootfs", "/r", "--volume", "/a:/process", "sh"]).is_ok());
+        assert!(run(&["run", "--rootfs", "/r", "--volume", "/a:/devices", "sh"]).is_ok());
+        assert!(
+            run(&["run", "--rootfs", "/r", "--volume", "/a:/d", "--volume", "/b:/d", "sh"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -198,6 +198,9 @@ pub struct Prepared {
 pub fn prepare(spec: &RunSpec, scratch: &Path) -> io::Result<Prepared> {
     require_root()?;
     let mut effective = spec.clone();
+    for volume in &mut effective.volumes {
+        volume.host = check_volume_source(&volume.host)?;
+    }
     let Some(image) = &spec.image else {
         let rootfs = check_rootfs(spec.rootfs.as_deref().expect("parse_run: rootfs or image"))?;
         return Ok(Prepared {
@@ -242,6 +245,19 @@ pub fn prepare(spec: &RunSpec, scratch: &Path) -> io::Result<Prepared> {
         rootfs: overlay.merged.clone(),
         overlay: Some(overlay),
     })
+}
+
+/// A volume's host side: an existing directory, never the host's /.
+fn check_volume_source(path: &Path) -> io::Result<PathBuf> {
+    let what = format!("volume source {}", path.display());
+    let dir = fs::canonicalize(path).map_err(|e| annotate(e, &what))?;
+    if !dir.is_dir() || dir == Path::new("/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{what} must be a directory other than /"),
+        ));
+    }
+    Ok(dir)
 }
 
 /// Resolves a plain rootfs directory.
@@ -481,6 +497,10 @@ fn setup(spec: &RunSpec, rootfs: &Path, overlay: Option<&Overlay>) -> io::Result
     .map_err(|e| annotate(e, "mount /proc"))?;
 
     setup_dev(&rootfs.join("dev")).map_err(|e| annotate(e, "set up /dev"))?;
+    for volume in &spec.volumes {
+        mount_volume(rootfs, volume)
+            .map_err(|e| annotate(e, &format!("volume {}", volume.target)))?;
+    }
     enter_root(rootfs).map_err(|e| annotate(e, "pivot_root"))?;
     protect_proc().map_err(|e| annotate(e, "protect /proc"))?;
     if spec.security.read_only {
@@ -492,6 +512,54 @@ fn setup(spec: &RunSpec, rootfs: &Path, overlay: Option<&Overlay>) -> io::Result
         sys::interface_up("lo").map_err(|e| annotate(e, "bring lo up"))?;
     }
     Ok(())
+}
+
+/// Mounts one volume under the new root, before pivot_root.
+///
+/// The target is resolved one component at a time below `rootfs`, and any
+/// symlink on the way is refused: a symlink in the image such as
+/// `/data -> /etc` would otherwise make `rootfs/data` mean the host's
+/// /etc, and the mount (or the directories created for it) would land on
+/// the host's tree (runc's CVE-2021-30465 is this class of bug). Nothing
+/// in the container runs yet, so no component can be swapped between the
+/// check and the mount.
+fn mount_volume(rootfs: &Path, volume: &crate::cli::Volume) -> io::Result<()> {
+    let symlink = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path is, or passes through, a symlink",
+        )
+    };
+    let mut target = rootfs.to_path_buf();
+    for component in volume.target.split('/').filter(|c| !c.is_empty()) {
+        target.push(component);
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => return Err(symlink()),
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", target.display()),
+                ))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&target)?,
+            Err(e) => return Err(e),
+        }
+    }
+    sys::bind_mount(&volume.host, &target, 0)?;
+    // A bind remount must keep the flags the kernel locked on the source
+    // mount (nodev, noexec...), so they are read back first.
+    let mut flags = sys::mount_flags(&target)? | sys::MS_NOSUID | sys::MS_NODEV;
+    if volume.read_only {
+        flags |= sys::MS_RDONLY;
+    }
+    sys::mount_fs(
+        None,
+        &target,
+        None,
+        sys::MS_BIND | sys::MS_REMOUNT | flags,
+        None,
+    )
 }
 
 /// A tmpfs /dev with only a few harmless devices, never the host's /dev.
@@ -853,6 +921,7 @@ mod tests {
             limits: Default::default(),
             security: Default::default(),
             log_max: crate::cli::DEFAULT_LOG_MAX,
+            volumes: Vec::new(),
             argv: vec!["sh".into()],
         }
     }

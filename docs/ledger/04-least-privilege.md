@@ -24,6 +24,14 @@ PGUSER=ledger_worker PGPASSWORD="$(cat worker.pw)" \
 
 Tài khoản đọc từ `PGUSER`/`PGPASSWORD`, đúng hai biến mà `psql` và libpq dùng. URL có `password=` thì CLI **từ chối chạy**: dòng lệnh hiện trong danh sách tiến trình, ai trên máy cũng xem được (`ps aux`, Task Manager). Biến môi trường thì chỉ chủ tiến trình và root đọc được.
 
+**Mật khẩu từ file: `PGPASSWORD_FILE`.** Đây là cách orchestrator đưa secret vào: loopkube, như Kubernetes, mount secret thành file trên tmpfs ([loopkube 05](../loopkube/05-services-secrets.md)).
+- Biến môi trường nằm trong `/proc/<pid>/environ` suốt đời tiến trình. Mật khẩu đọc từ file thì chỉ có trong bộ nhớ.
+- CLI lấy dòng đầu của file và bỏ ký tự xuống dòng (cả `\r\n`).
+- Đặt cả `PGPASSWORD` lẫn `PGPASSWORD_FILE` là lỗi: không đoán bên nào thắng.
+- File rỗng, hay lớn hơn 4096 byte, cũng là lỗi. Thông báo lỗi không bao giờ in nội dung file.
+
+`CredentialsTest` kiểm các trường hợp đó.
+
 Không đặt `PGUSER` thì mọi thứ chạy như trước, nên chế độ `trust` (demo trên máy, các test cũ) không cần đổi gì.
 
 ## 2. Worker được gì

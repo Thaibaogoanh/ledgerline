@@ -15,6 +15,28 @@ psql "host=db.example port=5432 sslmode=verify-full sslrootcert=ca.crt user=app"
 
 `loopdb-tls` **từ chối khởi động** nếu loopdb phía sau cho vào không cần mật khẩu (không có `--auth-file`). Lúc khởi động, nó đăng nhập thử bằng một user bịa ra: server trả `AuthenticationOk` nghĩa là đang ở chế độ `trust`. loopdb chỉ cho `trust` nghe trên loopback chính vì ai tới được là vào được; một proxy chuyển tiếp từ mạng vào loopback sẽ phá đúng giới hạn đó.
 
+### 1.1 Chạy chung một container: `loopdb-tls ... -- loopdb-server ...`
+
+```bash
+loopdb-tls --listen 0.0.0.0:5432 --backend 127.0.0.1:5433 --cert server.crt --key server.key -- \
+    loopdb-server --data /data/ledger.db --auth-file /secrets/users.auth --listen 127.0.0.1:5433
+```
+
+Sau `--` là lệnh chạy loopdb. `loopdb-tls` tự khởi động lệnh đó, chờ nó trả lời (tối đa `--backend-wait`, mặc định 30 s), kiểm nó đòi mật khẩu, rồi mới mở cổng TLS. Thêm chế độ này cho Ledgerline chạy trên loopkube ([mốc C1](../ops/00-plan-loopbox-loopkube.md)). Pod của loopkube chỉ có một container, còn Kubernetes đặt sidecar thành container thứ hai cùng network namespace. Chạy cả hai trong một container thì chặng dạng rõ từ proxy tới loopdb nằm trên loopback **riêng của container**: pod khác, hay tiến trình trên node, không chạm được loopdb mà không qua TLS.
+
+Hai tiến trình sống và chết cùng nhau:
+
+| Chuyện xảy ra | Kết quả |
+|---|---|
+| loopdb thoát hay bị `kill -9` | `loopdb-tls` thoát với mã của loopdb (`128+N` nếu chết vì tín hiệu N; thoát mã 0 cũng tính là hỏng, thành 1). Container hỏng, orchestrator khởi động lại cả hai |
+| `loopdb-tls` nhận SIGTERM | gửi SIGTERM cho loopdb, chờ tối đa 10 s rồi mới SIGKILL. loopdb kịp đóng WAL gọn gàng |
+| `loopdb-tls` bị `kill -9` | kernel gửi SIGKILL cho loopdb (`PR_SET_PDEATHSIG`). loopdb không bao giờ chạy mà thiếu proxy |
+| loopdb chết khi đang khởi động | chờ kết thúc ngay, không đợi hết `--backend-wait` |
+
+`PR_SET_PDEATHSIG` có một bẫy: tín hiệu được gửi khi **luồng** đã `fork` thoát, không phải khi cả tiến trình thoát. Runtime của Go có thể bỏ một luồng hệ điều hành bất kỳ lúc nào. Vì vậy `loopdb-tls` khóa goroutine chính vào luồng chính (`runtime.LockOSThread`) trước khi `fork`; luồng đó sống tới khi tiến trình kết thúc.
+
+Test `TestBinaryFollowsItsBackend` (Linux) chạy binary thật theo cả hai chiều: `kill -9` loopdb thì `loopdb-tls` thoát mã 137 trong vòng vài trăm ms; `kill -9` `loopdb-tls` thì loopdb chết theo. `TestStopAsksTheChildFirst` kiểm loopdb nhận SIGTERM trước, và `TestChildThatDiesEndsTheWait` kiểm việc chờ kết thúc ngay khi loopdb chết.
+
 ## 2. Ba lựa chọn, vì sao chọn sidecar
 
 [loopdb 12](12-scram-authentication.md) đã chốt: **không tự viết TLS.** Mật mã tự viết cho SCRAM là để học; TLS thì quá lớn và quá dễ sai (padding oracle, timing, máy trạng thái handshake). Còn lại ba cách:

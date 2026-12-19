@@ -20,19 +20,24 @@ import java.util.Random;
  * <pre>
  *   settle   --bus URI --db JDBC_URL [--group ledger] [--topic trading-executions]
  *            run the settlement worker until Ctrl+C
+ *   publish  --bus URI [--topic trading-executions] [--accounts 20] [--trades 2000] [--seed 1]
+ *            publish the seed's executions and stop (ids fixed by the seed:
+ *            publishing again after a crash repeats the same ids)
  *   simulate --bus URI --db JDBC_URL [--accounts 20] [--trades 2000] [--seed 1]
  *            [--batch 100] [--tx per-batch|per-record]
  *            deposit, publish random executions, settle them, check invariants
  *   fund     --db JDBC_URL --accounts 1-4 [--usd 1000000] [--asset ACME:1000]
  *            idempotent deposits (same arguments twice = no change), for a live demo
- *   report   --db JDBC_URL --accounts 1-4 [--asset ACME]
- *            balances, journal counts, invariants (exit 1 if violated)
+ *   report   --db JDBC_URL --accounts 1-4 [--asset ACME] [--expect N]
+ *            balances, journal counts, invariants (exit 1 if violated, or if
+ *            TRADE + REJECTED entries are not exactly N)
  *   migrate  --db JDBC_URL [--grant-worker USER]
  *            create the tables (as their future owner); optionally give USER
  *            only what the settlement worker needs (see Ledger#grantWorker)
  * </pre>
- * The database account comes from PGUSER and PGPASSWORD, as for psql: a
- * password on the command line or in the URL would show in the process list.
+ * The database account comes from PGUSER and PGPASSWORD_FILE (or
+ * PGPASSWORD), as for psql: a password on the command line or in the URL
+ * would show in the process list.
  * Example: {@code simulate --bus loopmq://127.0.0.1:9092 --db jdbc:postgresql://127.0.0.1:5433/ledger}
  */
 public final class Main {
@@ -57,13 +62,15 @@ public final class Main {
                     + "(command lines are visible to other users of the machine)");
             System.exit(2);
         }
-        boolean needsBus = args[0].equals("settle") || args[0].equals("simulate");
-        if (!o.containsKey("db") || (needsBus && !o.containsKey("bus"))) {
+        boolean needsBus = args[0].equals("settle") || args[0].equals("simulate") || args[0].equals("publish");
+        boolean needsDb = !args[0].equals("publish");
+        if ((needsDb && !o.containsKey("db")) || (needsBus && !o.containsKey("bus"))) {
             usage();
         }
         switch (args[0]) {
             case "settle" -> settle(o);
             case "simulate" -> simulate(o);
+            case "publish" -> publish(o);
             case "fund" -> fund(o);
             case "report" -> report(o);
             case "migrate" -> migrate(o);
@@ -97,6 +104,19 @@ public final class Main {
         }
     }
 
+    private static void publish(Map<String, String> o) {
+        long seed = Long.parseLong(o.get("seed"));
+        Execution[] all = Executions.fromSeed(seed, Integer.parseInt(o.get("trades")), Integer.parseInt(o.get("accounts")));
+        try (EventBus bus = EventBuses.open(o.get("bus"))) {
+            long t0 = System.nanoTime();
+            for (Execution e : all) {
+                bus.publish(o.get("topic"), Long.toString(e.executionId()), ExecutionCodec.encode(e));
+            }
+            System.out.printf("published %d executions of seed %d to %s on %s in %.0f ms%n",
+                    all.length, seed, o.get("topic"), bus.name(), (System.nanoTime() - t0) / 1e6);
+        }
+    }
+
     private static void simulate(Map<String, String> o) {
         int accounts = Integer.parseInt(o.get("accounts"));
         int trades = Integer.parseInt(o.get("trades"));
@@ -113,10 +133,7 @@ public final class Main {
             long t0 = System.nanoTime();
             long base = Long.parseLong(runId, 36) * 1_000_000;
             for (int i = 0; i < trades; i++) {
-                long buyer = 1 + rnd.nextInt(accounts);
-                long seller = 1 + rnd.nextInt(accounts);
-                Execution e = new Execution(base + i, i, 2L * i, 2L * i + 1, buyer, seller, "ACME",
-                        9_000 + rnd.nextInt(2_000), 1 + rnd.nextInt(20));
+                Execution e = Executions.random(rnd, base, i, accounts);
                 bus.publish(topic, Long.toString(e.executionId()), ExecutionCodec.encode(e));
             }
             long t1 = System.nanoTime();
@@ -142,14 +159,13 @@ public final class Main {
 
     /** The ledger as the account in PGUSER / PGPASSWORD (none: the driver's default). */
     private static Ledger open(Map<String, String> o) {
-        Properties p = new Properties();
-        String user = System.getenv("PGUSER");
-        String password = System.getenv("PGPASSWORD");
-        if (user != null && !user.isBlank()) {
-            p.setProperty("user", user);
-        }
-        if (password != null && !password.isEmpty()) {
-            p.setProperty("password", password);
+        Properties p;
+        try {
+            p = Credentials.from(System.getenv());
+        } catch (java.io.IOException | IllegalArgumentException e) {
+            System.err.println("error: database account: " + e.getMessage());
+            System.exit(2);
+            return null;
         }
         return new Ledger(o.get("db"), p, 10, 30);
     }
@@ -196,9 +212,14 @@ public final class Main {
             for (long a = r[0]; a <= r[1]; a++) {
                 System.out.printf("%-8d %14d %10d%n", a, ledger.balance(a, Posting.QUOTE), ledger.balance(a, asset));
             }
-            System.out.printf("journal: TRADE=%d REJECTED=%d%n",
-                    ledger.journalCount("TRADE"), ledger.journalCount("REJECTED"));
-            List<String> bad = ledger.checkInvariants();
+            long trade = ledger.journalCount("TRADE");
+            long rejected = ledger.journalCount("REJECTED");
+            System.out.printf("journal: TRADE=%d REJECTED=%d%n", trade, rejected);
+            List<String> bad = new java.util.ArrayList<>(ledger.checkInvariants());
+            String expect = o.get("expect");
+            if (expect != null && trade + rejected != Long.parseLong(expect)) {
+                bad.add("expected " + expect + " executions settled, found " + (trade + rejected));
+            }
             System.out.println(bad.isEmpty() ? "invariants: OK" : "invariants VIOLATED: " + bad);
             if (!bad.isEmpty()) {
                 System.exit(1);
@@ -207,12 +228,13 @@ public final class Main {
     }
 
     private static void usage() {
-        System.err.println("usage: (settle|simulate) --bus inmemory:|loopmq://h:p|kafka://h:p "
+        System.err.println("usage: publish --bus loopmq://h:p|kafka://h:p [--topic T] [--accounts N] [--trades N] [--seed S]\n"
+                + "       (settle|simulate) --bus inmemory:|loopmq://h:p|kafka://h:p "
                 + "--db jdbc:postgresql://h:p/db [--group G] [--topic T] [--accounts N] [--trades N] [--seed S]\n"
                 + "       fund --db URL --accounts 1-4 [--usd N] [--asset SYM:N]\n"
-                + "       report --db URL --accounts 1-4 [--asset SYM]\n"
+                + "       report --db URL --accounts 1-4 [--asset SYM] [--expect N]\n"
                 + "       migrate --db URL [--grant-worker USER]\n"
-                + "account: PGUSER and PGPASSWORD environment variables");
+                + "account: PGUSER and PGPASSWORD_FILE (or PGPASSWORD) environment variables");
         System.exit(2);
     }
 }

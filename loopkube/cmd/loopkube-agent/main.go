@@ -3,7 +3,7 @@
 //
 //	loopkube-agent --api http://127.0.0.1:6443 --token-file /etc/loopkube/node-token \
 //	    --node node-1 --loopbox /usr/local/bin/loopbox [--root DIR] [--store DIR] \
-//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110]
+//	    [--net bridge] [--cpus 4] [--memory 8g] [--max-pods 110] [--label disk=ssd]...
 //
 // The token is read from a file (never from the command line). It must
 // belong to the identity node:<--node>: the API server lets it write only
@@ -56,6 +56,23 @@ func parseSize(s string) (int64, error) {
 	return n * mult, nil
 }
 
+// labelFlag collects --label KEY=VALUE; both parts are DNS labels.
+type labelFlag map[string]string
+
+func (l labelFlag) String() string { return fmt.Sprint(map[string]string(l)) }
+
+func (l labelFlag) Set(s string) error {
+	k, v, ok := strings.Cut(s, "=")
+	if !ok || api.ValidNamespace(k) != nil || api.ValidNamespace(v) != nil {
+		return fmt.Errorf("want KEY=VALUE, lowercase letters, digits and '-'")
+	}
+	if _, dup := l[k]; dup {
+		return fmt.Errorf("label %s given twice", k)
+	}
+	l[k] = v
+	return nil
+}
+
 func run() error {
 	apiURL := flag.String("api", "http://127.0.0.1:6443", "API server URL")
 	tokenFile := flag.String("token-file", "", "file holding this node's bearer token")
@@ -72,6 +89,8 @@ func run() error {
 	resync := flag.Duration("resync", time.Second, "longest time between reconciles")
 	backoffBase := flag.Duration("backoff-base", 10*time.Second, "first restart delay")
 	backoffMax := flag.Duration("backoff-max", 5*time.Minute, "longest restart delay")
+	labels := labelFlag{}
+	flag.Var(labels, "label", "KEY=VALUE label of the Node, for nodeSelector (repeatable)")
 	flag.Parse()
 
 	if err := api.ValidName(*node); err != nil {
@@ -101,6 +120,7 @@ func run() error {
 		Runtime:     &agent.Loopbox{Binary: *loopbox, Root: *root, Store: *storeDir, Net: *netMode},
 		Capacity:    api.Amounts{MilliCPU: int64(*cpus * 1000), MemoryBytes: mem},
 		MaxPods:     *maxPods,
+		Labels:      labels,
 		Address:     *address,
 		Heartbeat:   *heartbeat,
 		Resync:      *resync,

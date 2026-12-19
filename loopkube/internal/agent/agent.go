@@ -31,6 +31,9 @@ type Config struct {
 	Capacity api.Amounts
 	MaxPods  int64
 	Address  string
+	// Labels are set when the agent creates its Node (pods select nodes
+	// by them). On an existing Node they are the admin's to change.
+	Labels map[string]string
 
 	Heartbeat time.Duration // lease renewal (default 2 s)
 	Resync    time.Duration // longest wait between reconciles (default 1 s)
@@ -161,7 +164,7 @@ func (a *Agent) nodeStatus() api.NodeStatus {
 // register creates the Node, or takes over an existing one (the agent
 // restarted).
 func (a *Agent) register(ctx context.Context) error {
-	node := &api.Object{Metadata: api.Meta{Name: a.cfg.Node}, Spec: api.Encode(api.NodeSpec{})}
+	node := &api.Object{Metadata: api.Meta{Name: a.cfg.Node, Labels: a.cfg.Labels}, Spec: api.Encode(api.NodeSpec{})}
 	if _, err := a.cfg.Client.Create(ctx, nodesRes, "", node); err != nil && client.Code(err) != http.StatusConflict {
 		return err
 	}

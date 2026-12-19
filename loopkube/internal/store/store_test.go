@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,6 +65,16 @@ func pod(name, spec string) *api.Object {
 		m["image"] = "busybox"
 	}
 	return &api.Object{Metadata: api.Meta{Name: name}, Spec: api.Encode(m)}
+}
+
+// readyNode stores a Ready node with the given capacity.
+func readyNode(t *testing.T, s *Store, name string, capacity api.Amounts, maxPods int64, labels map[string]string) {
+	t.Helper()
+	testdb.Must(s.Create(context.Background(), nodes, "", &api.Object{
+		Metadata: api.Meta{Name: name, Labels: labels},
+		Spec:     api.Encode(api.NodeSpec{}),
+		Status:   api.Encode(api.NodeStatus{Capacity: capacity, MaxPods: maxPods, Ready: true}),
+	}))
 }
 
 func TestMigrateTwiceIsHarmless(t *testing.T) {
@@ -270,6 +281,9 @@ func TestBindExactlyOnce(t *testing.T) {
 	_, s := setup(t, Options{})
 	ctx := context.Background()
 	testdb.Must(s.Create(ctx, pods, "default", pod("p", `{"image":"x"}`)))
+	for i := range 8 {
+		readyNode(t, s, fmt.Sprintf("node-%d", i), api.Amounts{}, 0, nil)
+	}
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
 	for i := range errs {
@@ -687,5 +701,84 @@ func TestUpdateIfGuard(t *testing.T) {
 	got := testdb.Must(s.Get(ctx, pods, "default", "p"))
 	if string(got.Status) != `{"phase":"Running"}` {
 		t.Fatalf("status: %s", got.Status)
+	}
+}
+
+// Bind refuses what does not fit the node as stored, whatever the caller
+// believes: the guarantee does not depend on the scheduler being right.
+func TestBindChecksTheNode(t *testing.T) {
+	_, s := setup(t, Options{})
+	ctx := context.Background()
+	readyNode(t, s, "small", api.Amounts{MilliCPU: 1000, MemoryBytes: 1 << 30, Pids: 100}, 3, map[string]string{"disk": "ssd"})
+	testdb.Must(s.Create(ctx, nodes, "", &api.Object{Metadata: api.Meta{Name: "down"}, Status: api.Encode(api.NodeStatus{Capacity: api.Amounts{MilliCPU: 8000}})}))
+	testdb.Must(s.Create(ctx, nodes, "", &api.Object{Metadata: api.Meta{Name: "cordoned"}, Spec: api.Encode(api.NodeSpec{Unschedulable: true}), Status: api.Encode(api.NodeStatus{Capacity: api.Amounts{MilliCPU: 8000}, Ready: true})}))
+	refused := func(name, spec, node, want string) {
+		t.Helper()
+		testdb.Must(s.Create(ctx, pods, "default", pod(name, spec)))
+		_, err := s.Bind(ctx, "default", name, node)
+		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("bind %s to %s: %v, want a conflict about %q", name, node, err, want)
+		}
+		got := testdb.Must(s.Get(ctx, pods, "default", name))
+		if sp, _ := api.Decode[api.PodSpec](got.Spec); sp.NodeName != "" {
+			t.Fatalf("a refused bind still bound %s to %s", name, sp.NodeName)
+		}
+	}
+	refused("to-down", "", "down", "not ready")
+	refused("to-cordoned", "", "cordoned", "cordoned")
+	refused("to-nowhere", "", "nowhere", "does not exist")
+	refused("wrong-label", `{"nodeSelector":{"disk":"hdd"}}`, "small", "disk=hdd")
+	refused("no-label", `{"nodeSelector":{"zone":"a"}}`, "small", "zone=a")
+	refused("too-big-cpu", `{"resources":{"milliCPU":1001}}`, "small", "cpu")
+	refused("too-big-mem", `{"resources":{"memoryBytes":1073741825}}`, "small", "memory")
+	refused("too-big-pids", `{"resources":{"pids":101}}`, "small", "pids")
+
+	// Requests add up across pods; finished pods give theirs back.
+	testdb.Must(s.Create(ctx, pods, "default", pod("a", `{"resources":{"milliCPU":600,"memoryBytes":536870912},"nodeSelector":{"disk":"ssd"}}`)))
+	testdb.Must(s.Bind(ctx, "default", "a", "small"))
+	refused("b", `{"resources":{"milliCPU":500}}`, "small", "cpu 600 + 500 > 1000")
+	testdb.Must(s.Create(ctx, pods, "default", pod("c", `{"resources":{"milliCPU":400,"memoryBytes":536870912}}`)))
+	testdb.Must(s.Bind(ctx, "default", "c", "small")) // exactly full
+	done := testdb.Must(s.Get(ctx, pods, "default", "a"))
+	done.Status = api.Encode(api.PodStatus{Phase: api.PodSucceeded})
+	testdb.Must(s.Update(ctx, pods, "default", done, true))
+	testdb.Must(s.Bind(ctx, "default", "b", "small")) // a's room is free again
+
+	// maxPods counts pods, whatever they request: c, b and one more.
+	testdb.Must(s.Create(ctx, pods, "default", pod("d", "")))
+	testdb.Must(s.Bind(ctx, "default", "d", "small"))
+	refused("e", "", "small", "max 3")
+}
+
+// Many binds racing for the room of one node: exactly as many win as fit.
+func TestRacingBindsNeverOvercommit(t *testing.T) {
+	_, s := setup(t, Options{})
+	ctx := context.Background()
+	readyNode(t, s, "n", api.Amounts{MilliCPU: 1000}, 0, nil)
+	const racers = 12
+	for i := range racers {
+		testdb.Must(s.Create(ctx, pods, "default", pod(fmt.Sprintf("p%d", i), `{"resources":{"milliCPU":300}}`)))
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, racers)
+	for i := range racers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = s.Bind(ctx, "default", fmt.Sprintf("p%d", i), "n")
+		}()
+	}
+	wg.Wait()
+	won := 0
+	for _, err := range errs {
+		if err == nil {
+			won++
+		} else if !errors.Is(err, ErrConflict) {
+			t.Fatal(err)
+		}
+	}
+	all := testdb.Must(s.List(ctx, pods, "default"))
+	if used := api.UsageOf("n", all.Items); won != 3 || used.MilliCPU != 900 || used.Pods != 3 {
+		t.Fatalf("%d binds won, node holds %+v; want 3 and 900m", won, used)
 	}
 }

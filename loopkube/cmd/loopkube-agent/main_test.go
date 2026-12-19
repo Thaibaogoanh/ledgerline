@@ -27,6 +27,7 @@ import (
 	"loopkube/internal/apiserver"
 	"loopkube/internal/client"
 	"loopkube/internal/pg"
+	"loopkube/internal/scheduler"
 	"loopkube/internal/store"
 	"loopkube/internal/testdb"
 )
@@ -153,7 +154,7 @@ func TestAgentOnLoopbox(t *testing.T) {
 	st := store.New(store.Options{DB: pg.Config{Addr: db.Addr, User: kube.Name, Password: kube.Password}})
 	defer st.Close()
 	h := func(s string) string { x := sha256.Sum256([]byte(s)); return hex.EncodeToString(x[:]) }
-	tokens, _ := apiserver.LoadTokens(strings.NewReader(h("admin-token") + " admin\n" + h("node-token") + " node:node-1\n"))
+	tokens, _ := apiserver.LoadTokens(strings.NewReader(h("admin-token") + " admin\n" + h("node-token") + " node:node-1\n" + h("sched-token") + " scheduler\n"))
 	srv := apiserver.New(st)
 	srv.Tokens = tokens
 	ts := httptest.NewServer(srv)
@@ -173,7 +174,8 @@ func TestAgentOnLoopbox(t *testing.T) {
 	startAgent := func() *exec.Cmd {
 		cmd := exec.Command(agentBin, "--api", ts.URL, "--token-file", tokenFile, "--node", "node-1",
 			"--loopbox", bin, "--root", stateDir, "--store", storeDir, "--net", "none",
-			"--resync", "200ms", "--heartbeat", "500ms", "--backoff-base", "500ms", "--backoff-max", "2s")
+			"--resync", "200ms", "--heartbeat", "500ms", "--backoff-base", "500ms", "--backoff-max", "2s",
+			"--cpus", "2", "--memory", "1g", "--label", "disk=ssd")
 		if testing.Verbose() {
 			cmd.Stderr = os.Stderr
 		}
@@ -275,8 +277,38 @@ func TestAgentOnLoopbox(t *testing.T) {
 		t.Fatalf("containers after the restart: %v (2 pods)", ids)
 	}
 
+	// The scheduler places unbound pods on the node; the agent runs them.
+	// One fits (node selector, 300m next to the sleeper's 500m of 2000m);
+	// one asks for more CPU than the node has and stays Pending.
+	sctx, stopScheduler := context.WithCancel(ctx)
+	schedDone := make(chan struct{})
+	go func() {
+		scheduler.New(scheduler.Config{Client: client.New(ts.URL, "sched-token"), Resync: 200 * time.Millisecond}).Run(sctx)
+		close(schedDone)
+	}()
+	unbound := func(name string, spec api.PodSpec) *api.Object {
+		spec.Image = "busybox"
+		o, err := adm.Create(ctx, pods, "default", &api.Object{Metadata: api.Meta{Name: name}, Spec: api.Encode(spec)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	placed := unbound("placed", api.PodSpec{Command: []string{"sleep", "1000"}, NodeSelector: map[string]string{"disk": "ssd"},
+		Resources: api.Amounts{MilliCPU: 300, MemoryBytes: 32 << 20}})
+	unbound("too-big", api.PodSpec{Command: []string{"sleep", "1000"}, Resources: api.Amounts{MilliCPU: 4000}})
+	eventually(t, 30*time.Second, "scheduled pod running", func() bool {
+		return status("placed").Phase == api.PodRunning && state(t, lb, agent.ContainerID(placed.Metadata.UID))["status"] == "running"
+	})
+	eventually(t, 30*time.Second, "too-big unschedulable", func() bool {
+		s := status("too-big")
+		return s.Reason == scheduler.ReasonUnschedulable && strings.Contains(s.Message, "1 cpu")
+	})
+	stopScheduler()
+	<-schedDone
+
 	// Deleting the pods removes their containers.
-	for _, p := range []*api.Object{sleeper, crasher} {
+	for _, p := range []*api.Object{sleeper, crasher, placed} {
 		if err := adm.Delete(ctx, pods, "default", p.Metadata.Name, ""); err != nil {
 			t.Fatal(err)
 		}

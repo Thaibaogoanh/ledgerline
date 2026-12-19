@@ -47,6 +47,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 37. [loopkube 01 — API server: trạng thái trong loopdb, resourceVersion cùng giao dịch, watch long-poll, 409/410/503, client pgwire tự viết](loopkube/01-api-server.md)
 38. [loopkube 02 — Node agent: lease, reconcile pod ↔ container loopbox, backoff, probe, token và NodeRestriction](loopkube/02-node-agent.md)
 39. [loopbox 07 — exec: pidfd chống pid bị dùng lại, cgroup trước namespace, đúng giới hạn của COMMAND qua exec.conf](loopbox/07-exec.md)
+40. [loopkube 03 — Scheduler: lọc, chấm điểm, bind có điều kiện trong giao dịch, hai scheduler không làm node quá tải](loopkube/03-scheduler.md)
 
 ## Theo thành phần
 
@@ -57,7 +58,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |
 | loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 namespace, `pivot_root`, init PID 1; A2 cgroup v2 (memory, CPU, pids); A3 capability, no_new_privs, seccomp; A6 vòng đời không daemon (create/start/kill/wait/delete/ps/logs); A4 image (Boxfile, build tái lập, kiểm hash mỗi lần chạy, overlayfs); A5 mạng (rtnetlink tự viết, bridge, veth, publish port); `exec` chịu đúng giới hạn của COMMAND |
-| loopkube — orchestrator (thay Kubernetes) | Go (chỉ thư viện chuẩn) | [loopkube/](loopkube/01-api-server.md) | B1 API server lưu trạng thái trong loopdb (client pgwire + SCRAM + TLS tự viết, optimistic concurrency, `/status`, `/binding`, watch long-poll, compact → `410`, `503` khi DB chết, tài khoản DB quyền tối thiểu); B2 node agent (lease, restart có backoff, probe, nhận lại container sau kill -9, token + NodeRestriction) |
+| loopkube — orchestrator (thay Kubernetes) | Go (chỉ thư viện chuẩn) | [loopkube/](loopkube/01-api-server.md) | B1 API server lưu trạng thái trong loopdb (client pgwire + SCRAM + TLS tự viết, optimistic concurrency, `/status`, `/binding`, watch long-poll, compact → `410`, `503` khi DB chết, tài khoản DB quyền tối thiểu); B2 node agent (lease, restart có backoff, probe, nhận lại container sau kill -9, token + NodeRestriction); B3 scheduler (bind kiểm sức chứa trong giao dịch, `Unschedulable` kèm lý do) |
 | Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 6 bài |
 
 ## Quy ước

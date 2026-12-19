@@ -380,9 +380,6 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 	if namespace != "" {
 		prefix += namespace + "/"
 	}
-	// Keys of the collection sort between prefix and prefix with its last
-	// byte ('/') replaced by the next one ('0').
-	end := prefix[:len(prefix)-1] + "0"
 	list := &api.List{Items: []*api.Object{}}
 	err := s.with(ctx, func(c *pg.Conn) error {
 		if _, err := c.Exec(ctx, "BEGIN"); err != nil {
@@ -394,18 +391,8 @@ func (s *Store) List(ctx context.Context, res api.Resource, namespace string) (*
 			return err
 		}
 		list.ResourceVersion = *r.Rows[0][0]
-		r, err = c.Exec(ctx, "SELECT body FROM kube_objects WHERE key >= $1 AND key < $2 ORDER BY key", prefix, end)
-		if err != nil {
-			return err
-		}
-		for _, row := range r.Rows {
-			var obj api.Object
-			if err := json.Unmarshal([]byte(*row[0]), &obj); err != nil {
-				return err
-			}
-			list.Items = append(list.Items, &obj)
-		}
-		return nil
+		list.Items, err = loadRange(ctx, c, prefix)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -538,8 +525,13 @@ func (s *Store) Delete(ctx context.Context, res api.Resource, namespace, name, r
 	return out, err
 }
 
-// Bind sets a pod's spec.nodeName, only if it has none yet: of two
-// schedulers binding the same pod, exactly one wins.
+// Bind sets a pod's spec.nodeName, only if it has none yet (of two
+// schedulers binding the same pod, exactly one wins) and only if the pod
+// fits the node as stored now: api.Fit runs here, inside the write
+// transaction, on the node and on every pod bound to it. Writes are
+// serialized (see the package comment), so two binds racing for the last
+// room on a node cannot both pass: the second sees the first. A scheduler
+// is free to be wrong; the store is not.
 func (s *Store) Bind(ctx context.Context, namespace, name, node string) (*api.Object, error) {
 	res, _ := api.ResourceByPlural("pods")
 	if err := checkScope(res, namespace); err != nil {
@@ -564,9 +556,17 @@ func (s *Store) Bind(ctx context.Context, namespace, name, node string) (*api.Ob
 		if current, _ := spec["nodeName"].(string); current != "" {
 			return fmt.Errorf("%w: pod %q is already bound to %q", ErrConflict, name, current)
 		}
+		if err := s.fits(ctx, c, pod, node); err != nil {
+			return err
+		}
 		spec["nodeName"] = node
 		raw, _ := json.Marshal(spec)
 		pod.Spec = raw
+		// The scheduler's "why it waits" no longer holds once it is bound.
+		if st, err := api.Decode[api.PodStatus](pod.Status); err == nil && st.Reason == "Unschedulable" {
+			st.Reason, st.Message = "", ""
+			pod.Status = api.Encode(st)
+		}
 		pod.Metadata.ResourceVersion = strconv.FormatInt(rv, 10)
 		body, _ := json.Marshal(pod)
 		if _, err := c.Exec(ctx, "UPDATE kube_objects SET rv = $1, body = $2 WHERE key = $3", rv, string(body), key); err != nil {
@@ -579,6 +579,53 @@ func (s *Store) Bind(ctx context.Context, namespace, name, node string) (*api.Ob
 		return nil, fmt.Errorf("%w: pod %q", ErrNotFound, name)
 	}
 	return out, err
+}
+
+// fits runs api.Fit on the stored node and the stored pods.
+func (s *Store) fits(ctx context.Context, c *pg.Conn, pod *api.Object, node string) error {
+	n, err := load(ctx, c, api.Key("nodes", "", node))
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: node %q does not exist", ErrConflict, node)
+	}
+	if err != nil {
+		return err
+	}
+	spec, err := api.Decode[api.PodSpec](pod.Spec)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	pods, err := loadRange(ctx, c, "pods/")
+	if err != nil {
+		return err
+	}
+	if _, err := api.Fit(n, pods, &spec); err != nil {
+		var m *api.Misfit
+		if errors.As(err, &m) {
+			return fmt.Errorf("%w: pod %q does not fit: %v", ErrConflict, pod.Metadata.Name, err)
+		}
+		return fmt.Errorf("%w: node %q: %v", ErrInvalid, node, err)
+	}
+	return nil
+}
+
+// loadRange reads the objects whose keys start with prefix, which ends
+// in '/'. Keys of a collection sort between prefix and prefix with its
+// last byte ('/') replaced by the next one ('0').
+func loadRange(ctx context.Context, c *pg.Conn, prefix string) ([]*api.Object, error) {
+	end := prefix[:len(prefix)-1] + "0"
+	r, err := c.Exec(ctx, "SELECT body FROM kube_objects WHERE key >= $1 AND key < $2 ORDER BY key", prefix, end)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*api.Object, 0, len(r.Rows))
+	for _, row := range r.Rows {
+		var obj api.Object
+		if err := json.Unmarshal([]byte(*row[0]), &obj); err != nil {
+			return nil, err
+		}
+		out = append(out, &obj)
+	}
+	return out, nil
 }
 
 // watchBatch bounds the events one answer carries.

@@ -231,7 +231,7 @@ func eventually(t *testing.T, timeout time.Duration, what string, cond func() bo
 
 func TestRegistersAndRenewsItsLease(t *testing.T) {
 	c := newCluster(t)
-	c.startAgent("node-a", newFake(), nil)
+	c.startAgent("node-a", newFake(), func(cfg *Config) { cfg.Labels = map[string]string{"disk": "ssd"} })
 	var first time.Time
 	eventually(t, 5*time.Second, "node registered", func() bool {
 		n, err := c.admin.Get(context.Background(), nodesRes, "", "node-a")
@@ -240,7 +240,7 @@ func TestRegistersAndRenewsItsLease(t *testing.T) {
 		}
 		st, _ := api.Decode[api.NodeStatus](n.Status)
 		first, _ = time.Parse(time.RFC3339Nano, st.HeartbeatTime)
-		return st.Ready && st.Capacity.MilliCPU == 4000 && !first.IsZero()
+		return st.Ready && st.Capacity.MilliCPU == 4000 && !first.IsZero() && n.Metadata.Labels["disk"] == "ssd"
 	})
 	eventually(t, 5*time.Second, "lease renewed", func() bool {
 		n, _ := c.admin.Get(context.Background(), nodesRes, "", "node-a")

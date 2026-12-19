@@ -155,13 +155,16 @@ func TestRoutesAndStatusCodes(t *testing.T) {
 		t.Fatalf("after /status: spec %s status %s", st.Spec, st.Status)
 	}
 
-	// /binding: once.
-	bound := obj(t, f.expect("POST", base+"/web/binding", `{"target":"node-1"}`, 200))
-	if !strings.Contains(string(bound.Spec), `"nodeName":"node-1"`) {
+	// /binding: once, and only to a node the pod fits (node-1 has no
+	// status, so it is not Ready).
+	f.expect("POST", "/api/v1/nodes", `{"metadata":{"name":"node-ok"},"status":{"ready":true}}`, 201)
+	f.expect("POST", base+"/web/binding", `{"target":"node-1"}`, 409)
+	bound := obj(t, f.expect("POST", base+"/web/binding", `{"target":"node-ok"}`, 200))
+	if !strings.Contains(string(bound.Spec), `"nodeName":"node-ok"`) {
 		t.Fatalf("after binding: %s", bound.Spec)
 	}
-	f.expect("POST", base+"/web/binding", `{"target":"node-2"}`, 409)
-	f.expect("POST", base+"/missing/binding", `{"target":"node-1"}`, 404)
+	f.expect("POST", base+"/web/binding", `{"target":"node-ok"}`, 409)
+	f.expect("POST", base+"/missing/binding", `{"target":"node-ok"}`, 404)
 
 	// Delete, with and without a precondition.
 	f.expect("DELETE", base+"/web?resourceVersion=1", "", 409)

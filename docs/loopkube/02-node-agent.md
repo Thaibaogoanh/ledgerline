@@ -1,6 +1,6 @@
 # loopkube 02: Node agent — đăng ký node, chạy pod bằng loopbox, NodeRestriction
 
-[Mục lục tài liệu](../README.md) · [loopkube 01](01-api-server.md) · [loopbox 04: vòng đời](../loopbox/04-lifecycle.md) · [Kế hoạch giai đoạn 6](../ops/00-plan-loopbox-loopkube.md)
+[Mục lục tài liệu](../README.md) · [loopkube 01](01-api-server.md) · [loopkube 03: scheduler](03-scheduler.md) · [loopbox 04: vòng đời](../loopbox/04-lifecycle.md) · [Kế hoạch giai đoạn 6](../ops/00-plan-loopbox-loopkube.md)
 
 Code:
 - agent: [agent.go](../../loopkube/internal/agent/agent.go), [probe.go](../../loopkube/internal/agent/probe.go), [runtime.go](../../loopkube/internal/agent/runtime.go), [cmd/loopkube-agent](../../loopkube/cmd/loopkube-agent/main.go);

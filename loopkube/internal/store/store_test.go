@@ -705,6 +705,13 @@ func TestPodSpecIsValidated(t *testing.T) {
 			`{"replicas":1,"volumeMount":"/d","template":{"spec":{"image":"i","volumes":[{"name":"v","mountPath":"/d"}]}}}`,
 			`{"replicas":1,"template":{"spec":{"image":"i","nodeSelector":{"loopkube/node-name":"n"}}}}`,
 		},
+		"jobs": {
+			`{"template":{"spec":{"image":"i"}}}`, // Always (the default) never completes
+			`{"template":{"spec":{"image":"i","restartPolicy":"Always"}}}`,
+			`{"backoffLimit":-1,"template":{"spec":{"image":"i","restartPolicy":"Never"}}}`,
+			`{"template":{"spec":{"image":"i","restartPolicy":"Never","nodeName":"n"}}}`,
+			`{"template":{"spec":{"restartPolicy":"Never"}}}`, // bad pod spec
+		},
 	} {
 		for _, spec := range specs {
 			o := &api.Object{Metadata: api.Meta{Name: "w"}, Spec: json.RawMessage(spec)}
@@ -715,6 +722,12 @@ func TestPodSpecIsValidated(t *testing.T) {
 	}
 	testdb.Must(s.Create(ctx, mustRes("replicasets"), "default", &api.Object{Metadata: api.Meta{Name: "r"}, Spec: json.RawMessage(`{"replicas":2,"selector":{"app":"x"},` + tmpl + `}`)}))
 	testdb.Must(s.Create(ctx, mustRes("statefulsets"), "default", &api.Object{Metadata: api.Meta{Name: "s"}, Spec: json.RawMessage(`{"replicas":2,"volumeMount":"/data",` + tmpl + `}`)}))
+	for i, spec := range []string{
+		`{"template":{"spec":{"image":"i","restartPolicy":"Never"}}}`,
+		`{"backoffLimit":0,"template":{"spec":{"image":"i","restartPolicy":"OnFailure"}}}`,
+	} {
+		testdb.Must(s.Create(ctx, mustRes("jobs"), "default", &api.Object{Metadata: api.Meta{Name: fmt.Sprint("j", i)}, Spec: json.RawMessage(spec)}))
+	}
 	// A stateful set's name ends up in pod and volume names: a DNS label
 	// of at most 50 characters (room for "-<ordinal>" and "data-").
 	ssSpec := json.RawMessage(`{"replicas":1,` + tmpl + `}`)

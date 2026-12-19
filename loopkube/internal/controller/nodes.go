@@ -80,13 +80,13 @@ func (m *Manager) evict(ctx context.Context, node string) error {
 	return nil
 }
 
-// collectGarbage deletes pods whose controlling replica set or stateful
-// set no longer exists (deleting a replica set deletes its pods), and
+// collectGarbage deletes pods whose controlling replica set, stateful
+// set or job no longer exists (deleting a replica set deletes its pods), and
 // endpoints whose service is gone. The owner is read again before: a copy
 // that has not seen a new owner yet must not cost its dependents.
 func (m *Manager) collectGarbage(ctx context.Context) error {
 	exists := map[string]bool{}
-	for _, in := range []*client.Informer{m.rsets, m.ssets, m.svcs} {
+	for _, in := range []*client.Informer{m.rsets, m.ssets, m.svcs, m.jobs} {
 		for _, o := range in.Items() {
 			exists[o.Metadata.UID] = true
 		}
@@ -110,7 +110,7 @@ func (m *Manager) collectGarbage(ctx context.Context) error {
 		if r == nil || exists[r.UID] {
 			continue
 		}
-		res, ok := map[string]api.Resource{"ReplicaSet": rsRes, "StatefulSet": ssRes, "Service": svcRes}[r.Kind]
+		res, ok := map[string]api.Resource{"ReplicaSet": rsRes, "StatefulSet": ssRes, "Service": svcRes, "Job": jobRes}[r.Kind]
 		if !ok {
 			continue
 		}

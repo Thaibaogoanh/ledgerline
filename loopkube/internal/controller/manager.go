@@ -51,7 +51,7 @@ type Config struct {
 type Manager struct {
 	cfg                       Config
 	nodes, pods, rsets, ssets *client.Informer
-	svcs, eps                 *client.Informer
+	svcs, eps, jobs           *client.Informer
 
 	Created, Deleted, Evicted atomic.Int64
 }
@@ -63,6 +63,7 @@ var (
 	ssRes, _    = api.ResourceByPlural("statefulsets")
 	svcRes, _   = api.ResourceByPlural("services")
 	epRes, _    = api.ResourceByPlural("endpoints")
+	jobRes, _   = api.ResourceByPlural("jobs")
 )
 
 func New(cfg Config) *Manager {
@@ -89,6 +90,7 @@ func New(cfg Config) *Manager {
 		ssets: client.NewInformer(cfg.Client, ssRes, ""),
 		svcs:  client.NewInformer(cfg.Client, svcRes, ""),
 		eps:   client.NewInformer(cfg.Client, epRes, ""),
+		jobs:  client.NewInformer(cfg.Client, jobRes, ""),
 	}
 }
 
@@ -119,7 +121,7 @@ func (m *Manager) Run(ctx context.Context) error {
 // pods, the collection that changes most.
 func (m *Manager) sync(ctx context.Context) (bool, error) {
 	anyChanged := false
-	for _, in := range []*client.Informer{m.nodes, m.rsets, m.ssets, m.svcs, m.eps} {
+	for _, in := range []*client.Informer{m.nodes, m.rsets, m.ssets, m.svcs, m.eps, m.jobs} {
 		changed, err := in.Sync(ctx, 0)
 		if err != nil {
 			return false, err
@@ -147,6 +149,7 @@ func (m *Manager) Round(ctx context.Context) error {
 	return errors.Join(
 		m.replicaSets(ctx),
 		m.statefulSets(ctx),
+		m.reconcileJobs(ctx),
 		m.nodeLifecycle(ctx),
 		m.endpoints(ctx),
 		m.collectGarbage(ctx),

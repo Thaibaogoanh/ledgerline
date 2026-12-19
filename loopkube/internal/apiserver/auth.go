@@ -199,12 +199,12 @@ func authorize(id Identity, verb string, res api.Resource, name string) (store.G
 
 // controllerRights: the controllers read what they reconcile, create and
 // delete pods (ReplicaSet, StatefulSet, eviction of a lost node's pods),
-// write the status of what they own: replica sets, stateful sets, and
+// write the status of what they own: replica sets, stateful sets, jobs, and
 // nodes (NotReady when the lease expires), and write endpoints whole. Never secrets, never binding,
 // never a spec they do not own.
 func controllerRights(verb string, res api.Resource, name string, read bool) error {
 	switch res.Plural {
-	case "nodes", "replicasets", "statefulsets":
+	case "nodes", "replicasets", "statefulsets", "jobs":
 		if read || verb == verbUpdateStatus {
 			return nil
 		}

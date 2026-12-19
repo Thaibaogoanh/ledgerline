@@ -463,6 +463,11 @@ func validateSpec(res api.Resource, spec json.RawMessage) error {
 		if rs, err = api.Decode[api.ReplicaSetSpec](spec); err == nil {
 			err = rs.Validate()
 		}
+	case "jobs":
+		var js api.JobSpec
+		if js, err = api.Decode[api.JobSpec](spec); err == nil {
+			err = js.Validate()
+		}
 	case "statefulsets":
 		var ss api.StatefulSetSpec
 		if ss, err = api.Decode[api.StatefulSetSpec](spec); err == nil {

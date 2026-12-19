@@ -140,7 +140,7 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 
 // lookup takes a plural, a kind in any case or a short name.
 func lookup(name string) (api.Resource, error) {
-	short := map[string]string{"po": "pods", "no": "nodes", "rs": "replicasets", "sts": "statefulsets", "svc": "services", "ep": "endpoints"}
+	short := map[string]string{"po": "pods", "no": "nodes", "rs": "replicasets", "sts": "statefulsets", "svc": "services", "ep": "endpoints", "job": "jobs"}
 	n := strings.ToLower(name)
 	if p, ok := short[n]; ok {
 		n = p
@@ -496,6 +496,12 @@ func columns(res api.Resource, o *api.Object) []string {
 		json.Unmarshal(o.Spec, &spec)
 		json.Unmarshal(o.Status, &st)
 		return []string{fmt.Sprintf("%d/%d", st.ReadyReplicas, spec.Replicas)}
+	case "Job":
+		if o == nil {
+			return []string{"STATUS", "ACTIVE", "SUCCEEDED", "FAILED"}
+		}
+		st, _ := api.Decode[api.JobStatus](o.Status)
+		return []string{dash(st.Condition), fmt.Sprint(st.Active), fmt.Sprint(st.Succeeded), fmt.Sprint(st.Failed)}
 	case "Service":
 		if o == nil {
 			return []string{"PORT", "SELECTOR"}

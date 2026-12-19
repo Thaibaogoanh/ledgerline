@@ -68,6 +68,62 @@ type StatefulSetStatus struct {
 	ObservedGeneration int64             `json:"observedGeneration,omitempty"`
 }
 
+// JobSpec: run a pod to completion once. The controller keeps one
+// unfinished pod for the job: one deleted, or evicted from a lost node, is
+// replaced. Like a Kubernetes Job, a pod may therefore run more than once
+// (the first one may have been half way when its node was lost): the
+// work must be safe to repeat.
+type JobSpec struct {
+	// BackoffLimit: how many Failed pods the job tolerates; one more and
+	// it fails. Unset means 6, as in Kubernetes. Only restartPolicy Never
+	// gives Failed pods; OnFailure restarts the container in place.
+	BackoffLimit *int        `json:"backoffLimit,omitempty"`
+	Template     PodTemplate `json:"template"`
+}
+
+// DefaultBackoffLimit is Kubernetes' default for spec.backoffLimit.
+const DefaultBackoffLimit = 6
+
+func (s *JobSpec) Limit() int {
+	if s.BackoffLimit == nil {
+		return DefaultBackoffLimit
+	}
+	return *s.BackoffLimit
+}
+
+const (
+	JobComplete = "Complete"
+	JobFailed   = "Failed"
+)
+
+type JobStatus struct {
+	Active    int `json:"active"`
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"`
+	// Condition is set once, to Complete or Failed, and never changes:
+	// a finished job starts nothing more, whatever happens to its pods.
+	Condition          string `json:"condition,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+}
+
+func (s *JobSpec) Validate() error {
+	if s.BackoffLimit != nil && *s.BackoffLimit < 0 {
+		return fmt.Errorf("backoffLimit cannot be negative")
+	}
+	t := &s.Template
+	if t.Spec.NodeName != "" {
+		return fmt.Errorf("template.spec.nodeName must be empty: the scheduler places the pods")
+	}
+	// A pod that always restarts never completes.
+	if p := t.Spec.Policy(); p != "OnFailure" && p != "Never" {
+		return fmt.Errorf("template.spec.restartPolicy must be OnFailure or Never")
+	}
+	if err := t.Spec.Validate(); err != nil {
+		return fmt.Errorf("template.spec: %v", err)
+	}
+	return nil
+}
+
 // validPath: absolute, no empty, "." or ".." parts, not / and not under
 // /proc or /dev (loopbox refuses the same).
 func validPath(p string) error {

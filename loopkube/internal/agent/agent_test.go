@@ -483,6 +483,9 @@ func TestProbes(t *testing.T) {
 	c.pod("exec-ok", "node-a", `{"readinessProbe":{"exec":["true"],"periodSeconds":1}}`)
 	c.pod("exec-bad", "node-a", `{"readinessProbe":{"exec":["false"],"periodSeconds":1}}`)
 	eventually(t, 5*time.Second, "exec probe ready", func() bool { return c.status("exec-ok").Ready })
+	// exec-bad may not have a status yet: the agent handles pods in turn.
+	eventually(t, 5*time.Second, "exec-bad running", func() bool { return c.status("exec-bad").Phase == api.PodRunning })
+	time.Sleep(1500 * time.Millisecond) // more than one probe period
 	if st := c.status("exec-bad"); st.Ready || st.Phase != api.PodRunning {
 		t.Fatalf("exec-bad: %+v", st)
 	}

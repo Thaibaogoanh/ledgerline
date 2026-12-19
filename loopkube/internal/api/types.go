@@ -61,6 +61,7 @@ var Resources = []Resource{
 	{"services", "Service", true},
 	{"endpoints", "Endpoints", true},
 	{"secrets", "Secret", true},
+	{"jobs", "Job", true},
 }
 
 func ResourceByPlural(plural string) (Resource, bool) {

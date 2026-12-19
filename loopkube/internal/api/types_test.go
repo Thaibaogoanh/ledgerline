@@ -29,7 +29,7 @@ func TestNamesAndKeys(t *testing.T) {
 	if Key("nodes", "", "n1") != "nodes//n1" {
 		t.Error("cluster-scoped key")
 	}
-	for _, p := range []string{"nodes", "pods", "replicasets", "statefulsets", "services", "endpoints", "secrets"} {
+	for _, p := range []string{"nodes", "pods", "replicasets", "statefulsets", "services", "endpoints", "secrets", "jobs"} {
 		r, ok := ResourceByPlural(p)
 		if !ok || r.Namespaced != (p != "nodes") {
 			t.Errorf("resource %s: %+v %v", p, r, ok)

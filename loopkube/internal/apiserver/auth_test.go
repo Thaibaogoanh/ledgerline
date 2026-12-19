@@ -52,12 +52,12 @@ func TestSchedulerRights(t *testing.T) {
 
 func TestControllerRights(t *testing.T) {
 	allowed := map[[2]string]bool{}
-	for _, p := range []string{"nodes", "replicasets", "statefulsets", "pods"} {
+	for _, p := range []string{"nodes", "replicasets", "statefulsets", "jobs", "pods"} {
 		for _, v := range []string{verbGet, verbList, verbWatch} {
 			allowed[[2]string{p, v}] = true
 		}
 	}
-	for _, p := range []string{"nodes", "replicasets", "statefulsets"} {
+	for _, p := range []string{"nodes", "replicasets", "statefulsets", "jobs"} {
 		allowed[[2]string{p, verbUpdateStatus}] = true
 	}
 	allowed[[2]string{"pods", verbCreate}] = true

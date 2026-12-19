@@ -189,15 +189,13 @@ fn bad_sources_are_refused_before_anything_runs() {
     }
     let root = Rootfs::new();
     let host = HostDir::new();
-    let file = host.dir.join("file");
-    fs::write(&file, "").unwrap();
     // Spelled differently, but the host's / all the same.
     let slash = host.dir.join("slash");
     std::os::unix::fs::symlink("/", &slash).unwrap();
     for source in [
         host.dir.join("missing").to_str().unwrap().to_string(),
-        file.to_str().unwrap().to_string(),
         slash.to_str().unwrap().to_string(),
+        "/dev/null".to_string(), // a device, not a regular file
     ] {
         let out = in_box(&root, &["--volume", &format!("{source}:/data")], &["true"]);
         assert!(!out.status.success(), "volume from {source} accepted");
@@ -229,4 +227,85 @@ fn a_volume_survives_delete() {
     assert_eq!(root.lb(&["wait", &name]).status.code(), Some(0));
     assert_ok(&root.lb(&["delete", &name]));
     assert_eq!(fs::read_to_string(host.dir.join("f")).unwrap(), "kept\n");
+}
+
+/// A regular file as HOST: bound over one file (loopkube's /etc/hosts).
+/// The host can rewrite it in place and the container sees the change
+/// (same inode); the container cannot write it when it is :ro.
+#[test]
+fn a_file_volume_binds_one_file() {
+    if !can_run() {
+        return;
+    }
+    let root = Rootfs::new();
+    let host = HostDir::new();
+    let hosts = host.dir.join("hosts");
+    fs::write(&hosts, "10.88.0.1 db\n").unwrap();
+    let vol = format!("{}:/etc/hosts:ro", hosts.to_str().unwrap());
+    let out = in_box(
+        &root,
+        &["--volume", &vol],
+        &["sh", "-c", "cat /etc/hosts; ! echo x > /etc/hosts"],
+    );
+    assert_ok(&out);
+    assert_eq!(stdout(&out), "10.88.0.1 db\n");
+    assert_eq!(fs::read_to_string(&hosts).unwrap(), "10.88.0.1 db\n");
+    // Created as an empty regular file in the rootfs, nothing more.
+    let made = root.dir.join("etc/hosts");
+    assert!(made.is_file() && fs::read(&made).unwrap().is_empty());
+
+    // Rewritten in place while a container runs: seen inside.
+    let rootfs = Rootfs::new();
+    let state = StateRoot::new();
+    let name = unique_name("hosts");
+    state.create(
+        &name,
+        &rootfs,
+        &["--volume", &vol],
+        &[
+            "sh",
+            "-c",
+            "while ! grep -q cache /etc/hosts; do sleep 0.1; done",
+        ],
+    );
+    assert_ok(&state.lb(&["start", &name]));
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&hosts)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"10.88.0.1 db cache\n"))
+        .unwrap();
+    assert_eq!(state.lb(&["wait", &name]).status.code(), Some(0));
+    assert_ok(&state.lb(&["delete", &name]));
+}
+
+/// A file volume needs a file to land on: a directory there is refused,
+/// and so is a symlink, even to a file inside the image.
+#[test]
+fn a_file_volume_lands_only_on_a_file() {
+    if !can_run() {
+        return;
+    }
+    let root = Rootfs::new();
+    let host = HostDir::new();
+    let file = host.dir.join("f");
+    fs::write(&file, "x").unwrap();
+    fs::create_dir_all(root.dir.join("etc/dir")).unwrap();
+    fs::write(root.dir.join("etc/real"), "").unwrap();
+    std::os::unix::fs::symlink("/etc/real", root.dir.join("etc/link")).unwrap();
+    for (target, why) in [
+        ("/etc/dir", "not a regular file"),
+        ("/etc/link", "symlink"),
+        ("/etc/real/x", "not a directory"),
+    ] {
+        let out = in_box(
+            &root,
+            &["--volume", &format!("{}:{target}", file.to_str().unwrap())],
+            &["true"],
+        );
+        assert!(!out.status.success(), "file volume at {target}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(why), "{target}: {err}");
+    }
+    assert_eq!(fs::read_to_string(root.dir.join("etc/real")).unwrap(), "");
 }

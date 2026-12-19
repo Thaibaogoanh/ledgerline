@@ -37,7 +37,8 @@ options:
   --cwd DIR           working directory inside the container (default: /)
   --name NAME         container name, also its cgroup (default: box-<pid>)
   --volume HOST:DIR[:ro]  bind the host directory HOST at DIR (nosuid,
-                      nodev; read-only with :ro); repeatable
+                      nodev; read-only with :ro); HOST may also be a regular
+                      file, bound over the file DIR; repeatable
   --memory SIZE       memory limit, e.g. 64m or 1g; no swap. Going over it
                       kills the whole container (OOM)
   --cpus N            CPU limit in cores, e.g. 0.5 or 2 (at least 0.01)
@@ -235,11 +236,13 @@ pub struct RunSpec {
     pub argv: Vec<String>,
 }
 
-/// A host directory bind-mounted into the container. The mount is always
-/// nosuid and nodev: a volume never brings setuid programs or devices in.
+/// A host directory (or one regular file) bind-mounted into the container.
+/// The mount is always nosuid and nodev: a volume never brings setuid
+/// programs or devices in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// Absolute; checked to be a directory when the container is prepared.
+    /// Absolute; checked to be a directory or a regular file when the
+    /// container is prepared.
     pub host: PathBuf,
     /// Absolute, normal components only, not / and not under /proc or /dev.
     pub target: String,

@@ -247,17 +247,20 @@ pub fn prepare(spec: &RunSpec, scratch: &Path) -> io::Result<Prepared> {
     })
 }
 
-/// A volume's host side: an existing directory, never the host's /.
+/// A volume's host side: an existing directory other than the host's /,
+/// or a regular file (loopkube's /etc/hosts). Never a device, socket or
+/// FIFO: those would bring host objects in under another name.
 fn check_volume_source(path: &Path) -> io::Result<PathBuf> {
     let what = format!("volume source {}", path.display());
-    let dir = fs::canonicalize(path).map_err(|e| annotate(e, &what))?;
-    if !dir.is_dir() || dir == Path::new("/") {
+    let source = fs::canonicalize(path).map_err(|e| annotate(e, &what))?;
+    let meta = fs::metadata(&source).map_err(|e| annotate(e, &what))?;
+    if !(meta.is_dir() || meta.is_file()) || source == Path::new("/") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{what} must be a directory other than /"),
+            format!("{what} must be a directory other than / or a regular file"),
         ));
     }
-    Ok(dir)
+    Ok(source)
 }
 
 /// Resolves a plain rootfs directory.
@@ -523,6 +526,9 @@ fn setup(spec: &RunSpec, rootfs: &Path, overlay: Option<&Overlay>) -> io::Result
 /// the host's tree (runc's CVE-2021-30465 is this class of bug). Nothing
 /// in the container runs yet, so no component can be swapped between the
 /// check and the mount.
+///
+/// A file volume is bound over a regular file: the last component must be
+/// one, or is created empty. Every component before it is a directory.
 fn mount_volume(rootfs: &Path, volume: &crate::cli::Volume) -> io::Result<()> {
     let symlink = || {
         io::Error::new(
@@ -530,18 +536,29 @@ fn mount_volume(rootfs: &Path, volume: &crate::cli::Volume) -> io::Result<()> {
             "the path is, or passes through, a symlink",
         )
     };
+    let not = |target: &Path, what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a {what}", target.display()),
+        )
+    };
+    let file = fs::metadata(&volume.host)?.is_file();
+    let components: Vec<&str> = volume.target.split('/').filter(|c| !c.is_empty()).collect();
     let mut target = rootfs.to_path_buf();
-    for component in volume.target.split('/').filter(|c| !c.is_empty()) {
+    for (i, component) in components.iter().enumerate() {
         target.push(component);
+        let last_file = file && i + 1 == components.len();
         match fs::symlink_metadata(&target) {
             Ok(m) if m.file_type().is_symlink() => return Err(symlink()),
-            Ok(m) if !m.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is not a directory", target.display()),
-                ))
-            }
+            Ok(m) if last_file && !m.is_file() => return Err(not(&target, "regular file")),
+            Ok(m) if !last_file && !m.is_dir() => return Err(not(&target, "directory")),
             Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && last_file => {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&target)?,
             Err(e) => return Err(e),
         }

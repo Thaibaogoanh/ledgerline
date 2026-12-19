@@ -49,10 +49,11 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 39. [loopbox 07 — exec: pidfd chống pid bị dùng lại, cgroup trước namespace, đúng giới hạn của COMMAND qua exec.conf](loopbox/07-exec.md)
 40. [loopkube 03 — Scheduler: lọc, chấm điểm, bind có điều kiện trong giao dịch, hai scheduler không làm node quá tải](loopkube/03-scheduler.md)
 41. [loopbox 08 — Volume: thư mục của host trong container, đi từng thành phần để symlink trong image không đổi được chỗ mount](loopbox/08-volumes.md)
-42. [loopkube 04 — Controller: ReplicaSet, StatefulSet ghim node theo volume, node lifecycle, vì sao pod có dữ liệu không bị dời đi](loopkube/04-controllers.md)
+42. [loopkube 04 — Controller: ReplicaSet, StatefulSet ghim node theo volume, Job, node lifecycle, vì sao pod có dữ liệu không bị dời đi](loopkube/04-controllers.md)
 43. [loopkube 05 — Service và Secret: endpoints theo readiness, proxy trên node, `/etc/hosts` ghi tại chỗ, secret chỉ trên tmpfs và chỉ node có pod dùng mới đọc được](loopkube/05-services-secrets.md)
 44. [loopkube 06 — Bảo mật control plane: CA riêng của cụm, TLS 1.3, handshake và token nằm ở đâu, token 256 bit chỉ lưu hash, client không gửi token qua HTTP ra mạng, `loopctl`](loopkube/06-control-plane-security.md)
 45. [ops 01 — Ledgerline chạy trên loopkube: image từ `scratch`, JRE jlink, sidecar TLS trong một container, manifest theo bước, secret không qua argv hay env](ops/01-ledgerline-on-loopkube.md)
+46. [ops 02 — Chaos trên loopkube: sáu loại sự cố (pod, tiến trình, OOM, agent, node, control plane) trong lúc settle, không bao giờ hai writer, và Job sinh ra từ lỗ hổng chaos tìm thấy](ops/02-chaos-on-loopkube.md)
 
 ## Theo thành phần
 

@@ -1,15 +1,16 @@
-# loopkube 04: Controller — ReplicaSet, StatefulSet, node lifecycle, và vì sao pod có dữ liệu không được dời đi
+# loopkube 04: Controller — ReplicaSet, StatefulSet, Job, node lifecycle, và vì sao pod có dữ liệu không được dời đi
 
 [Mục lục tài liệu](../README.md) · [loopkube 03](03-scheduler.md) · [loopbox 08 (volume)](../loopbox/08-volumes.md) · [Kế hoạch giai đoạn 6](../ops/00-plan-loopbox-loopkube.md)
 
 Code:
 - kiểu dữ liệu và kiểm tra: [workload.go](../../loopkube/internal/api/workload.go) (`ReplicaSetSpec`, `StatefulSetSpec`, `PodVolume`, `NodeNameKey`);
-- controller manager: [manager.go](../../loopkube/internal/controller/manager.go), [replicaset.go](../../loopkube/internal/controller/replicaset.go), [statefulset.go](../../loopkube/internal/controller/statefulset.go), [nodes.go](../../loopkube/internal/controller/nodes.go), binary [cmd/loopkube-controller-manager](../../loopkube/cmd/loopkube-controller-manager/main.go);
+- controller manager: [manager.go](../../loopkube/internal/controller/manager.go), [replicaset.go](../../loopkube/internal/controller/replicaset.go), [job.go](../../loopkube/internal/controller/job.go), [statefulset.go](../../loopkube/internal/controller/statefulset.go), [nodes.go](../../loopkube/internal/controller/nodes.go), binary [cmd/loopkube-controller-manager](../../loopkube/cmd/loopkube-controller-manager/main.go);
 - volume trên node: `volumes` và `holdVolumes` trong [agent.go](../../loopkube/internal/agent/agent.go), `--volume` trong [runtime.go](../../loopkube/internal/agent/runtime.go);
 - ghim node theo tên: [fit.go](../../loopkube/internal/api/fit.go);
 - danh tính `controller`: `controllerRights` trong [auth.go](../../loopkube/internal/apiserver/auth.go).
 
 Test:
+- [job_test.go](../../loopkube/internal/controller/job_test.go): Job (§10);
 - [controller_test.go](../../loopkube/internal/controller/controller_test.go): loopdb thật, API server thật, test tự đóng vai agent và scheduler để điều khiển chính xác lúc nào node im lặng, lúc nào pod Ready;
 - `TestPodVolumes`, `TestVolumesWaitForOrphansToGo` trong [agent_test.go](../../loopkube/internal/agent/agent_test.go);
 - `TestBindChecksTheNode`, `TestPodSpecIsValidated` trong [store_test.go](../../loopkube/internal/store/store_test.go);
@@ -115,7 +116,7 @@ Có một khe hở cần chặn. Agent có thể chưa xóa được container c
 | Tài nguyên | Được làm |
 |---|---|
 | nodes | đọc, ghi status |
-| replicasets, statefulsets | đọc, ghi status (không sửa spec: đó là mong muốn của người dùng) |
+| replicasets, statefulsets, jobs | đọc, ghi status (không sửa spec: đó là mong muốn của người dùng) |
 | pods | đọc, tạo, xóa (không sửa, không bind, không ghi status: đó là việc của scheduler và agent) |
 | secrets và mọi thứ khác | không |
 
@@ -180,6 +181,7 @@ Kết quả là **45/48**. Ba mutant còn lại tương đương về hành vi:
 | volume | thư mục trên node, tạo khi pod chạy, ghim pod theo tên node | PVC/PV, StorageClass, local PV ghim bằng node affinity, hoặc volume mạng gắn sang node khác được |
 | StatefulSet | tạo/xóa theo thứ tự, một pod mỗi lần | như vậy (`OrderedReady`), thêm `Parallel`, rolling update, `partition` |
 | pod của node mất liên lạc | pod thường bị xóa sau `evict-after`; pod StatefulSet ở lại | taint `node.kubernetes.io/unreachable` + toleration 300 s; pod StatefulSet ở lại (cần force delete) |
+| Job | một pod chưa xong mỗi job, `backoffLimit`, `Complete`/`Failed` | thêm `completions`, `parallelism`, `activeDeadlineSeconds`, `ttlSecondsAfterFinished`, pod failure policy |
 | garbage collection | xóa ngay khi owner mất (foreground đơn giản) | background/foreground/orphan, finalizer |
 | xóa an toàn | luôn kèm `resourceVersion`, đọc lại trước khi xóa vì owner/node | precondition uid/resourceVersion tùy controller |
 
@@ -191,3 +193,22 @@ Kubernetes tách node lifecycle thành taint và toleration để mỗi pod tự
 - Volume không có quota, không tự dọn khi giảm StatefulSet, không chuyển được sang node khác. Node chết thật thì dữ liệu chờ admin.
 - Chỉ một controller manager được chạy: chưa có leader election. Hai bản cùng chạy không làm hỏng dữ liệu, vì mọi lần xóa kèm `resourceVersion` và mọi lần tạo trùng tên bị `409`. Nhưng ReplicaSet có thể tạm vượt số lượng (hai bản cùng tạo tên ngẫu nhiên khác nhau), rồi vòng sau xóa bớt.
 - Thời gian so giữa hai đồng hồ: lệch đồng hồ lớn hơn `lease-grace` làm node bị coi là mất.
+
+## 10. Job (thêm ở C2)
+
+**Vì sao có.** Lần chạy chaos đầu tiên của C2 ([ops 02](../ops/02-chaos-on-loopkube.md)) có sự cố "node mất hẳn". Node ở `NotReady` quá `evict-after`, nên node lifecycle xóa mọi pod không thuộc StatefulSet trên node. Pod `ledger-publish` khi đó là một pod trần, không có owner, và không gì tạo lại nó. Việc publish dừng ở giữa, và báo cáo cuối không bao giờ đủ số. Kubernetes có đúng hành vi này, nên ở đó việc chạy một lần được đặt trong `Job`, không đặt trong pod trần.
+
+**Luật** (`reconcileJobs` trong [job.go](../../loopkube/internal/controller/job.go)):
+
+| Trạng thái pod của job | Hành động |
+|---|---|
+| có pod `Succeeded` | job `Complete`; pod chưa xong khác (nếu có) bị xóa |
+| số pod `Failed` > `backoffLimit` (mặc định 6, như Kubernetes) | job `Failed`; pod chưa xong khác bị xóa |
+| không có pod chưa xong | tạo một pod `<job>-<5 ký tự>` từ template |
+| job đã `Complete`/`Failed` | không làm gì nữa, kể cả khi pod của nó bị xóa |
+
+- Template phải có `restartPolicy` `OnFailure` hoặc `Never`, vì pod `Always` không bao giờ xong. Với `OnFailure`, agent khởi động lại container tại chỗ, nên pod không bao giờ `Failed` và `backoffLimit` không bị tính. Với `Never`, mỗi lần thất bại là một pod `Failed` mới.
+- Pod đã xong được giữ lại: log của nó là kết quả, và số pod `Failed` là bộ đếm của `backoffLimit`. Xóa job thì garbage collection xóa pod của nó.
+- **Một pod có thể chạy hai lần.** Pod bị dời khỏi node mất liên lạc có thể vẫn đang chạy ở đó, và job đã tạo pod thay. Kubernetes nói rõ điều này trong tài liệu Job: công việc phải chạy lại được. Ở Ledgerline, `publish` gửi cùng ID execution theo seed, và cổng idempotency của sổ cái chặn bản trùng.
+
+Test: `TestJobReplacesALostPodThenCompletesOnce`, `TestJobFailsPastItsBackoffLimit`, `TestBackoffLimitZeroFailsAtTheFirstFailure`, `TestACompleteJobStopsItsOtherPods`, `TestAJobPodEvictedFromALostNodeIsReplaced` (đúng tình huống chaos tìm ra), `TestDeletingAJobDeletesItsPods`. API server từ chối job có `restartPolicy: Always`, `backoffLimit` âm hoặc `nodeName` trong template (`TestPodSpecIsValidated`). Mutation 15/15.

@@ -36,6 +36,8 @@ sudo env LOOPBOX=... LOOPDB_SERVER=... LOOPDB_PASSWD=... LOOPDB_TLS=... LOOPMQ_B
 
 ## 2. Bố cục
 
+Bố cục dưới đây là sau C2: bốn bước chạy một lần là `Job` (lúc C1 chúng là pod trần, và chaos ở [ops 02 §4](02-chaos-on-loopkube.md) cho thấy vì sao không được như vậy), publisher gửi 3000 execution với 100 execution/s. Bằng chứng ở §7 là lần chạy của C1, với 2000 execution gửi một mạch.
+
 ```
 control plane (tiến trình thường trên máy)
   loopdb riêng 127.0.0.1:16432 ← loopkube-apiserver (TLS 1.3, 127.0.0.1:6443)
@@ -45,11 +47,11 @@ node-1: loopkube-agent --net bridge --cpus 4 --memory 6g, proxy Service trên 10
 namespace ledgerline
   StatefulSet loopdb  (1)  loopdb-tls :5432 ──loopback──▶ loopdb-server 127.0.0.1:5433, /data
   StatefulSet loopmq  (1)  loopmq-broker :9092, /data
-  Pod ledger-migrate       migrate --grant-worker ledger_worker   (as ledger_owner)
-  Pod ledger-fund          fund --accounts 1-20                    (as ledger_owner)
+  Job ledger-migrate       migrate --grant-worker ledger_worker   (as ledger_owner)
+  Job ledger-fund          fund --accounts 1-20                    (as ledger_owner)
   ReplicaSet ledger-worker (2)  settle --bus loopmq://loopmq:9092  (as ledger_worker)
-  Pod ledger-publish       publish --trades 2000 --seed 42         (không cần DB)
-  Pod ledger-report        report --accounts 1-20 --expect 2000
+  Job ledger-publish       publish --trades 3000 --rate 100 --seed 42  (không cần DB)
+  Job ledger-report        report --accounts 1-20 --expect 3000
 ```
 
 Các bước đi theo thứ tự, bước sau chỉ bắt đầu khi bước trước đạt trạng thái cần (`Ready` hoặc `Succeeded`). Kubernetes cũng không có thứ tự giữa các manifest: thứ tự là việc của người vận hành hoặc công cụ (Helm hook, Argo CD sync wave). Ở đây `demo.sh` đóng vai đó.
@@ -176,7 +178,7 @@ checked 180 processes: ok
 - **Container chạy với uid 0, và đó là root của host.** loopbox chưa có user namespace ([loopbox 03](../loopbox/03-privileges-seccomp.md) §giới hạn). Capability đã bỏ hết, có `no_new_privs`, seccomp và rootfs chỉ đọc, nên khả năng thoát ra thấp. Nhưng nếu thoát được thì đó là root. loopbox có `--user`, còn pod spec của loopkube chưa có trường tương đương `runAsUser`. Hướng nâng cấp: thêm trường đó, chown `/data` theo uid của pod.
 - **loopmq chưa có TLS.** Lưu lượng giữa worker và loopmq là chữ rõ trên bridge của node. Hướng nâng cấp: đặt loopdb-tls (đã là proxy TLS tổng quát) trước loopmq theo cùng kiểu.
 - **Một node.** Service proxy của B5 chỉ chọn endpoint cùng node. Hai node cần route giữa các subnet pod.
-- **Thứ tự các bước nằm trong script**, không trong manifest. loopkube chưa có Job, init container hay hook.
+- **Thứ tự các bước nằm trong script**, không trong manifest. loopkube có Job (từ C2) nhưng chưa có init container hay hook.
 - **Không có gateway** (§8), nên chaos ở C2 sẽ gây sự cố trong lúc `ledger-publish` gửi và worker settle.
 
 ## 10. So với Kubernetes
@@ -187,9 +189,9 @@ checked 180 processes: ok
 | Sidecar TLS | Một container, proxy giám sát con | Pod hai container (hoặc native sidecar, `restartPolicy: Always` trong init container, từ 1.28) |
 | Secret vào app | Chỉ volume, `PGPASSWORD_FILE` | Thường là `secretKeyRef` vào env |
 | Thứ tự triển khai | Script chờ `Ready`/`Succeeded` | Helm hook, Argo CD sync wave, init container |
-| One-shot pod | Pod `restartPolicy: OnFailure`, xóa tay | `Job` (có `backoffLimit`, `ttlSecondsAfterFinished`) |
+| Việc chạy một lần | `Job` (từ C2: `backoffLimit`, `Complete`/`Failed`) | `Job` (thêm `completions`, `parallelism`, `ttlSecondsAfterFinished`) |
 | Kiểm cuối | `report --expect N` trong pod, thử lại tới 30 lần | Thường là smoke test ngoài cụm |
 
 ## 11. Bước tiếp theo
 
-C2: chaos trên chính cụm này: xóa pod, `kill -9` trong container, hạ `memory.max`, giết agent, giết control plane. Mọi sự cố đều diễn ra trong lúc publish và settle, và kết thúc vẫn phải là `TRADE=2000`, `invariants: OK`.
+C2 đã làm: [ops 02](02-chaos-on-loopkube.md), chaos trên chính cụm này.

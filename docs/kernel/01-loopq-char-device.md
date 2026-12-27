@@ -222,6 +222,8 @@ Cộng thêm trong [init.sh](../../kernel/loopq/test/init.sh): tham số sai b�
 
 Lần chạy đầu là 27/28. Mutant sống sót là `__GFP_ACCOUNT`. Lần chạy đó còn làm lộ hai chỗ khiến bộ test chậm khi có lỗi thật: kmemleak in hàng chục nghìn object qua cổng serial (mất vài phút, giờ chỉ đếm và in 40 dòng đầu), và khi `loopq_test` treo, các tiến trình con vẫn giữ file mở nên những bước sau chờ tới timeout 15 phút của QEMU (giờ tắt máy ảo ngay khi test hỏng).
 
+Lần đầu lên CI, job đỏ dù mọi test qua. Kernel in lúc boot `RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable...`: đó là CPU của máy chạy CI, không phải lỗi của module. Nhưng chữ `WARNING:` khớp mẫu tìm lỗi. Máy ở nhà dùng CPU khác nên không thấy. `init.sh` giờ xóa log kernel (`dmesg -c`) trước khi nạp module, nên chỉ phán xét những gì xảy ra sau đó. Không thu hẹp mẫu thành `WARNING: CPU:` (dạng của `WARN()`), vì lockdep cũng báo bằng `WARNING: possible recursive locking detected`.
+
 ## 11. So với các thứ có sẵn trong Linux
 
 | | loopq | pipe | POSIX message queue (`mq_open`) |

@@ -5,6 +5,9 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t debugfs debugfs /sys/kernel/debug
+# Boot messages are not ours to judge: on some CPUs the kernel logs
+# "RETBleed: WARNING: ..." at boot. Start the checked log empty.
+dmesg -c > /dev/null
 
 fail=0
 step() { echo "== $*"; }

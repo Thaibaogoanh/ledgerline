@@ -22,6 +22,7 @@
 
 use super::ast::Statement;
 use super::authz::{self, Identity};
+use super::catalog;
 use super::exec;
 use super::parser::parse_sql;
 use super::plan::{plan, ColumnInfo, Plan, PlanKind};
@@ -83,6 +84,7 @@ fn is_write(stmt: &Statement) -> bool {
             | Statement::CreateIndex { .. }
             | Statement::DropTable { .. }
             | Statement::Grant { .. }
+            | Statement::Analyze { .. }
     )
 }
 
@@ -176,6 +178,7 @@ impl Session {
             | Statement::Rollback
             | Statement::Set { .. }
             | Statement::Grant { .. }
+            | Statement::Analyze { .. }
             | Statement::Empty => Ok(Description::default()),
             _ => {
                 let id = &self.identity;
@@ -393,6 +396,23 @@ fn run_write_stmt<T: PageWrite>(
         authz::check(tx, id, stmt)?;
         on_columns(&[])?;
         return authz::execute_grant(tx, id, stmt).map(Outcome::Command);
+    }
+    if let Statement::Analyze { table } = stmt {
+        authz::check(tx, id, stmt)?;
+        on_columns(&[])?;
+        let tables = match table {
+            Some(t) => vec![catalog::require_table(tx, t)?],
+            // PostgreSQL skips, with a warning, what the user may not
+            // analyze; loopdb skips silently (no NOTICE messages yet).
+            None => catalog::list_tables(tx)?
+                .into_iter()
+                .filter(|t| id.superuser || t.owner == id.name)
+                .collect(),
+        };
+        for t in &tables {
+            exec::analyze(tx, t)?;
+        }
+        return Ok(Outcome::Command("ANALYZE".into()));
     }
     let p = checked_plan(tx, id, stmt)?;
     on_columns(&p.columns)?;

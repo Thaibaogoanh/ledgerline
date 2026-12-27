@@ -63,6 +63,11 @@ pub enum Statement {
         target: GrantTarget,
         users: Vec<String>,
     },
+    /// `ANALYZE [table]`: collect planner statistics (see `stats`). Without
+    /// a table: every table the user owns.
+    Analyze {
+        table: Option<String>,
+    },
     /// An empty statement (`""` or `";"`); PostgreSQL answers with
     /// EmptyQueryResponse. JDBC's `isValid()` sends one.
     Empty,

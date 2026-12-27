@@ -333,7 +333,24 @@ impl Parser {
             return self.grant();
         }
         if self.eat_kw("explain") {
+            if self.is_kw("analyze") || self.is_kw("analyse") {
+                // Would run the query and show the real row counts next to
+                // the estimates; not built yet.
+                return Err(crate::error::Error::sql(
+                    "0A000",
+                    "EXPLAIN ANALYZE is not supported yet",
+                ));
+            }
             return Ok(Statement::Explain(Box::new(self.statement()?)));
+        }
+        // Both spellings, as in PostgreSQL.
+        if self.eat_kw("analyze") || self.eat_kw("analyse") {
+            let table = if matches!(self.peek(), Token::Eof | Token::Sym(";")) {
+                None
+            } else {
+                Some(self.ident()?)
+            };
+            return Ok(Statement::Analyze { table });
         }
         if self.eat_kw("begin") || (self.eat_kw("start") && self.eat_kw("transaction")) {
             self.eat_kw("transaction");

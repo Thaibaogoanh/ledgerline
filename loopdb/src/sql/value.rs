@@ -327,6 +327,10 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.take(n)?.to_vec())
             .map_err(|_| Error::Corrupt("invalid UTF-8 in catalog".into()))
     }
+    /// Every byte was read.
+    pub fn at_end(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
 }
 
 pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) {

@@ -225,7 +225,7 @@ Nếu đẩy `e.account_id IS NULL` vào phía trong, ta sẽ tìm entry có `ac
 
 ### 5.4 EXPLAIN
 
-Output thật của loopdb:
+Output thật của loopdb lúc viết bài này. Từ [loopdb 16](16-statistics.md), mỗi node có thêm số dòng ước lượng `(rows=N)`, lấy từ thống kê của `ANALYZE`:
 
 ```
 EXPLAIN SELECT a.owner, sum(e.amount) AS bal FROM accounts a JOIN entries e ON e.account_id = a.id

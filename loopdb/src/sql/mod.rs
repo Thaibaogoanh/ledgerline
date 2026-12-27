@@ -10,6 +10,7 @@
 //! | `exec`    | expression evaluation, scans, joins, aggregates, DML |
 //! | `explain` | plan → text |
 //! | `session` | transaction state machine (what a connection sees) |
+//! | `stats`   | ANALYZE statistics and row-count estimates |
 //! | `value`   | values, row encoding, memcomparable key encoding |
 
 pub mod ast;
@@ -21,6 +22,7 @@ pub mod lexer;
 pub mod parser;
 pub mod plan;
 pub mod session;
+pub mod stats;
 pub mod value;
 
 pub use authz::Identity;

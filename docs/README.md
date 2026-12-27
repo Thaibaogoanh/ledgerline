@@ -54,12 +54,13 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 44. [loopkube 06 — Bảo mật control plane: CA riêng của cụm, TLS 1.3, handshake và token nằm ở đâu, token 256 bit chỉ lưu hash, client không gửi token qua HTTP ra mạng, `loopctl`](loopkube/06-control-plane-security.md)
 45. [ops 01 — Ledgerline chạy trên loopkube: image từ `scratch`, JRE jlink, sidecar TLS trong một container, manifest theo bước, secret không qua argv hay env](ops/01-ledgerline-on-loopkube.md)
 46. [ops 02 — Chaos trên loopkube: sáu loại sự cố (pod, tiến trình, OOM, agent, node, control plane) trong lúc settle, không bao giờ hai writer, và Job sinh ra từ lỗ hổng chaos tìm thấy](ops/02-chaos-on-loopkube.md)
+47. [loopdb 16 — Thống kê cho planner: ANALYZE, reservoir sampling, ước lượng số giá trị khác nhau, MCV + histogram, số dòng trên từng node của EXPLAIN, q-error đo được](loopdb/16-statistics.md)
 
 ## Theo thành phần
 
 | Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
 |---|---|---|---|
-| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được) |
+| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được); `ANALYZE` và số dòng ước lượng trong `EXPLAIN` |
 | loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Event loop (epoll/WSAPoll), group commit, watermark bền, long-poll; cùng bậc Redpanda trên tải bền đơn giản |
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |

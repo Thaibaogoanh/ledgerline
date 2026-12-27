@@ -7,6 +7,7 @@
 //! | `"i" 0x00 <index>` | owning table name |
 //! | `"p" 0x00 <len u16><table><user>` | privileges of `user` on `table` (one byte, see `authz`) |
 //! | `"d" 0x00 <user>`  | privileges of `user` on the database |
+//! | `"s" 0x00 <len u16><table><chunk u16>` | `ANALYZE` statistics of `table`, in chunks (see `stats`) |
 //!
 //! Privilege keys carry the table name's length instead of a separator, so no
 //! table or user name, whatever it contains, can make two keys collide.
@@ -15,6 +16,7 @@
 //! transactional for free: a `CREATE TABLE` inside a rolled-back
 //! transaction never existed, and readers see the schema of their snapshot.
 
+use super::stats::TableStats;
 use super::value::{put_str, DataType, Reader};
 use crate::btree::BTree;
 use crate::db::CATALOG_ROOT;
@@ -203,7 +205,66 @@ pub fn drop_table(tx: &mut impl PageWrite, def: &TableDef) -> Result<()> {
     for k in keys {
         catalog().delete(tx, &k)?;
     }
+    // Statistics too: a new table of the same name must not be planned
+    // with the old one's row counts.
+    delete_stats(tx, &def.name)?;
     catalog().delete(tx, &table_key(&def.name))?;
+    Ok(())
+}
+
+/// Statistics are larger than one B+tree cell (`MAX_CELL`, about 2 KiB:
+/// 100 MCVs and 101 histogram bounds per column), so they are stored in
+/// chunks: `"s" 0x00 <len u16><table> <chunk u16, big-endian>`. Big-endian
+/// so the chunks sort in order; the length prefix so table `a` never sees
+/// the chunks of table `ab`.
+const STATS_CHUNK: usize = 1024;
+
+fn stats_prefix(table: &str) -> Vec<u8> {
+    let mut k = b"s\0".to_vec();
+    k.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    k.extend_from_slice(table.as_bytes());
+    k
+}
+
+fn stats_chunks(tx: &impl PageRead, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::ops::Bound;
+    let prefix = stats_prefix(table);
+    let mut end = prefix.clone();
+    end.extend_from_slice(&[0xFF, 0xFF, 0xFF]); // past any 2-byte chunk number
+    let mut out = Vec::new();
+    for item in catalog().range(tx, Bound::Included(&prefix[..]), Bound::Excluded(&end[..]))? {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+/// The statistics of `def`, if it was analyzed (and its columns have not
+/// changed shape since).
+pub fn get_stats(tx: &impl PageRead, def: &TableDef) -> Result<Option<TableStats>> {
+    let chunks = stats_chunks(tx, &def.name)?;
+    if chunks.is_empty() {
+        return Ok(None);
+    }
+    let bytes: Vec<u8> = chunks.into_iter().flat_map(|(_, v)| v).collect();
+    TableStats::decode(&bytes, &def.types())
+}
+
+pub fn put_stats(tx: &mut impl PageWrite, table: &str, stats: &TableStats) -> Result<()> {
+    delete_stats(tx, table)?; // the new statistics may have fewer chunks
+    let bytes = stats.encode();
+    for (i, chunk) in bytes.chunks(STATS_CHUNK).enumerate() {
+        let n = u16::try_from(i).map_err(|_| Error::sql("54000", "statistics too large"))?;
+        let mut k = stats_prefix(table);
+        k.extend_from_slice(&n.to_be_bytes());
+        catalog().insert(tx, &k, chunk)?;
+    }
+    Ok(())
+}
+
+fn delete_stats(tx: &mut impl PageWrite, table: &str) -> Result<()> {
+    for (k, _) in stats_chunks(tx, table)? {
+        catalog().delete(tx, &k)?;
+    }
     Ok(())
 }
 

@@ -169,6 +169,11 @@ pub fn check<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<()>
         Statement::CreateIndex { table, .. } | Statement::DropTable { name: table, .. } => {
             need_owner(tx, id, table)
         }
+        // Statistics hold values of the table (the MCVs, the histogram
+        // bounds), so only the owner collects them, as in PostgreSQL. A bare
+        // ANALYZE is allowed: it skips the tables the user does not own.
+        Statement::Analyze { table: Some(t) } => need_owner(tx, id, t),
+        Statement::Analyze { table: None } => Ok(()),
         Statement::Grant { target, .. } => match target {
             GrantTarget::Database => Err(Error::sql(
                 "42501",

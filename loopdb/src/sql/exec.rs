@@ -16,6 +16,7 @@ use std::ops::Bound;
 use super::ast::{BinOp, JoinKind};
 use super::catalog::{self, IndexDef, TableDef};
 use super::plan::*;
+use super::stats::Collector;
 use super::value::{
     decode_row, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
 };
@@ -953,6 +954,20 @@ pub fn create_index<T: PageWrite>(
     t.indexes.push(ix);
     catalog::put_table(tx, &t)?;
     catalog::register_index(tx, name, table)
+}
+
+/// `ANALYZE t`: one full scan into a `stats::Collector`, which keeps exact
+/// counts and a bounded sample (memory stays O(SAMPLE_ROWS), whatever the
+/// table size). Seeded by the table's root page: the same rows give the
+/// same statistics on every run.
+pub fn analyze<T: PageWrite>(tx: &mut T, t: &TableDef) -> Result<()> {
+    let mut c = Collector::new(t.columns.len(), t.root as u64);
+    let b = bounds(t, &Access::FullScan, &[], &[])?;
+    iterate(tx, t, &Access::FullScan, &b, &mut |_, row| {
+        c.add(row);
+        Ok(true)
+    })?;
+    catalog::put_stats(tx, &t.name, &c.finish())
 }
 
 pub fn drop_table<T: PageWrite>(tx: &mut T, name: &str, if_exists: bool) -> Result<()> {

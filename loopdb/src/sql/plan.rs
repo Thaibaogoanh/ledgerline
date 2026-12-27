@@ -883,8 +883,21 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
         }),
         Statement::Explain(inner) => {
             let p = plan(tx, inner)?;
+            // Statistics of every table the plan reads, for the estimates.
+            let tables: Vec<&TableDef> = match &p.kind {
+                PlanKind::Select(s) => s.sources.iter().map(|s| &s.table).collect(),
+                PlanKind::Update(u) => vec![&u.table],
+                PlanKind::Delete(d) => vec![&d.table],
+                _ => Vec::new(),
+            };
+            let mut stats = super::explain::Stats::new();
+            for t in tables {
+                if let Some(s) = catalog::get_stats(tx, t)? {
+                    stats.insert(t.name.clone(), s);
+                }
+            }
             Ok(Plan {
-                kind: PlanKind::Explain(super::explain::render(&p)),
+                kind: PlanKind::Explain(super::explain::render(&p, &stats)),
                 columns: vec![ColumnInfo {
                     name: "QUERY PLAN".into(),
                     ty: Some(DataType::Text),
@@ -899,6 +912,9 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
         | Statement::Show { .. }
         | Statement::Empty => Err(Error::sql("XX000", "session statement reached the planner")),
         Statement::Grant { .. } => Err(Error::sql("0A000", "EXPLAIN is not supported for GRANT")),
+        Statement::Analyze { .. } => {
+            Err(Error::sql("0A000", "EXPLAIN is not supported for ANALYZE"))
+        }
     }
 }
 

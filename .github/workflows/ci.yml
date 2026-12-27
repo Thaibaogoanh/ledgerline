@@ -9,6 +9,36 @@ permissions:
   contents: read
 
 jobs:
+  kernel:
+    # loopq, a kernel module. Built against a debug kernel (KASAN, lockdep,
+    # kmemleak) and loaded only inside a QEMU guest, never into the runner's
+    # own kernel.
+    name: kernel / loopq in QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev qemu-system-x86 cpio busybox-static
+      - name: Let QEMU use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Cache the built kernel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/kernel
+          key: kernel-6.12-${{ hashFiles('kernel/loopq/test/build-kernel.sh') }}
+      - name: Debug kernel (download checked against kernel.org's SHA-256 list)
+        run: bash kernel/loopq/test/build-kernel.sh ~/kernel
+      - name: Kernel coding style (checkpatch --strict)
+        run: ~/kernel/linux-6.12/scripts/checkpatch.pl --no-tree --strict --quiet -f kernel/loopq/loopq.c kernel/loopq/loopq.h
+      - name: Module and tests in QEMU
+        run: KDIR=$HOME/kernel/linux-6.12 bash kernel/loopq/test/run-qemu.sh
+
   loopdb:
     name: loopdb / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

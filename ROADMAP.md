@@ -149,10 +149,17 @@ Lộ trình: M1 thống kê → M2 cost model → M3 hash join, merge join → M
 
 - [x] M1 thống kê và số dòng ước lượng ([loopdb 16](docs/loopdb/16-statistics.md)): `ANALYZE [bảng]` quét một lần, đếm chính xác số dòng và tỉ lệ NULL, giữ mẫu 30.000 dòng bằng reservoir sampling (hạt giống cố định nên lặp lại được); theo từng cột: số giá trị khác nhau (Duj1 của Haas–Stokes, như PostgreSQL), tối đa 100 MCV, histogram equi-depth 100 bucket trên phần còn lại. Ước lượng theo `selfuncs.c` của PostgreSQL: khoảng trên một cột không nhân hai tỉ lệ, join theo `max(ndv)`, tra cứu duy nhất tối đa 1 dòng, mặc định của PostgreSQL khi chưa analyze. `EXPLAIN` in `(rows=N)` trên mọi node. Thống kê nằm trong catalog, chia chunk 1 KiB (một cell B+tree tối đa khoảng 2 KiB), theo giao dịch, đi cùng `DROP TABLE`, giải mã từ chối byte thừa; chỉ chủ bảng `ANALYZE` được. Bảng 20.000 dòng có lệch: trung vị q-error 27,4 → 1,00 trên 14 điều kiện (tệ nhất 2,0 ở giá trị hiếm khoảng 12 dòng); bảng 60.000 dòng được lấy mẫu: trung vị 1,00. Planner chưa dùng ước lượng (M2). Test tìm ra một lỗi của chính bộ ước lượng (điều kiện vừa là index vừa là filter bị đếm hai lần: 20 thay vì 20.000 dòng) và một lỗi cũ của `EXPLAIN` (tên khóa sort sau `GROUP BY`). Mutation 39/39, sau khi thêm 10 test cho các mutant sống ở lần đầu (29/40) và xóa một nhánh code tương đương với công thức Duj1
 
+### Sau giai đoạn 6: Linux kernel 🟡
+
+Lộ trình: K1 char device → K2 sau.
+
+- [x] K1 `/dev/loopq` ([kernel 01](docs/kernel/01-loopq-char-device.md)): kernel module (misc device) giữ một hàng đợi thông điệp FIFO cho cả hệ thống, mỗi thông điệp 1–4096 byte, giữ nguyên ranh giới. Đọc/ghi chặn và `O_NONBLOCK` trên một mutex và hai wait queue (ngắt được bằng signal), `poll`/epoll, ioctl `STATS` và `PURGE` (cần `CAP_SYS_ADMIN`, lệnh lạ → `ENOTTY`), cấp phát tính vào memory cgroup của người ghi, `copy_to_user` lỗi thì thông điệp vẫn còn, `.owner` chặn `rmmod` khi file đang mở. Không bao giờ nạp vào kernel của máy build: CI build Linux 6.12 (kiểm SHA-256) bản debug với KASAN, lockdep, kmemleak, MEMCG, khởi động trong QEMU với initramfs busybox, chạy 12 test (thứ tự, kích thước, đánh thức, signal, `EFAULT`, capability, epoll giữa hai tiến trình, 4 writer × 4 reader × 80.000 thông điệp đúng một lần) cộng `rmmod` khi file đang mở, memcg, nạp/gỡ 50 lần, kmemleak và log kernel sạch. `checkpatch --strict` sạch. Mutation 28/28 (KASAN, lockdep, kmemleak và test bắt từng mutant), sau khi sửa test memcg: lần đầu 27/28, ngưỡng 200 KB nằm trong nhiễu của lô tính tiền memcg (bỏ `__GFP_ACCOUNT` vẫn qua), giờ 16 MiB thông điệp: 33,8 MB với cờ, 0,28 MB không có
+
 ## Nhật ký
 
 | Ngày | Việc |
 |---|---|
+| 2026-12-27 | kernel K1: module `/dev/loopq`, test trong QEMU với kernel debug (KASAN, lockdep, kmemleak), job CI `kernel / loopq in QEMU`, docs kernel 01 |
 | 2026-12-27 | loopdb M1: `ANALYZE`, thống kê (mẫu, ndv, MCV, histogram), số dòng ước lượng trong `EXPLAIN`, docs loopdb 16 |
 | 2026-12-02 | Tạo monorepo; nhập exchange và loopmq bằng `git subtree` |
 | 2026-12-02 | loopdb giai đoạn 1: code, 15 test, crash harness, 6 tài liệu loopdb và 4 tài liệu OS |

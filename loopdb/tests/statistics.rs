@@ -54,7 +54,7 @@ fn explain(s: &mut Session, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// The `(rows=N)` of the first plan line containing `node`.
+/// The `rows=N` of the first plan line containing `node`.
 #[track_caller]
 fn estimate(s: &mut Session, sql: &str, node: &str) -> f64 {
     let plan = explain(s, sql);
@@ -62,8 +62,9 @@ fn estimate(s: &mut Session, sql: &str, node: &str) -> f64 {
         .iter()
         .find(|l| l.contains(node))
         .unwrap_or_else(|| panic!("no {node} in {plan:#?}"));
+    // `... (cost=S..T rows=N)`
     let at = line
-        .rfind("(rows=")
+        .rfind(" rows=")
         .unwrap_or_else(|| panic!("no estimate: {line}"));
     line[at + 6..line.len() - 1].parse().unwrap()
 }

@@ -10,7 +10,7 @@ Code: [stats.rs](../../loopdb/src/sql/stats.rs) (thu thập, lưu, ước lượ
 
 Planner của loopdb trước bài này chọn đường đi bằng luật: có index khớp thì dùng, join theo đúng thứ tự viết trong `FROM`. Planner thật (PostgreSQL, SQL Server, Oracle) chọn bằng **chi phí**, và chi phí gần như tỉ lệ với **số dòng** đi qua mỗi bước. Hash join hay nested loop, bảng nào đi trước, có dùng index không: câu trả lời đúng đổi theo số dòng.
 
-Vì vậy, trước cost model phải có ước lượng số dòng, và phải **đo** được ước lượng đó sai bao nhiêu. Nghiên cứu "How good are query optimizers, really?" (Leis và cộng sự, VLDB 2015) cho thấy trên benchmark JOB, sai số ước lượng số dòng gây ra phần lớn các plan tệ, nhiều hơn hẳn sai số của cost model. Nên bài này làm đúng một việc: ước lượng số dòng và hiển thị nó trong `EXPLAIN`. Planner **chưa dùng** ước lượng (đó là M2). Kiểm được con số trước rồi mới để planner tin nó.
+Vì vậy, trước cost model phải có ước lượng số dòng, và phải **đo** được ước lượng đó sai bao nhiêu. Nghiên cứu "How good are query optimizers, really?" (Leis và cộng sự, VLDB 2015) cho thấy trên benchmark JOB, sai số ước lượng số dòng gây ra phần lớn các plan tệ, nhiều hơn hẳn sai số của cost model. Nên bài này làm đúng một việc: ước lượng số dòng và hiển thị nó trong `EXPLAIN`. Lúc viết bài này planner chưa dùng ước lượng: kiểm được con số trước rồi mới để planner tin nó. Từ M2 ([loopdb 17](17-cost-model.md)) planner chọn đường truy cập theo chi phí tính từ chính các ước lượng này.
 
 ## 1. Dùng thế nào
 
@@ -18,7 +18,7 @@ Vì vậy, trước cost model phải có ước lượng số dòng, và phải
 ANALYZE t;        -- một bảng
 ANALYZE;          -- mọi bảng bạn là chủ (superuser: mọi bảng)
 ANALYSE t;        -- cách viết kiểu Anh, như PostgreSQL
-EXPLAIN SELECT ...;   -- mỗi node có thêm (rows=N)
+EXPLAIN SELECT ...;   -- mỗi node có thêm (cost=S..T rows=N)
 ```
 
 Output thật, trên bảng 20.000 dòng của test (`cat`: 40% là 0, còn lại đều trên 1..1000; `score`: tổng ba số đều 0..999; `tag`: 50 giá trị, 10% NULL):
@@ -28,17 +28,17 @@ EXPLAIN SELECT cat, count(*) FROM t WHERE score BETWEEN 1400 AND 1600 AND tag IS
 GROUP BY cat ORDER BY cat LIMIT 20;
 
 -- chưa ANALYZE: đoán mặc định
-Limit  (rows=5)
-->  Sort  (key: t.cat)  (rows=5)
-      ->  HashAggregate  (group: t.cat)  (rows=5)
-            ->  Seq Scan on t  (rows=5)
+Limit  (cost=1404.29..1404.29 rows=5)
+->  Sort  (key: t.cat)  (cost=1404.29..1404.29 rows=5)
+      ->  HashAggregate  (group: t.cat)  (cost=1401.99..1401.99 rows=5)
+            ->  Seq Scan on t  (cost=0.00..1400.00 rows=5)
                   Filter: t.score >= 1400 AND t.score <= 1600 AND t.tag IS NOT NULL
 
 -- sau ANALYZE t
-Limit  (rows=20)
-->  Sort  (key: t.cat)  (rows=1001)
-      ->  HashAggregate  (group: t.cat)  (rows=1001)
-            ->  Seq Scan on t  (rows=2708)
+Limit  (cost=31078.50..31078.50 rows=20)
+->  Sort  (key: t.cat)  (cost=31078.50..31078.50 rows=1001)
+      ->  HashAggregate  (group: t.cat)  (cost=29083.06..29083.06 rows=1001)
+            ->  Seq Scan on t  (cost=0.00..28000.00 rows=2708)
                   Filter: t.score >= 1400 AND t.score <= 1600 AND t.tag IS NOT NULL
 ```
 
@@ -230,7 +230,7 @@ Join (1.000 × 20.000 dòng): `Nested Loop (rows=20000)`, thật 20.000, ở c�
 
 ## 12. Giới hạn (cố ý)
 
-- **Planner chưa dùng ước lượng.** Việc chọn index và thứ tự join vẫn theo luật. M2 thêm cost model.
+- **Thứ tự join vẫn theo thứ tự viết trong câu lệnh** (M4). Việc chọn index đã theo chi phí từ M2 ([loopdb 17](17-cost-model.md)).
 - **Không tự `ANALYZE`.** PostgreSQL có autovacuum: analyze lại khi số dòng đổi vượt `50 + 10% × rows`. Muốn làm thì đếm số dòng bị sửa theo từng bảng trong lúc commit.
 - **Giả định độc lập giữa các cột.** `city = 'Hà Nội' AND country = 'VN'` sẽ bị ước lượng quá thấp. PostgreSQL có `CREATE STATISTICS (dependencies, ndistinct, mcv)` cho nhóm cột.
 - **Giá trị text rất dài** vào MCV và histogram nguyên vẹn, làm thống kê to ra. PostgreSQL bỏ qua giá trị rộng hơn 1024 byte (chỉ đếm là "khác nhau").

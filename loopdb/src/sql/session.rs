@@ -23,9 +23,10 @@
 use super::ast::Statement;
 use super::authz::{self, Identity};
 use super::catalog;
+use super::cost::{PlanEnv, Settings};
 use super::exec;
 use super::parser::parse_sql;
-use super::plan::{plan, ColumnInfo, Plan, PlanKind};
+use super::plan::{plan_with, ColumnInfo, Plan, PlanKind};
 use super::value::{DataType, Value};
 use crate::db::{Database, ReadTxn, WriteTxn};
 use crate::error::{Error, Result};
@@ -72,6 +73,9 @@ pub struct Session {
     db: Database,
     state: TxnState,
     identity: Identity,
+    /// Planner settings (`SET enable_seqscan = off` ...) and decoded
+    /// statistics, per session.
+    env: PlanEnv,
 }
 
 fn is_write(stmt: &Statement) -> bool {
@@ -86,6 +90,20 @@ fn is_write(stmt: &Statement) -> bool {
             | Statement::Grant { .. }
             | Statement::Analyze { .. }
     )
+}
+
+/// A boolean setting as PostgreSQL spells it: `on`/`off`, `true`/`false`,
+/// `yes`/`no`, `1`/`0`, quoted or not, any case.
+fn parse_bool(name: &str, value: &str) -> Result<bool> {
+    let v = value.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    match v.as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(Error::sql(
+            "22023",
+            format!("parameter \"{name}\" requires a Boolean value"),
+        )),
+    }
 }
 
 fn show_value(name: &str) -> Result<&'static str> {
@@ -114,10 +132,19 @@ impl Session {
     }
 
     pub fn with_identity(db: Database, identity: Identity) -> Session {
+        // The planner costs page misses against the real cache size.
+        let env = PlanEnv {
+            settings: Settings {
+                cache_pages: db.cache_pages() as u64,
+                ..Settings::default()
+            },
+            stats: Default::default(),
+        };
         Session {
             db,
             state: TxnState::Idle,
             identity,
+            env,
         }
     }
 
@@ -182,11 +209,12 @@ impl Session {
             | Statement::Empty => Ok(Description::default()),
             _ => {
                 let id = &self.identity;
+                let settings = &self.env;
                 let p = match &self.state {
-                    TxnState::InRead(r) => checked_plan(r, id, stmt),
-                    TxnState::InWrite(w) => checked_plan(w, id, stmt),
+                    TxnState::InRead(r) => checked_plan(r, id, settings, stmt),
+                    TxnState::InWrite(w) => checked_plan(w, id, settings, stmt),
                     TxnState::Idle | TxnState::Begun | TxnState::Failed => {
-                        checked_plan(&self.db.begin_read(), id, stmt)
+                        checked_plan(&self.db.begin_read(), id, settings, stmt)
                     }
                 }?;
                 Ok(Description {
@@ -267,9 +295,30 @@ impl Session {
     ) -> Result<Outcome> {
         match stmt {
             Statement::Empty => return Ok(Outcome::Empty),
-            Statement::Set { .. } => return Ok(Outcome::Command("SET".into())),
+            Statement::Set { name, value } => {
+                // Planner switches, as in PostgreSQL; other settings
+                // (sent by drivers on connect) are accepted and ignored.
+                // Unlike PostgreSQL, SET is not undone by ROLLBACK.
+                let flag = match name.as_str() {
+                    "enable_seqscan" => Some(&mut self.env.settings.enable_seqscan),
+                    "enable_indexscan" => Some(&mut self.env.settings.enable_indexscan),
+                    "enable_sort" => Some(&mut self.env.settings.enable_sort),
+                    _ => None,
+                };
+                if let Some(flag) = flag {
+                    *flag = parse_bool(name, value)?;
+                }
+                return Ok(Outcome::Command("SET".into()));
+            }
             Statement::Show { name } => {
-                let v = if name == "is_superuser" {
+                let on_off = |b: bool| if b { "on" } else { "off" };
+                let v = if name == "enable_seqscan" {
+                    on_off(self.env.settings.enable_seqscan)
+                } else if name == "enable_indexscan" {
+                    on_off(self.env.settings.enable_indexscan)
+                } else if name == "enable_sort" {
+                    on_off(self.env.settings.enable_sort)
+                } else if name == "is_superuser" {
                     if self.identity.superuser {
                         "on"
                     } else {
@@ -306,11 +355,15 @@ impl Session {
                 self.state = TxnState::InWrite(w);
             }
             let id = &self.identity;
+            let settings = &self.env;
             match &mut self.state {
-                TxnState::InWrite(w) => run_write_stmt(w, id, stmt, params, on_columns, sink),
+                TxnState::InWrite(w) => {
+                    run_write_stmt(w, id, settings, stmt, params, on_columns, sink)
+                }
                 TxnState::Idle => {
                     let mut w = self.db.begin_write()?;
-                    let result = run_write_stmt(&mut w, id, stmt, params, on_columns, sink);
+                    let result =
+                        run_write_stmt(&mut w, id, settings, stmt, params, on_columns, sink);
                     match result {
                         Ok(out) => w.commit().map(|()| out),
                         Err(e) => {
@@ -326,12 +379,23 @@ impl Session {
                 self.state = TxnState::InRead(self.db.begin_read());
             }
             let id = &self.identity;
+            let settings = &self.env;
             match &self.state {
-                TxnState::InRead(r) => run_read_stmt(r, id, stmt, params, on_columns, sink),
-                TxnState::InWrite(w) => run_read_stmt(w, id, stmt, params, on_columns, sink),
-                TxnState::Idle => {
-                    run_read_stmt(&self.db.begin_read(), id, stmt, params, on_columns, sink)
+                TxnState::InRead(r) => {
+                    run_read_stmt(r, id, settings, stmt, params, on_columns, sink)
                 }
+                TxnState::InWrite(w) => {
+                    run_read_stmt(w, id, settings, stmt, params, on_columns, sink)
+                }
+                TxnState::Idle => run_read_stmt(
+                    &self.db.begin_read(),
+                    id,
+                    settings,
+                    stmt,
+                    params,
+                    on_columns,
+                    sink,
+                ),
                 TxnState::Begun | TxnState::Failed => unreachable!(),
             }
         }
@@ -375,9 +439,14 @@ fn aborted() -> Error {
 
 /// Plan `stmt` if `id` may run it. The check comes first, in the same
 /// transaction: a denied statement learns nothing from the planner.
-fn checked_plan<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<Plan> {
+fn checked_plan<T: PageRead>(
+    tx: &T,
+    id: &Identity,
+    settings: &PlanEnv,
+    stmt: &Statement,
+) -> Result<Plan> {
     authz::check(tx, id, stmt)?;
-    let mut p = plan(tx, stmt)?;
+    let mut p = plan_with(tx, stmt, settings)?;
     if let PlanKind::CreateTable { def, .. } = &mut p.kind {
         def.owner = id.name.clone();
     }
@@ -387,6 +456,7 @@ fn checked_plan<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<
 fn run_write_stmt<T: PageWrite>(
     tx: &mut T,
     id: &Identity,
+    settings: &PlanEnv,
     stmt: &Statement,
     params: &[Value],
     on_columns: &mut dyn FnMut(&[ColumnInfo]) -> Result<()>,
@@ -414,7 +484,7 @@ fn run_write_stmt<T: PageWrite>(
         }
         return Ok(Outcome::Command("ANALYZE".into()));
     }
-    let p = checked_plan(tx, id, stmt)?;
+    let p = checked_plan(tx, id, settings, stmt)?;
     on_columns(&p.columns)?;
     run_write(tx, &p, params, sink)
 }
@@ -422,12 +492,13 @@ fn run_write_stmt<T: PageWrite>(
 fn run_read_stmt<T: PageRead>(
     tx: &T,
     id: &Identity,
+    settings: &PlanEnv,
     stmt: &Statement,
     params: &[Value],
     on_columns: &mut dyn FnMut(&[ColumnInfo]) -> Result<()>,
     sink: exec::Sink,
 ) -> Result<Outcome> {
-    let p = checked_plan(tx, id, stmt)?;
+    let p = checked_plan(tx, id, settings, stmt)?;
     on_columns(&p.columns)?;
     check_params(&p, params)?;
     match &p.kind {

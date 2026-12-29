@@ -967,7 +967,9 @@ pub fn analyze<T: PageWrite>(tx: &mut T, t: &TableDef) -> Result<()> {
         c.add(row);
         Ok(true)
     })?;
-    catalog::put_stats(tx, &t.name, &c.finish())
+    let mut stats = c.finish();
+    stats.pages = BTree::open(t.root).leaf_pages(tx)?;
+    catalog::put_stats(tx, &t.name, &stats)
 }
 
 pub fn drop_table<T: PageWrite>(tx: &mut T, name: &str, if_exists: bool) -> Result<()> {

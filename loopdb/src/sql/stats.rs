@@ -64,6 +64,9 @@ impl ColumnStats {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableStats {
     pub rows: u64,
+    /// Leaf pages of the table's B+tree (the pages a full scan reads), for
+    /// the cost model. 0 = unknown (statistics written before version 2).
+    pub pages: u64,
     pub columns: Vec<ColumnStats>,
 }
 
@@ -88,8 +91,9 @@ fn get_values(r: &mut Reader, ty: DataType) -> Result<Vec<Value>> {
 
 impl TableStats {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![1u8]; // format version
+        let mut out = vec![2u8]; // format version
         out.extend_from_slice(&self.rows.to_le_bytes());
+        out.extend_from_slice(&self.pages.to_le_bytes());
         out.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
         for c in &self.columns {
             out.extend_from_slice(&c.null_frac.to_le_bytes());
@@ -109,10 +113,13 @@ impl TableStats {
     /// table: they are then ignored, not an error.
     pub fn decode(bytes: &[u8], types: &[DataType]) -> Result<Option<TableStats>> {
         let mut r = Reader::new(bytes);
-        if r.u8()? != 1 {
+        // Version 1 (before the cost model) had no page count.
+        let version = r.u8()?;
+        if version != 1 && version != 2 {
             return Err(Error::Corrupt("unknown statistics version".into()));
         }
         let rows = r.u64()?;
+        let pages = if version >= 2 { r.u64()? } else { 0 };
         let n = r.u16()? as usize;
         if n != types.len() {
             return Ok(None);
@@ -140,7 +147,11 @@ impl TableStats {
         if !r.at_end() {
             return Err(Error::Corrupt("trailing bytes in statistics".into()));
         }
-        Ok(Some(TableStats { rows, columns }))
+        Ok(Some(TableStats {
+            rows,
+            pages,
+            columns,
+        }))
     }
 }
 
@@ -216,6 +227,7 @@ impl Collector {
             .collect();
         TableStats {
             rows: self.rows,
+            pages: 0, // set by the caller, who walks the tree
             columns,
         }
     }
@@ -603,12 +615,27 @@ mod tests {
             };
             c.add(vec![Value::Int(i), t]);
         }
-        let s = c.finish();
+        let mut s = c.finish();
+        s.pages = 17;
         let types = [DataType::Int, DataType::Text];
         assert_eq!(
             TableStats::decode(&s.encode(), &types).unwrap(),
             Some(s.clone())
         );
+        // Version 1 (written before the cost model): no page count, read
+        // as unknown (0) rather than refused, so an upgrade keeps the
+        // statistics of every table.
+        let v2 = s.encode();
+        let mut v1 = vec![1u8];
+        v1.extend_from_slice(&v2[1..9]); // rows
+        v1.extend_from_slice(&v2[17..]); // skip pages
+        let old = TableStats::decode(&v1, &types).unwrap().unwrap();
+        assert_eq!(old.pages, 0);
+        assert_eq!(old.columns, s.columns);
+        assert_eq!(old.rows, s.rows);
+        let mut v3 = v2.clone();
+        v3[0] = 3;
+        assert!(TableStats::decode(&v3, &types).is_err());
         // Another shape: ignored.
         assert_eq!(
             TableStats::decode(&s.encode(), &[DataType::Int]).unwrap(),

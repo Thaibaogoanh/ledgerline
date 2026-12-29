@@ -8,6 +8,7 @@
 //! | `"p" 0x00 <len u16><table><user>` | privileges of `user` on `table` (one byte, see `authz`) |
 //! | `"d" 0x00 <user>`  | privileges of `user` on the database |
 //! | `"s" 0x00 <len u16><table><chunk u16>` | `ANALYZE` statistics of `table`, in chunks (see `stats`) |
+//! | `"h" 0x00 <len u16><table>` | 64-bit hash of those statistics (`stats_stamp`) |
 //!
 //! Privilege keys carry the table name's length instead of a separator, so no
 //! table or user name, whatever it contains, can make two keys collide.
@@ -241,17 +242,55 @@ fn stats_chunks(tx: &impl PageRead, table: &str) -> Result<Vec<(Vec<u8>, Vec<u8>
 /// The statistics of `def`, if it was analyzed (and its columns have not
 /// changed shape since).
 pub fn get_stats(tx: &impl PageRead, def: &TableDef) -> Result<Option<TableStats>> {
-    let chunks = stats_chunks(tx, &def.name)?;
+    match get_stats_bytes(tx, &def.name)? {
+        Some(bytes) => TableStats::decode(&bytes, &def.types()),
+        None => Ok(None),
+    }
+}
+
+/// The encoded statistics of `table`, undecoded (the planner caches the
+/// decoded form and compares these bytes to know it is current).
+pub fn get_stats_bytes(tx: &impl PageRead, table: &str) -> Result<Option<Vec<u8>>> {
+    let chunks = stats_chunks(tx, table)?;
     if chunks.is_empty() {
         return Ok(None);
     }
-    let bytes: Vec<u8> = chunks.into_iter().flat_map(|(_, v)| v).collect();
-    TableStats::decode(&bytes, &def.types())
+    Ok(Some(chunks.into_iter().flat_map(|(_, v)| v).collect()))
+}
+
+/// The hash of `table`'s encoded statistics, written by the same ANALYZE
+/// as the chunks. One point read, where the chunks are a range read of
+/// several KiB (12 µs for 4 columns): the planner reads the stamp on every
+/// plan and the chunks only when the stamp changed. `None`: never analyzed,
+/// or analyzed before stamps existed (then the planner reads the chunks).
+pub fn get_stats_stamp(tx: &impl PageRead, table: &str) -> Result<Option<u64>> {
+    Ok(catalog()
+        .get(tx, &stamp_key(table))?
+        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+        .map(u64::from_le_bytes))
+}
+
+/// FNV-1a, 64 bits, of encoded statistics. A hash of the contents, not a
+/// counter: a counter would roll back with an aborted ANALYZE and the next
+/// one would reuse its number for different statistics. A collision would
+/// only make the planner use another table state's statistics: a worse
+/// plan, never wrong rows.
+pub fn stats_stamp(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn stamp_key(table: &str) -> Vec<u8> {
+    let mut k = stats_prefix(table);
+    k[0] = b'h';
+    k
 }
 
 pub fn put_stats(tx: &mut impl PageWrite, table: &str, stats: &TableStats) -> Result<()> {
     delete_stats(tx, table)?; // the new statistics may have fewer chunks
     let bytes = stats.encode();
+    catalog().insert(tx, &stamp_key(table), &stats_stamp(&bytes).to_le_bytes())?;
     for (i, chunk) in bytes.chunks(STATS_CHUNK).enumerate() {
         let n = u16::try_from(i).map_err(|_| Error::sql("54000", "statistics too large"))?;
         let mut k = stats_prefix(table);
@@ -265,6 +304,7 @@ fn delete_stats(tx: &mut impl PageWrite, table: &str) -> Result<()> {
     for (k, _) in stats_chunks(tx, table)? {
         catalog().delete(tx, &k)?;
     }
+    catalog().delete(tx, &stamp_key(table))?;
     Ok(())
 }
 

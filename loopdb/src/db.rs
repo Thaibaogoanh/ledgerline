@@ -136,6 +136,8 @@ struct Inner {
     writer_busy: Mutex<bool>,
     writer_cv: Condvar,
     cache: PageCache,
+    /// `Options::cache_pages`, readable without a lock (for the planner).
+    cache_pages: usize,
     poisoned: AtomicBool,
     /// A thread panicked in the middle of changing shared state.
     broken: AtomicBool,
@@ -205,6 +207,7 @@ impl Database {
             writer_busy: Mutex::new(false),
             writer_cv: Condvar::new(),
             cache: PageCache::new(opts.cache_pages),
+            cache_pages: opts.cache_pages,
             poisoned: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             commits: AtomicU64::new(0),
@@ -339,6 +342,12 @@ impl Database {
             .and_then(|()| tx.inner.checkpoint_locked());
         drop(tx); // releases the writer slot
         result
+    }
+
+    /// Pages the shared cache holds. Takes no lock: safe on a broken
+    /// database (a session is created there just to report the error).
+    pub fn cache_pages(&self) -> usize {
+        self.inner.cache_pages
     }
 
     pub fn stats(&self) -> Stats {

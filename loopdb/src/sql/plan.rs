@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use super::ast::*;
 use super::catalog::{self, TableDef};
+use super::cost::{self, PlanEnv};
 use super::value::{DataType, Value};
 use crate::error::{Error, Result};
 use crate::store::PageRead;
@@ -634,10 +635,21 @@ fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
 
 // ------------------------------------------------------------- access paths
 
-/// Pick the best key range for `table` whose columns start at `offset`.
-/// A conjunct can drive the range if its other side only uses columns
-/// before `offset` (outer tables of a join), constants or parameters.
-fn choose_access(table: &TableDef, offset: usize, conjuncts: &[BExpr]) -> Access {
+/// Every access path `table` (columns from `offset`) could use: each key
+/// (primary key, secondary indexes) that some conjunct can drive, then a
+/// full scan. A conjunct can drive a key range if its other side only uses
+/// columns before `offset` (outer tables of a join), constants or
+/// parameters. `for_order`: also offer whole-index scans, which read no
+/// fewer rows but return them in index order (ORDER BY ... LIMIT).
+///
+/// The planner keeps the cheapest by cost (`cost.rs`); ties go to the
+/// earlier candidate, so to an index over the full scan.
+fn access_candidates(
+    table: &TableDef,
+    offset: usize,
+    conjuncts: &[BExpr],
+    for_order: bool,
+) -> Vec<Access> {
     let known = |e: &BExpr| max_col(e).is_none_or(|m| m < offset);
     // Find `Col(offset + c) <op> e` with `e` known; returns (op, e).
     let find = |c: usize, ops: &[BinOp]| -> Vec<(BinOp, BExpr)> {
@@ -662,7 +674,7 @@ fn choose_access(table: &TableDef, offset: usize, conjuncts: &[BExpr]) -> Access
         candidates.push((Some(i), &ix.columns));
     }
 
-    let mut best: Option<(usize, Access)> = None;
+    let mut out = Vec::new();
     for (index, cols) in candidates {
         let mut eq = Vec::new();
         for &c in cols {
@@ -685,31 +697,160 @@ fn choose_access(table: &TableDef, offset: usize, conjuncts: &[BExpr]) -> Access
                 }
             }
         }
-        // Score: equality columns count double; the primary key wins ties
-        // (no second lookup from index entry to row).
-        let score = eq.len() * 4
-            + (lower.is_some() as usize + upper.is_some() as usize) * 2
-            + index.is_none() as usize;
-        if score > 1 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((
-                score,
-                Access::Key {
-                    index,
-                    eq,
-                    lower,
-                    upper,
-                },
-            ));
+        let bounded = !eq.is_empty() || lower.is_some() || upper.is_some();
+        // An unbounded primary-key scan is the full scan itself.
+        if bounded || (for_order && index.is_some()) {
+            out.push(Access::Key {
+                index,
+                eq,
+                lower,
+                upper,
+            });
         }
     }
-    best.map_or(Access::FullScan, |(_, a)| a)
+    out.push(Access::FullScan);
+    out
+}
+
+/// Statistics of `tables` not loaded yet. Read from the catalog in the
+/// statement's own snapshot, so a plan never mixes two ANALYZE runs.
+fn load_stats<'a>(
+    tx: &impl PageRead,
+    env: &PlanEnv,
+    tables: impl IntoIterator<Item = &'a TableDef>,
+    stats: &mut cost::Stats,
+) -> Result<()> {
+    for t in tables {
+        if !stats.contains_key(&t.name) {
+            if let Some(s) = env.stats.get(tx, t)? {
+                stats.insert(t.name.clone(), s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep only the candidate that wins whatever the statistics say, if there
+/// is one: one row by its unique key, or a primary-key range when no
+/// secondary index competes. A primary-key range reads a subset of the
+/// full scan's rows, in the same order, so it never costs more (unless
+/// the session disabled index scans and not full scans). Planning such
+/// queries (`WHERE id = $1`, `WHERE id BETWEEN ..`) reads no statistics.
+fn prune_dominated(table: &TableDef, settings: &cost::Settings, cands: &mut Vec<Access>) {
+    if let Some(i) = cands.iter().position(|a| cost::unique_lookup(table, a)) {
+        *cands = vec![cands.swap_remove(i)];
+        return;
+    }
+    let pk_only = cands
+        .iter()
+        .all(|a| matches!(a, Access::FullScan | Access::Key { index: None, .. }));
+    if pk_only && cands.len() > 1 && (settings.enable_indexscan || !settings.enable_seqscan) {
+        cands.truncate(1);
+    }
+}
+
+/// The path for a single-table UPDATE or DELETE: the cheapest scan.
+fn choose_dml_access(
+    tx: &impl PageRead,
+    env: &PlanEnv,
+    table: &TableDef,
+    conjuncts: &[BExpr],
+) -> Result<Access> {
+    let mut cands = access_candidates(table, 0, conjuncts, false);
+    prune_dominated(table, &env.settings, &mut cands);
+    if cands.len() == 1 {
+        return Ok(cands.remove(0));
+    }
+    let mut stats = cost::Stats::new();
+    load_stats(tx, env, [table], &mut stats)?;
+    let e = cost::estimator(&stats, [table]);
+    let mut best: Option<(f64, Access)> = None;
+    for a in cands {
+        let c = cost::scan_cost(&e, &stats, &env.settings, table, 0, &a, conjuncts).total;
+        if best.as_ref().is_none_or(|(b, _)| c < *b) {
+            best = Some((c, a));
+        }
+    }
+    Ok(best.map_or(Access::FullScan, |(_, a)| a))
+}
+
+/// Does the access path already return rows in ORDER BY order? Only a
+/// single table, not grouped, ascending keys.
+///
+/// A key scan returns rows ordered by its key columns: the primary key, or
+/// the index columns followed by the primary key (an index entry is
+/// `index key ++ primary key`). Columns fixed by `=` are constant across
+/// the rows and may appear anywhere in ORDER BY.
+///
+/// NULLs: the key encoding sorts NULL *first*, ORDER BY puts it *last*
+/// (PostgreSQL's ASC NULLS LAST). So each ordering column must be unable to
+/// be NULL in the result: NOT NULL, part of the primary key, or the column
+/// the range bounds (`k > 5` rejects NULL rows).
+fn order_satisfied(p: &SelectPlan, grouped: bool) -> bool {
+    if p.order.is_empty() {
+        return true;
+    }
+    if p.sources.len() != 1 || grouped {
+        return false;
+    }
+    let src = &p.sources[0];
+    let t = &src.table;
+    let (key_cols, eq_len, ranged): (Vec<usize>, usize, bool) = match &src.access {
+        Access::FullScan => (t.pk.clone(), 0, false),
+        Access::Key {
+            index,
+            eq,
+            lower,
+            upper,
+        } => {
+            let mut cols = match index {
+                None => Vec::new(),
+                Some(i) => t.indexes[*i].columns.clone(),
+            };
+            cols.extend(&t.pk);
+            (cols, eq.len(), lower.is_some() || upper.is_some())
+        }
+    };
+    // A table without a primary key is in hidden row id order: `key_cols`
+    // is empty for a full scan, so no ORDER BY column matches below.
+    let mut next = eq_len;
+    for (k, desc) in &p.order {
+        if *desc {
+            return false; // no backward scans
+        }
+        let c = match k {
+            SortKey::Expr(BExpr::Col(c)) => *c,
+            SortKey::Output(o) => match p.outputs[*o] {
+                BExpr::Col(c) => c,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if key_cols[..eq_len.min(key_cols.len())].contains(&c) {
+            continue;
+        }
+        if key_cols.get(next) != Some(&c) {
+            return false;
+        }
+        let null_free = t.columns[c].not_null || t.pk.contains(&c) || (next == eq_len && ranged);
+        if !null_free {
+            return false;
+        }
+        next += 1;
+    }
+    true
 }
 
 // ------------------------------------------------------------------ planner
 
+/// Plan with the default settings (everything enabled) and no cache.
 pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
+    plan_with(tx, stmt, &PlanEnv::default())
+}
+
+pub fn plan_with(tx: &impl PageRead, stmt: &Statement, env: &PlanEnv) -> Result<Plan> {
     match stmt {
-        Statement::Select(s) => plan_select(tx, s),
+        Statement::Select(s) => plan_select(tx, s, env),
         Statement::Insert {
             table,
             columns,
@@ -751,7 +892,7 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
                 b.note_param(&be, Some(def.columns[i].ty));
                 assigns.push((i, be));
             }
-            let (filter, access) = bind_filter(&mut b, &def, filter.as_ref())?;
+            let (filter, access) = bind_filter(tx, env, &mut b, &def, filter.as_ref())?;
             let (returning, columns) = bind_returning(&mut b, returning)?;
             Ok(Plan {
                 kind: PlanKind::Update(UpdatePlan {
@@ -772,7 +913,7 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
         } => {
             let def = catalog::require_table(tx, table)?;
             let mut b = Binder::new(table_scope(&def, &def.name));
-            let (filter, access) = bind_filter(&mut b, &def, filter.as_ref())?;
+            let (filter, access) = bind_filter(tx, env, &mut b, &def, filter.as_ref())?;
             let (returning, columns) = bind_returning(&mut b, returning)?;
             Ok(Plan {
                 kind: PlanKind::Delete(DeletePlan {
@@ -882,7 +1023,7 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
             params: Vec::new(),
         }),
         Statement::Explain(inner) => {
-            let p = plan(tx, inner)?;
+            let p = plan_with(tx, inner, env)?;
             // Statistics of every table the plan reads, for the estimates.
             let tables: Vec<&TableDef> = match &p.kind {
                 PlanKind::Select(s) => s.sources.iter().map(|s| &s.table).collect(),
@@ -890,14 +1031,10 @@ pub fn plan(tx: &impl PageRead, stmt: &Statement) -> Result<Plan> {
                 PlanKind::Delete(d) => vec![&d.table],
                 _ => Vec::new(),
             };
-            let mut stats = super::explain::Stats::new();
-            for t in tables {
-                if let Some(s) = catalog::get_stats(tx, t)? {
-                    stats.insert(t.name.clone(), s);
-                }
-            }
+            let mut stats = cost::Stats::new();
+            load_stats(tx, env, tables, &mut stats)?;
             Ok(Plan {
-                kind: PlanKind::Explain(super::explain::render(&p, &stats)),
+                kind: PlanKind::Explain(super::explain::render(&p, &stats, &env.settings)),
                 columns: vec![ColumnInfo {
                     name: "QUERY PLAN".into(),
                     ty: Some(DataType::Text),
@@ -930,6 +1067,8 @@ fn table_scope(def: &TableDef, alias: &str) -> Vec<ScopeCol> {
 }
 
 fn bind_filter(
+    tx: &impl PageRead,
+    env: &PlanEnv,
     b: &mut Binder,
     def: &TableDef,
     filter: Option<&Expr>,
@@ -941,7 +1080,7 @@ fn bind_filter(
     b.note_param(&bound, Some(DataType::Bool));
     let mut conj = Vec::new();
     split_conjuncts(bound.clone(), &mut conj);
-    let access = choose_access(def, 0, &conj);
+    let access = choose_dml_access(tx, env, def, &conj)?;
     Ok((Some(bound), access))
 }
 
@@ -1040,7 +1179,7 @@ fn plan_insert(
     })
 }
 
-fn plan_select(tx: &impl PageRead, s: &Select) -> Result<Plan> {
+fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     // 1. FROM: load tables, build the combined row layout.
     let mut sources = Vec::new();
     let mut scope = Vec::new();
@@ -1118,16 +1257,21 @@ fn plan_select(tx: &impl PageRead, s: &Select) -> Result<Plan> {
         }
     }
 
-    // 4. Access paths. Inner joins may use WHERE conjuncts too; a LEFT
-    //    JOIN's inner side may only use its ON clause (a WHERE conjunct
-    //    there filters after null-extension).
-    for src in planned.iter_mut() {
-        let mut usable = src.on.clone();
-        if src.kind == JoinKind::Inner {
-            usable.extend(src.filters.iter().cloned());
-        }
-        src.access = choose_access(&src.table, src.offset, &usable);
-    }
+    // 4. Conditions each table's access path may use. Inner joins may use
+    //    WHERE conjuncts too; a LEFT JOIN's inner side may only use its ON
+    //    clause (a WHERE conjunct there filters after null-extension). The
+    //    path itself is chosen last (step 9), once ORDER BY and LIMIT are
+    //    known: they change which path is cheapest.
+    let usable: Vec<Vec<BExpr>> = planned
+        .iter()
+        .map(|src| {
+            let mut u = src.on.clone();
+            if src.kind == JoinKind::Inner {
+                u.extend(src.filters.iter().cloned());
+            }
+            u
+        })
+        .collect();
 
     // 5. Aggregation.
     let grouped = !s.group_by.is_empty()
@@ -1260,29 +1404,6 @@ fn plan_select(tx: &impl PageRead, s: &Select) -> Result<Plan> {
     let limit = bind_count(&s.limit, "LIMIT")?;
     let offset = bind_count(&s.offset, "OFFSET")?;
 
-    // 8. Sort elimination: a single table read through its primary key
-    //    already yields rows in ascending key order.
-    let sort_needed = !order.is_empty()
-        && !(planned.len() == 1
-            && !grouped
-            && !planned[0].table.pk.is_empty()
-            && matches!(
-                planned[0].access,
-                Access::FullScan | Access::Key { index: None, .. }
-            )
-            && order.len() <= planned[0].table.pk.len()
-            && order
-                .iter()
-                .zip(&planned[0].table.pk)
-                .all(|((k, desc), &pk)| {
-                    !desc
-                        && match k {
-                            SortKey::Expr(BExpr::Col(c)) => *c == pk,
-                            SortKey::Output(o) => outputs[*o] == BExpr::Col(pk),
-                            _ => false,
-                        }
-                }));
-
     let agg = b.agg.take().map(|scope| AggPlan {
         group_by: scope.group_bound,
         aggs: scope.aggs,
@@ -1295,7 +1416,7 @@ fn plan_select(tx: &impl PageRead, s: &Select) -> Result<Plan> {
         Some(and_all(residual))
     };
     let _ = input_types;
-    let plan = SelectPlan {
+    let mut plan = SelectPlan {
         sources: planned,
         width,
         const_filter,
@@ -1304,10 +1425,52 @@ fn plan_select(tx: &impl PageRead, s: &Select) -> Result<Plan> {
         outputs,
         columns: columns.clone(),
         order,
-        sort_needed,
+        sort_needed: false,
         limit,
         offset,
     };
+
+    // 9. Access paths, by cost. For each table, every candidate is costed
+    //    as part of the whole query (`cost::select_costs`): a path that
+    //    returns rows in ORDER BY order saves the sort, and under a LIMIT
+    //    it stops early. In a nested loop the choice for one table does not
+    //    change the others' costs, so choosing one table at a time, outer
+    //    first, finds the cheapest combination.
+    let for_order = plan.sources.len() == 1 && !grouped && !plan.order.is_empty();
+    let mut cands: Vec<Vec<Access>> = plan
+        .sources
+        .iter()
+        .zip(&usable)
+        .map(|(src, u)| access_candidates(&src.table, src.offset, u, for_order))
+        .collect();
+    for (src, c) in plan.sources.iter().zip(cands.iter_mut()) {
+        prune_dominated(&src.table, &env.settings, c);
+    }
+    for (src, c) in plan.sources.iter_mut().zip(&cands) {
+        src.access = c.last().cloned().unwrap_or(Access::FullScan);
+    }
+    if cands.iter().any(|c| c.len() > 1) {
+        let mut stats = cost::Stats::new();
+        load_stats(tx, env, plan.sources.iter().map(|s| &s.table), &mut stats)?;
+        for (k, c) in cands.into_iter().enumerate() {
+            if c.len() == 1 {
+                continue;
+            }
+            let mut best: Option<(f64, Access)> = None;
+            for a in c {
+                plan.sources[k].access = a.clone();
+                plan.sort_needed = !order_satisfied(&plan, grouped);
+                let total = cost::select_costs(&plan, &stats, &env.settings).top.total;
+                if best.as_ref().is_none_or(|(b, _)| total < *b) {
+                    best = Some((total, a));
+                }
+            }
+            if let Some((_, a)) = best {
+                plan.sources[k].access = a;
+            }
+        }
+    }
+    plan.sort_needed = !order_satisfied(&plan, grouped);
     Ok(Plan {
         kind: PlanKind::Select(plan),
         columns,

@@ -56,12 +56,13 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 46. [ops 02 — Chaos trên loopkube: sáu loại sự cố (pod, tiến trình, OOM, agent, node, control plane) trong lúc settle, không bao giờ hai writer, và Job sinh ra từ lỗ hổng chaos tìm thấy](ops/02-chaos-on-loopkube.md)
 47. [loopdb 16 — Thống kê cho planner: ANALYZE, reservoir sampling, ước lượng số giá trị khác nhau, MCV + histogram, số dòng trên từng node của EXPLAIN, q-error đo được](loopdb/16-statistics.md)
 48. [kernel 01 — loopq: hàng đợi thông điệp viết thành kernel module (misc device), `copy_from_user`, mutex, wait queue và lost wake-up, poll, ioctl, memcg, chạy trong QEMU với KASAN, lockdep, kmemleak](kernel/01-loopq-char-device.md)
+49. [loopdb 17 — Cost model: chi phí khởi động và tổng, hằng số đo trên máy thật, cache dịch chỗ giao nhau index/full scan, ORDER BY ... LIMIT qua index và bẫy NULL, `SET enable_*`, đường nóng không đọc thống kê](loopdb/17-cost-model.md)
 
 ## Theo thành phần
 
 | Thành phần | Ngôn ngữ | Tài liệu | Trạng thái |
 |---|---|---|---|
-| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được); `ANALYZE` và số dòng ước lượng trong `EXPLAIN` |
+| loopdb — database | Rust | [loopdb/](loopdb/01-overview.md) | Storage engine, SQL và giao thức PostgreSQL xong (JDBC chạy được); `ANALYZE` và số dòng ước lượng trong `EXPLAIN`; planner chọn đường truy cập theo chi phí |
 | loopmq — message queue | C++ | [loopmq/](loopmq/01-integration-changes.md) và [tài liệu gốc](../loopmq/docs/00-overview.md) | Event loop (epoll/WSAPoll), group commit, watermark bền, long-poll; cùng bậc Redpanda trên tải bền đơn giản |
 | ledger — sổ cái + EventBus | Java | [ledger/](ledger/01-overview-and-flows.md) | Chạy trên loopdb và PostgreSQL; bus loopmq, Redpanda, in-memory |
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |

@@ -198,6 +198,8 @@ Với mỗi bảng, `choose_access` xét các "khóa có thứ tự": khóa chí
 
 Có khóa đạt điểm > 1 thì dùng `Access::Key`, không thì `FullScan`.
 
+> **Đã thay ở M2** ([loopdb 17](17-cost-model.md)): cách chấm điểm trên chọn index cho mọi điều kiện bằng, kể cả `status = 'done'` khớp 95% bảng. Giờ bước 1–2 vẫn sinh ứng viên như trên, nhưng chọn ứng viên rẻ nhất theo cost model (cùng full scan, sort và LIMIT).
+
 **Nguyên tắc đúng đắn: access path chỉ cần trả về tập cha.** Toàn bộ WHERE luôn được đánh giá lại trên mỗi dòng ứng viên (dòng `Filter:` trong EXPLAIN). Vì vậy:
 
 - chọn sai index chỉ làm chậm, không làm sai kết quả;
@@ -225,7 +227,7 @@ Nếu đẩy `e.account_id IS NULL` vào phía trong, ta sẽ tìm entry có `ac
 
 ### 5.4 EXPLAIN
 
-Output thật của loopdb lúc viết bài này. Từ [loopdb 16](16-statistics.md), mỗi node có thêm số dòng ước lượng `(rows=N)`, lấy từ thống kê của `ANALYZE`:
+Output thật của loopdb lúc viết bài này. Từ [loopdb 16](16-statistics.md), mỗi node có thêm số dòng ước lượng `(rows=N)`, lấy từ thống kê của `ANALYZE`; từ [loopdb 17](17-cost-model.md) thêm chi phí `(cost=S..T rows=N)`:
 
 ```
 EXPLAIN SELECT a.owner, sum(e.amount) AS bal FROM accounts a JOIN entries e ON e.account_id = a.id
@@ -344,7 +346,7 @@ Client phải sẵn sàng thử lại khi gặp `40001`. Quy tắc này đúng c
 |---|---|---|
 | Chỉ ba kiểu dữ liệu | Đủ cho sổ cái (tiền là BIGINT đơn vị nhỏ nhất) | `NUMERIC` (số thập phân chính xác), `TIMESTAMPTZ`, `BYTEA` |
 | Join chỉ có nested loop | Với index trên khóa join thì là index nested loop, đủ nhanh cho OLTP | Hash join khi không có index (dựng bảng băm phía nhỏ) |
-| Planner dựa trên luật, không có thống kê | Dự đoán được, dễ giải thích | Đếm dòng/histogram, ước lượng chi phí, đổi thứ tự join |
+| Planner dựa trên luật, không có thống kê | Dự đoán được, dễ giải thích | Đã có: thống kê ([16](16-statistics.md)), cost model ([17](17-cost-model.md)). Còn: đổi thứ tự join (M4) |
 | Không có subquery, CTE, UNION, DISTINCT, window | Back-office không cần ở giai đoạn 3 | Thêm vào binder như các toán tử mới |
 | `DROP TABLE` không thu hồi trang | Không có free list (doc 01 §8) | Free list trong trang meta |
 | Mỗi câu lệnh parse và plan lại; catalog đọc lại mỗi lần | Đơn giản; prepared statement của giao thức vẫn tránh được parse ở client | Cache plan theo phiên bản schema |

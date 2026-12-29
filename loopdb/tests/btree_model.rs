@@ -162,3 +162,30 @@ fn oversized_entry_is_rejected() {
         .unwrap_err();
     assert!(matches!(err, loopdb::Error::TooLarge { .. }), "{err}");
 }
+
+/// `leaf_pages` (the page count ANALYZE stores for the cost model): a new
+/// tree is one leaf, and one insert splits at most one leaf, so the count
+/// starts at 1 and grows by 0 or 1 per insert, up to a multi-level tree.
+#[test]
+fn leaf_pages_counts_each_leaf_once() {
+    let dir = TempDir::new("leaves");
+    let db = Database::open(dir.path().join("t.db"), small_opts()).unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let t = BTree::create(&mut tx).unwrap();
+    assert_eq!(t.leaf_pages(&tx).unwrap(), 1);
+    let mut rng = Rng::new(11);
+    let mut leaves = 1;
+    for i in 0..3000u32 {
+        let key = format!("k{:08}", rng.below(1_000_000)).into_bytes();
+        t.insert(&mut tx, &key, &[i as u8; 100]).unwrap();
+        let now = t.leaf_pages(&tx).unwrap();
+        assert!(
+            now == leaves || now == leaves + 1,
+            "{leaves} -> {now} at insert {i}"
+        );
+        leaves = now;
+    }
+    assert!(t.height(&tx).unwrap() >= 2, "too few rows for splits");
+    assert!(leaves > 20, "{leaves} leaves");
+    tx.commit().unwrap();
+}

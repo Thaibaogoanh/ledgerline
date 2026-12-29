@@ -590,6 +590,26 @@ impl BTree {
         })
     }
 
+    /// Number of leaf pages: down the leftmost path, then along the sibling
+    /// links. Reads one page per leaf (ANALYZE has just read them all).
+    pub fn leaf_pages(&self, tx: &impl PageRead) -> Result<u64> {
+        let mut pid = self.root;
+        loop {
+            let page = tx.page(pid)?;
+            let v = View::new(pid, &page)?;
+            if v.leaf {
+                break;
+            }
+            pid = v.child(0)?;
+        }
+        let mut n = 0u64;
+        while pid != 0 {
+            n += 1;
+            pid = tx.page(pid)?.u32_at(10);
+        }
+        Ok(n)
+    }
+
     /// Count pages reachable from the root, by level (for tests and stats).
     pub fn height(&self, tx: &impl PageRead) -> Result<usize> {
         let mut h = 1;

@@ -8,6 +8,7 @@
 //! | `catalog` | table/index definitions in the catalog B+tree |
 //! | `plan`    | name resolution, parameter types, access paths |
 //! | `exec`    | expression evaluation, scans, joins, aggregates, DML |
+//! | `cost`    | cost model: what each access path, sort and join costs |
 //! | `explain` | plan → text |
 //! | `session` | transaction state machine (what a connection sees) |
 //! | `stats`   | ANALYZE statistics and row-count estimates |
@@ -16,6 +17,7 @@
 pub mod ast;
 pub mod authz;
 pub mod catalog;
+pub mod cost;
 pub mod exec;
 mod explain;
 pub mod lexer;

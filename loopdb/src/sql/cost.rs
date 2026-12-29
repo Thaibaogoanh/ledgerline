@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::ast::{BinOp, JoinKind};
 use super::catalog::{self, TableDef};
-use super::plan::{scan_ordered_by, Access, BExpr, JoinMethod, SelectPlan};
+use super::plan::{scan_ordered_by, Access, BExpr, JoinMethod, SelectPlan, Source};
 use super::stats::{Estimator, TableStats, DEFAULT_NUM_DISTINCT, DEFAULT_ROWS};
 use super::value::DataType;
 use super::value::Value;
@@ -87,6 +87,9 @@ pub struct Settings {
     pub enable_mergejoin: bool,
     /// Pages the shared cache holds (PostgreSQL's `effective_cache_size`).
     pub cache_pages: u64,
+    /// Leading inner joins the planner may reorder (PostgreSQL's
+    /// `join_collapse_limit`; 1 = keep the written order).
+    pub join_collapse_limit: usize,
 }
 
 impl Default for Settings {
@@ -99,6 +102,7 @@ impl Default for Settings {
             enable_hashjoin: true,
             enable_mergejoin: true,
             cache_pages: 4096,
+            join_collapse_limit: super::join_order::MAX_DP_TABLES,
         }
     }
 }
@@ -115,6 +119,25 @@ pub fn estimator<'a, 'b>(
         let s = stats.get(&t.name);
         for i in 0..t.columns.len() {
             columns.push(s.map(|s| &s.columns[i]));
+        }
+    }
+    Estimator { columns }
+}
+
+/// An estimator for a combined row of `width` columns, each table's
+/// statistics at its own offset (the FROM clause's layout, whatever the
+/// join order).
+pub fn estimator_at<'a, 'b>(
+    stats: &'a Stats,
+    width: usize,
+    tables: impl IntoIterator<Item = (&'b TableDef, usize)>,
+) -> Estimator<'a> {
+    let mut columns = vec![None; width];
+    for (t, offset) in tables {
+        if let Some(s) = stats.get(&t.name) {
+            for (i, c) in s.columns.iter().enumerate() {
+                columns[offset + i] = Some(c);
+            }
         }
     }
     Estimator { columns }
@@ -421,8 +444,145 @@ pub struct SelectCosts {
     pub top: Cost,
 }
 
+/// One join level: `src` joined to `outer` rows that cost `oc` so far.
+pub struct Step {
+    /// Rows of one scan of `src`: per outer row for a nested loop, the
+    /// whole build side for hash and merge.
+    pub scan_rows: f64,
+    pub scan: Cost,
+    /// The Hash node, or the Sort under a merge join.
+    pub build: Option<(f64, Cost)>,
+    /// Rows out of the join, and the cost up to and including it.
+    pub rows: f64,
+    pub cost: Cost,
+}
+
+/// The cost of joining `src` (by its method and access path) to `outer`
+/// rows produced at cost `oc`; `conds` = its ON and WHERE conditions.
+/// Every term is `oc` plus something that depends only on `outer` and
+/// `src`: the join order search (`join_order.rs`) adds steps up.
+pub fn join_step(
+    e: &Estimator,
+    stats: &Stats,
+    settings: &Settings,
+    src: &Source,
+    conds: &[BExpr],
+    outer: f64,
+    oc: Cost,
+) -> Step {
+    // Rows per outer row: the same for every method, as every method
+    // checks the same conditions.
+    let r = scan_rows(e, stats, &src.table, src.offset, &src.access, conds);
+    let rows = match src.kind {
+        JoinKind::Inner => outer * r,
+        // Every outer row comes out at least once (null-extended).
+        JoinKind::Left => (outer * r).max(outer),
+    };
+    let per_match = MATCH_ROW + OPERATOR * conds.len() as f64;
+    let (scan_rows_, scan, build, mut cost, enabled) = match &src.method {
+        JoinMethod::NestedLoop => {
+            // The inner scan runs once per outer row.
+            let one = scan_cost(
+                e,
+                stats,
+                settings,
+                &src.table,
+                src.offset,
+                &src.access,
+                &conds,
+            );
+            let cost = Cost {
+                startup: oc.startup + one.startup,
+                total: oc.total + outer * one.total,
+            };
+            (r, one, None, cost, settings.enable_nestloop)
+        }
+        JoinMethod::Hash {
+            outer: keys,
+            build_filter,
+            ..
+        } => {
+            let once = scan_cost(
+                e,
+                stats,
+                settings,
+                &src.table,
+                src.offset,
+                &src.access,
+                build_filter,
+            );
+            let n = scan_rows(e, stats, &src.table, src.offset, &src.access, build_filter);
+            // Built before the first outer row is probed.
+            let built = once.total + n * HASH_BUILD;
+            let hash = Cost {
+                startup: built,
+                total: built,
+            };
+            let probe = HASH_PROBE * keys.len() as f64 + r * per_match;
+            let cost = Cost {
+                startup: oc.startup + built,
+                total: oc.total + built + outer * probe,
+            };
+            (n, once, Some((n, hash)), cost, settings.enable_hashjoin)
+        }
+        JoinMethod::Merge {
+            inner,
+            build_filter,
+            ..
+        } => {
+            let once = scan_cost(
+                e,
+                stats,
+                settings,
+                &src.table,
+                src.offset,
+                &src.access,
+                build_filter,
+            );
+            let n = scan_rows(e, stats, &src.table, src.offset, &src.access, build_filter);
+            let (ready, sort) = if scan_ordered_by(&src.table, &src.access, *inner) {
+                (once.total, None)
+            } else {
+                let t = once.total + sort_cost(n, settings);
+                (
+                    t,
+                    Some((
+                        n,
+                        Cost {
+                            startup: t,
+                            total: t,
+                        },
+                    )),
+                )
+            };
+            // One forward pass over the inner rows, one step per outer
+            // row, then the matches.
+            let cost = Cost {
+                startup: oc.startup + ready,
+                total: oc.total + ready + n * MERGE_STEP + outer * (MERGE_STEP + r * per_match),
+            };
+            (n, once, sort, cost, settings.enable_mergejoin)
+        }
+    };
+    if !enabled {
+        cost.startup += DISABLED;
+        cost.total += DISABLED;
+    }
+    Step {
+        scan_rows: scan_rows_,
+        scan,
+        build,
+        rows,
+        cost,
+    }
+}
+
 pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> SelectCosts {
-    let e = estimator(stats, s.sources.iter().map(|src| &src.table));
+    let e = estimator_at(
+        stats,
+        s.width,
+        s.sources.iter().map(|src| (&src.table, src.offset)),
+    );
     let mut c = SelectCosts {
         per_loop_rows: Vec::new(),
         per_loop_cost: Vec::new(),
@@ -441,12 +601,10 @@ pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> Selec
     for src in &s.sources {
         let mut conds = src.on.clone();
         conds.extend(src.filters.iter().cloned());
-        // Rows per outer row: the same for every method, as every method
-        // checks the same conditions.
-        let r = scan_rows(&e, stats, &src.table, src.offset, &src.access, &conds);
-        let (outer, oc) = match (c.joined_rows.last(), c.joined_cost.last()) {
-            (Some(&outer), Some(&oc)) => (outer, oc),
+        let step = match (c.joined_rows.last(), c.joined_cost.last()) {
+            (Some(&outer), Some(&oc)) => join_step(&e, stats, settings, src, &conds, outer, oc),
             _ => {
+                let r = scan_rows(&e, stats, &src.table, src.offset, &src.access, &conds);
                 let one = scan_cost(
                     &e,
                     stats,
@@ -456,114 +614,20 @@ pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> Selec
                     &src.access,
                     &conds,
                 );
-                c.per_loop_rows.push(r);
-                c.per_loop_cost.push(one);
-                c.build.push(None);
-                c.joined_rows.push(r);
-                c.joined_cost.push(one);
-                continue;
+                Step {
+                    scan_rows: r,
+                    scan: one,
+                    build: None,
+                    rows: r,
+                    cost: one,
+                }
             }
         };
-        let rows = match src.kind {
-            JoinKind::Inner => outer * r,
-            // Every outer row comes out at least once (null-extended).
-            JoinKind::Left => (outer * r).max(outer),
-        };
-        let per_match = MATCH_ROW + OPERATOR * conds.len() as f64;
-        let (scan_rows_, scan, build, mut cost, enabled) = match &src.method {
-            JoinMethod::NestedLoop => {
-                // The inner scan runs once per outer row.
-                let one = scan_cost(
-                    &e,
-                    stats,
-                    settings,
-                    &src.table,
-                    src.offset,
-                    &src.access,
-                    &conds,
-                );
-                let cost = Cost {
-                    startup: oc.startup + one.startup,
-                    total: oc.total + outer * one.total,
-                };
-                (r, one, None, cost, settings.enable_nestloop)
-            }
-            JoinMethod::Hash {
-                outer: keys,
-                build_filter,
-                ..
-            } => {
-                let once = scan_cost(
-                    &e,
-                    stats,
-                    settings,
-                    &src.table,
-                    src.offset,
-                    &src.access,
-                    build_filter,
-                );
-                let n = scan_rows(&e, stats, &src.table, src.offset, &src.access, build_filter);
-                // Built before the first outer row is probed.
-                let built = once.total + n * HASH_BUILD;
-                let hash = Cost {
-                    startup: built,
-                    total: built,
-                };
-                let probe = HASH_PROBE * keys.len() as f64 + r * per_match;
-                let cost = Cost {
-                    startup: oc.startup + built,
-                    total: oc.total + built + outer * probe,
-                };
-                (n, once, Some((n, hash)), cost, settings.enable_hashjoin)
-            }
-            JoinMethod::Merge {
-                inner,
-                build_filter,
-                ..
-            } => {
-                let once = scan_cost(
-                    &e,
-                    stats,
-                    settings,
-                    &src.table,
-                    src.offset,
-                    &src.access,
-                    build_filter,
-                );
-                let n = scan_rows(&e, stats, &src.table, src.offset, &src.access, build_filter);
-                let (ready, sort) = if scan_ordered_by(&src.table, &src.access, *inner) {
-                    (once.total, None)
-                } else {
-                    let t = once.total + sort_cost(n, settings);
-                    (
-                        t,
-                        Some((
-                            n,
-                            Cost {
-                                startup: t,
-                                total: t,
-                            },
-                        )),
-                    )
-                };
-                // One forward pass over the inner rows, one step per outer
-                // row, then the matches.
-                let cost = Cost {
-                    startup: oc.startup + ready,
-                    total: oc.total + ready + n * MERGE_STEP + outer * (MERGE_STEP + r * per_match),
-                };
-                (n, once, sort, cost, settings.enable_mergejoin)
-            }
-        };
-        if !enabled {
-            cost.startup += DISABLED;
-            cost.total += DISABLED;
-        }
-        c.per_loop_rows.push(scan_rows_);
-        c.per_loop_cost.push(scan);
-        c.build.push(build);
-        c.joined_rows.push(rows);
-        c.joined_cost.push(cost);
+        c.per_loop_rows.push(step.scan_rows);
+        c.per_loop_cost.push(step.scan);
+        c.build.push(step.build);
+        c.joined_rows.push(step.rows);
+        c.joined_cost.push(step.cost);
     }
     let mut rows = c.joined_rows.last().copied().unwrap_or(1.0);
     let mut cost = c.joined_cost.last().copied().unwrap_or(Cost {

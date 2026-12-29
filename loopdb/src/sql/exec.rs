@@ -478,18 +478,23 @@ fn read_once<T: PageRead>(
 ) -> Result<Vec<Vec<Value>>> {
     let b = bounds(&src.table, &src.access, &[], params)?;
     let mut out = Vec::new();
-    // Conditions refer to the combined row; the outer part is unused.
-    let mut tmp = vec![Value::Null; src.offset];
+    // Conditions refer to the combined row; only this table's range of
+    // it is filled.
+    let own = src.offset..src.offset + src.table.columns.len();
+    let mut tmp = vec![Value::Null; own.end];
     iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
         if build_filter.is_empty() {
             out.push(r);
             return Ok(true);
         }
-        tmp.extend(r);
+        place(&mut tmp, own.start, r);
         if all_true(build_filter, &tmp, params)? {
-            out.push(tmp.split_off(src.offset));
-        } else {
-            tmp.truncate(src.offset);
+            out.push(
+                tmp[own.clone()]
+                    .iter_mut()
+                    .map(|v| std::mem::replace(v, Value::Null))
+                    .collect(),
+            );
         }
         Ok(true)
     })?;
@@ -591,11 +596,18 @@ fn candidates<'s, T: PageRead>(
     }
 }
 
+/// Write `values` into `row` from column `at`.
+fn place(row: &mut [Value], at: usize, values: impl IntoIterator<Item = Value>) {
+    for (slot, v) in row[at..].iter_mut().zip(values) {
+        *slot = v;
+    }
+}
+
 fn join_level<T: PageRead>(
     tx: &T,
     p: &SelectPlan,
     level: usize,
-    row: &mut Vec<Value>,
+    row: &mut [Value],
     params: &[Value],
     states: &mut [LevelState],
     f: &mut dyn FnMut(&[Value]) -> Result<bool>,
@@ -608,12 +620,11 @@ fn join_level<T: PageRead>(
     let mut keep_going = true;
     // One inner row: the same checks for every method.
     let mut one = |r: &mut dyn Iterator<Item = Value>,
-                   row: &mut Vec<Value>,
+                   row: &mut [Value],
                    rest: &mut [LevelState],
                    matched: &mut bool|
      -> Result<bool> {
-        row.truncate(src.offset);
-        row.extend(r);
+        place(row, src.offset, r);
         if !all_true(&src.on, row, params)? {
             return Ok(true);
         }
@@ -642,8 +653,8 @@ fn join_level<T: PageRead>(
         }
     }
     if keep_going && !matched && src.kind == JoinKind::Left {
-        row.truncate(src.offset);
-        row.extend(std::iter::repeat_n(Value::Null, src.table.columns.len()));
+        let nulls = std::iter::repeat_n(Value::Null, src.table.columns.len());
+        place(row, src.offset, nulls);
         if all_true(&src.filters, row, params)? {
             keep_going = join_level(tx, p, level + 1, row, params, rest, f)?;
         }
@@ -662,7 +673,12 @@ fn for_each_input<T: PageRead>(
             return Ok(());
         }
     }
-    let mut row = Vec::with_capacity(p.width);
+    // The combined row keeps the FROM clause's layout whatever order the
+    // tables are joined in: each level writes its own column range, so a
+    // column number means the same at every level and in every
+    // expression. Columns of tables not joined yet hold stale values, and
+    // no condition at this level refers to them.
+    let mut row = vec![Value::Null; p.width];
     let mut states: Vec<LevelState> = p.sources.iter().map(|_| LevelState::Unbuilt).collect();
     join_level(tx, p, 0, &mut row, params, &mut states, f)?;
     Ok(())

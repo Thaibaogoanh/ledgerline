@@ -241,6 +241,9 @@ fn joins_aggregates_and_limits_are_estimated() {
     // join reads its inner table once and is cheaper here).
     ok(&mut s, "SET enable_hashjoin = off");
     ok(&mut s, "SET enable_mergejoin = off");
+    // And in the written order: these are the estimates of a given order
+    // (the planner would start from b, docs/loopdb/19).
+    ok(&mut s, "SET join_collapse_limit = 1");
 
     // a drives, b is scanned per row of a: 20000 × 1/1000 = 20 per loop.
     let joined = estimate(&mut s, q, "Nested Loop");

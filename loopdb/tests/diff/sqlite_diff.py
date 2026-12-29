@@ -15,6 +15,7 @@ construction (see the comments in the generator).
 import argparse
 import os
 import random
+import re
 import shutil
 import socket
 import sqlite3
@@ -103,8 +104,10 @@ class Gen:
     def query(self):
         """Returns (sql, ordered). Unordered results are compared as multisets."""
         r = self.r
-        k = r.randint(0, 12)
+        k = r.randint(0, 15)
         p = self.pred()
+        if k >= 13:
+            return self.reorder_query(k, p)
         if k >= 8:
             return self.join_query(k, p)
         if k == 0:
@@ -171,11 +174,36 @@ class Gen:
             True,
         )
 
+    def reorder_query(self, k, p):
+        """Joins written in a bad order: the planner may reorder them
+        (docs/loopdb/19). `p` filters `a`, written last."""
+        r = self.r
+        if k == 13:
+            return (
+                f"SELECT b.id, c.id, a.id FROM b JOIN a c ON c.g = b.y JOIN a ON a.id = b.a_id WHERE {p}",
+                False,
+            )
+        if k == 14:
+            # Four tables; a count keeps the result small.
+            return (
+                f"SELECT count(*), sum(d.y), min(c.id) FROM b JOIN b d ON d.y = b.y "
+                f"JOIN a c ON c.id = d.a_id JOIN a ON a.id = b.a_id WHERE {p}",
+                False,
+            )
+        # A LEFT JOIN after the inner run: it stays last.
+        return (
+            f"SELECT b.id, a.id, c.id FROM b JOIN a ON a.id = b.a_id "
+            f"LEFT JOIN a c ON c.g = b.y AND c.x > {self.num()} WHERE {p}",
+            False,
+        )
+
     def planner_switch(self):
         """loopdb only: change which plans the planner may pick."""
         r = self.r
         if r.random() < 0.3:
             return "ANALYZE"
+        if r.random() < 0.15:
+            return f"SET join_collapse_limit = {r.choice([1, 2, 8])}"
         flag = r.choice(["enable_nestloop", "enable_hashjoin", "enable_mergejoin", "enable_seqscan", "enable_indexscan", "enable_sort"])
         return f"SET {flag} = {r.choice(['on', 'off'])}"
 
@@ -198,9 +226,24 @@ def free_port():
 
 METHODS = ("Nested Loop", "Hash Join", "Hash Left Join", "Merge Join", "Merge Left Join")
 methods = {m: 0 for m in METHODS}
+reordered = 0
+
+WRITTEN = re.compile(r"\b(?:FROM|JOIN) (\w+)(?: (?!ON\b|JOIN\b|LEFT\b|WHERE\b)(\w+))?")
+
+
+def scan_order(plan_lines):
+    """Aliases in the order EXPLAIN shows their scans: the join order."""
+    out = []
+    for line in plan_lines:
+        l = line.lstrip("-> ")
+        if l.startswith("Seq Scan on ") or l.startswith("Index Scan using "):
+            label = l.split(" on ", 1)[1].split("  ")[0]
+            out.append(label.split(" ")[-1])
+    return out
 
 
 def run_seed(server_bin, seed, steps, workdir):
+    global reordered
     rng = random.Random(seed)
     gen = Gen(rng)
     data = os.path.join(workdir, f"diff-{seed}.db")
@@ -247,10 +290,14 @@ def run_seed(server_bin, seed, steps, workdir):
             queries += 1
             if " JOIN " in sql:
                 # Which join methods ran: a pass means little if one never did.
-                for (line,) in pg.query("EXPLAIN " + sql)[0].rows:
+                plan = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
+                for line in plan:
                     for m in METHODS:
                         if line.lstrip("-> ").startswith(m):
                             methods[m] += 1
+                written = [alias or table for table, alias in WRITTEN.findall(sql)]
+                if scan_order(plan) != written:
+                    reordered += 1
             got = norm(pg.query(sql)[0].rows)
             want = norm(lite.execute(sql).fetchall())
             if not ordered:
@@ -298,8 +345,12 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
     print(f"differential OK: {a.seeds} seeds, {total_q} queries and {total_m} statements matched SQLite {sqlite3.sqlite_version}")
     print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
+    print(f"joins run in another order than written: {reordered}")
     if a.require_all_joins and not all(methods.values()):
         print("some join method was never used: the joins above prove nothing about it")
+        sys.exit(1)
+    if a.require_all_joins and not reordered:
+        print("no join was reordered: the joins above prove nothing about join order")
         sys.exit(1)
 
 

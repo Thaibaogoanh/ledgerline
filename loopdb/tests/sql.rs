@@ -210,7 +210,10 @@ fn joins() {
     );
     // Index nested loop: the inner side is probed through its primary key.
     // Forced: without ANALYZE both tables are assumed 1,000 rows, and then
-    // a merge join (both scans already in key order) is cheaper.
+    // a merge join (both scans already in key order) is cheaper. The
+    // planner joins `entries` first (docs/loopdb/19): one `accounts`
+    // primary-key lookup per entry is cheaper than a prefix range of
+    // `entries` per account.
     tag(&mut s, "SET enable_hashjoin = off");
     tag(&mut s, "SET enable_mergejoin = off");
     let plan = rows(
@@ -223,7 +226,10 @@ fn joins() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("Nested Loop") && text.contains("Index Scan using entries_pkey on entries e"),
+        text.contains("Nested Loop")
+            && text.contains(
+                "Index Scan using accounts_pkey on accounts a  (cond: id = e.account_id)"
+            ),
         "{text}"
     );
 }

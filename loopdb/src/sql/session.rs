@@ -25,6 +25,7 @@ use super::authz::{self, Identity};
 use super::catalog;
 use super::cost::{PlanEnv, Settings};
 use super::exec;
+use super::join_order::MAX_DP_TABLES;
 use super::parser::parse_sql;
 use super::plan::{plan_with, ColumnInfo, Plan, PlanKind};
 use super::value::{DataType, Value};
@@ -92,8 +93,6 @@ fn is_write(stmt: &Statement) -> bool {
     )
 }
 
-/// A boolean setting as PostgreSQL spells it: `on`/`off`, `true`/`false`,
-/// `yes`/`no`, `1`/`0`, quoted or not, any case.
 /// The planner switch called `name` (PostgreSQL's names).
 fn planner_flag<'a>(s: &'a mut Settings, name: &str) -> Option<&'a mut bool> {
     match name {
@@ -107,6 +106,8 @@ fn planner_flag<'a>(s: &'a mut Settings, name: &str) -> Option<&'a mut bool> {
     }
 }
 
+/// A boolean setting as PostgreSQL spells it: `on`/`off`, `true`/`false`,
+/// `yes`/`no`, `1`/`0`, quoted or not, any case.
 fn parse_bool(name: &str, value: &str) -> Result<bool> {
     let v = value.trim().trim_matches('\'').trim().to_ascii_lowercase();
     match v.as_str() {
@@ -115,6 +116,23 @@ fn parse_bool(name: &str, value: &str) -> Result<bool> {
         _ => Err(Error::sql(
             "22023",
             format!("parameter \"{name}\" requires a Boolean value"),
+        )),
+    }
+}
+
+/// `join_collapse_limit`: how many leading inner joins the planner may
+/// reorder (1 = as written). PostgreSQL allows more than 8 with a
+/// genetic search beyond `geqo_threshold`; loopdb's exact search stops
+/// at `join_order::MAX_DP_TABLES`.
+fn parse_collapse_limit(name: &str, value: &str) -> Result<usize> {
+    let v = value.trim().trim_matches('\'').trim();
+    match v.parse::<usize>() {
+        Ok(n) if (1..=MAX_DP_TABLES).contains(&n) => Ok(n),
+        _ => Err(Error::sql(
+            "22023",
+            format!(
+                "{v} is outside the valid range for parameter \"{name}\" (1 .. {MAX_DP_TABLES})"
+            ),
         )),
     }
 }
@@ -314,14 +332,20 @@ impl Session {
                 // Unlike PostgreSQL, SET is not undone by ROLLBACK.
                 if let Some(flag) = planner_flag(&mut self.env.settings, name) {
                     *flag = parse_bool(name, value)?;
+                } else if name == "join_collapse_limit" {
+                    self.env.settings.join_collapse_limit = parse_collapse_limit(name, value)?;
                 }
                 return Ok(Outcome::Command("SET".into()));
             }
             Statement::Show { name } => {
                 let on_off = |b: bool| if b { "on" } else { "off" };
                 let mut settings = self.env.settings;
+                let limit;
                 let v = if let Some(flag) = planner_flag(&mut settings, name) {
                     on_off(*flag)
+                } else if name == "join_collapse_limit" {
+                    limit = settings.join_collapse_limit.to_string();
+                    limit.as_str()
                 } else if name == "is_superuser" {
                     if self.identity.superuser {
                         "on"

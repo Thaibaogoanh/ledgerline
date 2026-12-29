@@ -77,16 +77,13 @@ fn shown(cost: Cost, rows: f64) -> String {
 // ------------------------------------------------------------------ select
 
 fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<String>) {
-    let names: Vec<String> = s
-        .sources
-        .iter()
-        .flat_map(|src| {
-            src.table
-                .columns
-                .iter()
-                .map(move |c| format!("{}.{}", src.alias, c.name))
-        })
-        .collect();
+    // By offset: the row keeps the FROM layout whatever the join order.
+    let mut names = vec![String::new(); s.width];
+    for src in &s.sources {
+        for (i, c) in src.table.columns.iter().enumerate() {
+            names[src.offset + i] = format!("{}.{}", src.alias, c.name);
+        }
+    }
     let c = cost::select_costs(s, stats, settings);
 
     let mut depth = 0;

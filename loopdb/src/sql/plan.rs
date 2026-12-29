@@ -649,13 +649,7 @@ fn max_col(e: &BExpr) -> Option<usize> {
     m
 }
 
-fn min_col(e: &BExpr) -> Option<usize> {
-    let mut m: Option<usize> = None;
-    visit_cols(e, &mut |i| m = Some(m.map_or(i, |x| x.min(i))));
-    m
-}
-
-fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
+pub(super) fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
     match e {
         BExpr::Col(i) => f(*i),
         BExpr::Const(_) | BExpr::Param(_) => {}
@@ -677,19 +671,25 @@ fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
 /// Every access path `table` (columns from `offset`) could use: each key
 /// (primary key, secondary indexes) that some conjunct can drive, then a
 /// full scan. A conjunct can drive a key range if its other side only uses
-/// columns before `offset` (outer tables of a join), constants or
+/// `known` columns (of tables joined before this one), constants or
 /// parameters. `for_order`: also offer whole-index scans, which read no
-/// fewer rows but return them in index order (ORDER BY ... LIMIT).
+/// fewer rows but return them in index order (ORDER BY ... LIMIT, or a
+/// merge join's outer side).
 ///
 /// The planner keeps the cheapest by cost (`cost.rs`); ties go to the
 /// earlier candidate, so to an index over the full scan.
-fn access_candidates(
+pub(super) fn access_candidates(
     table: &TableDef,
     offset: usize,
     conjuncts: &[BExpr],
     for_order: bool,
+    known_col: &dyn Fn(usize) -> bool,
 ) -> Vec<Access> {
-    let known = |e: &BExpr| max_col(e).is_none_or(|m| m < offset);
+    let known = |e: &BExpr| {
+        let mut all = true;
+        visit_cols(e, &mut |c| all &= known_col(c));
+        all
+    };
     // Find `Col(offset + c) <op> e` with `e` known; returns (op, e).
     let find = |c: usize, ops: &[BinOp]| -> Vec<(BinOp, BExpr)> {
         let mut v = Vec::new();
@@ -753,7 +753,7 @@ fn access_candidates(
 
 /// Statistics of `tables` not loaded yet. Read from the catalog in the
 /// statement's own snapshot, so a plan never mixes two ANALYZE runs.
-fn load_stats<'a>(
+pub(super) fn load_stats<'a>(
     tx: &impl PageRead,
     env: &PlanEnv,
     tables: impl IntoIterator<Item = &'a TableDef>,
@@ -775,7 +775,11 @@ fn load_stats<'a>(
 /// full scan's rows, in the same order, so it never costs more (unless
 /// the session disabled index scans and not full scans). Planning such
 /// queries (`WHERE id = $1`, `WHERE id BETWEEN ..`) reads no statistics.
-fn prune_dominated(table: &TableDef, settings: &cost::Settings, cands: &mut Vec<Access>) {
+pub(super) fn prune_dominated(
+    table: &TableDef,
+    settings: &cost::Settings,
+    cands: &mut Vec<Access>,
+) {
     if let Some(i) = cands.iter().position(|a| cost::unique_lookup(table, a)) {
         *cands = vec![cands.swap_remove(i)];
         return;
@@ -792,8 +796,13 @@ fn prune_dominated(table: &TableDef, settings: &cost::Settings, cands: &mut Vec<
 /// join can apply once, while reading the table. A LEFT JOIN's WHERE
 /// conjuncts are not among them: they filter after null-extension, and an
 /// inner row they reject still counts as a match.
-fn local_conds(src: &Source) -> Vec<BExpr> {
-    let local = |c: &&BExpr| min_col(c).is_none_or(|m| m >= src.offset);
+pub(super) fn local_conds(src: &Source) -> Vec<BExpr> {
+    let own = src.offset..src.offset + src.table.columns.len();
+    let local = |c: &&BExpr| {
+        let mut all = true;
+        visit_cols(c, &mut |i| all &= own.contains(&i));
+        all
+    };
     let mut v: Vec<BExpr> = src.on.iter().filter(local).cloned().collect();
     if src.kind == JoinKind::Inner {
         v.extend(src.filters.iter().filter(local).cloned());
@@ -802,10 +811,16 @@ fn local_conds(src: &Source) -> Vec<BExpr> {
 }
 
 /// `outer_col = inner_col` conjuncts usable as join keys: `(position in the
-/// combined row, column of this table)`. Same type on both sides only:
-/// then `Value` equality is SQL `=`, so hashing and sorting by the raw
-/// values never miss a match.
-fn equi_keys(src: &Source, usable: &[BExpr], types: &[DataType]) -> Vec<(usize, usize)> {
+/// combined row, column of this table)`, the outer column `known` (of a
+/// table joined before). Same type on both sides only: then `Value`
+/// equality is SQL `=`, so hashing and sorting by the raw values never
+/// miss a match.
+pub(super) fn equi_keys(
+    src: &Source,
+    usable: &[BExpr],
+    types: &[DataType],
+    known: &dyn Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
     let inner = src.offset..src.offset + src.table.columns.len();
     let mut keys: Vec<(usize, usize)> = Vec::new();
     for c in usable {
@@ -815,9 +830,9 @@ fn equi_keys(src: &Source, usable: &[BExpr], types: &[DataType]) -> Vec<(usize, 
         let (BExpr::Col(a), BExpr::Col(b)) = (&**l, &**r) else {
             continue;
         };
-        let (o, i) = if inner.contains(b) && *a < src.offset {
+        let (o, i) = if inner.contains(b) && known(*a) {
             (*a, *b)
-        } else if inner.contains(a) && *b < src.offset {
+        } else if inner.contains(a) && known(*b) {
             (*b, *a)
         } else {
             continue;
@@ -829,29 +844,30 @@ fn equi_keys(src: &Source, usable: &[BExpr], types: &[DataType]) -> Vec<(usize, 
     keys
 }
 
-/// Every way to join `src` (not the first table) to the rows before it:
-/// nested loop over each of `nested` (access paths that may use outer
-/// columns), then hash and merge joins over each path that reads the
-/// table once. Merge only on a key from the first table (`first_width`
-/// columns), whose scan order the outer rows keep.
-fn join_candidates(
+/// Every way to join `src` (not the first table) to the rows before it
+/// (whose columns are `known`): nested loop over each of `nested` (access
+/// paths that may use outer columns), then hash and merge joins over each
+/// path that reads the table once. A merge join is only valid if the
+/// first table is read in its outer key's order (`merges_valid`); the
+/// caller checks.
+pub(super) fn join_candidates(
     src: &Source,
     usable: &[BExpr],
     types: &[DataType],
     settings: &cost::Settings,
-    first_width: usize,
+    known: &dyn Fn(usize) -> bool,
     nested: Vec<Access>,
 ) -> Vec<(JoinMethod, Access)> {
     let mut out: Vec<(JoinMethod, Access)> = nested
         .into_iter()
         .map(|a| (JoinMethod::NestedLoop, a))
         .collect();
-    let keys = equi_keys(src, usable, types);
+    let keys = equi_keys(src, usable, types, known);
     if keys.is_empty() {
         return out;
     }
     let build_filter = local_conds(src);
-    let mut once = access_candidates(&src.table, src.offset, &build_filter, false);
+    let mut once = access_candidates(&src.table, src.offset, &build_filter, false, &|_| false);
     prune_dominated(&src.table, settings, &mut once);
     for a in once {
         out.push((
@@ -862,7 +878,7 @@ fn join_candidates(
             },
             a.clone(),
         ));
-        for &(o, i) in keys.iter().filter(|k| k.0 < first_width) {
+        for &(o, i) in &keys {
             out.push((
                 JoinMethod::Merge {
                     outer: o,
@@ -883,7 +899,7 @@ fn choose_dml_access(
     table: &TableDef,
     conjuncts: &[BExpr],
 ) -> Result<Access> {
-    let mut cands = access_candidates(table, 0, conjuncts, false);
+    let mut cands = access_candidates(table, 0, conjuncts, false, &|_| false);
     prune_dominated(table, &env.settings, &mut cands);
     if cands.len() == 1 {
         return Ok(cands.remove(0));
@@ -942,8 +958,8 @@ pub fn merges_valid(p: &SelectPlan) -> bool {
     p.sources.iter().all(|src| match &src.method {
         JoinMethod::Merge { outer, .. } => {
             let first = &p.sources[0];
-            *outer < first.table.columns.len()
-                && scan_ordered_by(&first.table, &first.access, *outer)
+            (first.offset..first.offset + first.table.columns.len()).contains(outer)
+                && scan_ordered_by(&first.table, &first.access, *outer - first.offset)
         }
         _ => true,
     })
@@ -961,7 +977,7 @@ pub fn merges_valid(p: &SelectPlan) -> bool {
 /// (PostgreSQL's ASC NULLS LAST). So each ordering column must be unable to
 /// be NULL in the result: NOT NULL, part of the primary key, or the column
 /// the range bounds (`k > 5` rejects NULL rows).
-fn order_satisfied(p: &SelectPlan, grouped: bool) -> bool {
+pub(super) fn order_satisfied(p: &SelectPlan, grouped: bool) -> bool {
     if p.order.is_empty() {
         return true;
     }
@@ -1418,23 +1434,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         }
     }
 
-    // 4. Conditions each table's access path may use. Inner joins may use
-    //    WHERE conjuncts too; a LEFT JOIN's inner side may only use its ON
-    //    clause (a WHERE conjunct there filters after null-extension). The
-    //    path itself is chosen last (step 9), once ORDER BY and LIMIT are
-    //    known: they change which path is cheapest.
-    let usable: Vec<Vec<BExpr>> = planned
-        .iter()
-        .map(|src| {
-            let mut u = src.on.clone();
-            if src.kind == JoinKind::Inner {
-                u.extend(src.filters.iter().cloned());
-            }
-            u
-        })
-        .collect();
-
-    // 5. Aggregation.
+    // 4. Aggregation.
     let grouped = !s.group_by.is_empty()
         || s.having.is_some()
         || s.items
@@ -1460,7 +1460,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         });
     }
 
-    // 6. Output list.
+    // 5. Output list.
     let mut outputs = Vec::new();
     let mut columns = Vec::new();
     for item in &s.items {
@@ -1517,7 +1517,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         None => None,
     };
 
-    // 7. ORDER BY: output position (`ORDER BY 2`), output alias, or expression.
+    // 6. ORDER BY: output position (`ORDER BY 2`), output alias, or expression.
     let mut order = Vec::new();
     for o in &s.order_by {
         let key = match &o.expr {
@@ -1590,101 +1590,10 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         offset,
     };
 
-    // 9. Access paths, by cost. For each table, every candidate is costed
-    //    as part of the whole query (`cost::select_costs`): a path that
-    //    returns rows in ORDER BY order saves the sort, and under a LIMIT
-    //    it stops early. In a nested loop the choice for one table does not
-    //    change the others' costs, so choosing one table at a time, outer
-    //    first, finds the cheapest combination.
-    let for_order = plan.sources.len() == 1 && !grouped && !plan.order.is_empty();
-    let first_width = plan.sources.first().map_or(0, |s| s.table.columns.len());
-    let mut cands: Vec<Vec<(JoinMethod, Access)>> = Vec::new();
-    // "Interesting orders" (System R): a first-table order some later
-    // merge join could use is worth offering, so whole-index scans of the
-    // first table are candidates when a later table joins on its columns.
-    let merge_keys_on_first = plan.sources.iter().zip(&usable).skip(1).any(|(src, u)| {
-        equi_keys(src, u, &input_types)
-            .iter()
-            .any(|&(o, _)| o < first_width)
-    });
-    for (k, (src, u)) in plan.sources.iter().zip(&usable).enumerate() {
-        let ordered = for_order || (k == 0 && merge_keys_on_first);
-        let mut nested = access_candidates(&src.table, src.offset, u, ordered);
-        // One row by its unique key, or a primary-key range nothing else
-        // competes with: chosen without statistics (`WHERE id = $1`).
-        prune_dominated(&src.table, &env.settings, &mut nested);
-        cands.push(if k == 0 {
-            nested
-                .into_iter()
-                .map(|a| (JoinMethod::NestedLoop, a))
-                .collect()
-        } else {
-            join_candidates(src, u, &input_types, &env.settings, first_width, nested)
-        });
-    }
-    // Start from nested loops over the last nested-loop path (the full
-    // scan unless pruned): always a valid plan.
-    for (src, c) in plan.sources.iter_mut().zip(&cands) {
-        if let Some((m, a)) = c.iter().rfind(|(m, _)| *m == JoinMethod::NestedLoop) {
-            src.method = m.clone();
-            src.access = a.clone();
-        }
-    }
-    if cands.iter().any(|c| c.len() > 1) {
-        let mut stats = cost::Stats::new();
-        load_stats(tx, env, plan.sources.iter().map(|s| &s.table), &mut stats)?;
-        // Given the first table's path, every later table's choice is
-        // independent of the others: row counts do not depend on methods,
-        // a level's cost depends only on the rows before it and its own
-        // choice, and whether a merge join is possible depends only on the
-        // first table's order. So: for each first-table path, the cheapest
-        // choice for each later table, one at a time; keep the cheapest
-        // whole query. Exact, and |first| × Σ|others| costings. Ties go to
-        // the earlier candidate. Join order stays as written (M4).
-        let cost_of = |plan: &mut SelectPlan| {
-            plan.sort_needed = !order_satisfied(plan, grouped);
-            cost::select_costs(plan, &stats, &env.settings).top.total
-        };
-        let mut best: Option<(f64, Vec<(JoinMethod, Access)>)> = None;
-        for first in &cands[0] {
-            plan.sources[0].method = first.0.clone();
-            plan.sources[0].access = first.1.clone();
-            for k in 1..cands.len() {
-                let mut level: Option<(f64, &(JoinMethod, Access))> = None;
-                for cand in &cands[k] {
-                    plan.sources[k].method = cand.0.clone();
-                    plan.sources[k].access = cand.1.clone();
-                    if !merges_valid(&plan) {
-                        continue;
-                    }
-                    let t = cost_of(&mut plan);
-                    if level.as_ref().is_none_or(|(b, _)| t < *b) {
-                        level = Some((t, cand));
-                    }
-                }
-                // A nested loop is always valid, so some candidate is.
-                let (_, (m, a)) = level.expect("a valid candidate");
-                plan.sources[k].method = m.clone();
-                plan.sources[k].access = a.clone();
-            }
-            let t = cost_of(&mut plan);
-            if best.as_ref().is_none_or(|(b, _)| t < *b) {
-                let choice = plan
-                    .sources
-                    .iter()
-                    .map(|s| (s.method.clone(), s.access.clone()))
-                    .collect();
-                best = Some((t, choice));
-            }
-        }
-        if let Some((_, choice)) = best {
-            for (src, (m, a)) in plan.sources.iter_mut().zip(choice) {
-                src.method = m;
-                src.access = a;
-            }
-        }
-    }
-    plan.sort_needed = !order_satisfied(&plan, grouped);
+    // 7. Join order, join methods and access paths, by cost
+    //    (`join_order.rs`): ORDER BY and LIMIT are known now, and they
+    //    change which choice is cheapest.
+    super::join_order::choose(tx, env, &mut plan, grouped, &input_types)?;
     Ok(Plan {
         kind: PlanKind::Select(plan),
         columns,

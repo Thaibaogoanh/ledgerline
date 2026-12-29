@@ -346,7 +346,7 @@ Client phải sẵn sàng thử lại khi gặp `40001`. Quy tắc này đúng c
 |---|---|---|
 | Chỉ ba kiểu dữ liệu | Đủ cho sổ cái (tiền là BIGINT đơn vị nhỏ nhất) | `NUMERIC` (số thập phân chính xác), `TIMESTAMPTZ`, `BYTEA` |
 | Join chỉ có nested loop (đến M3) | Với index trên khóa join thì là index nested loop, đủ nhanh cho OLTP | Đã thêm hash join và merge join, chọn theo chi phí: [loopdb 18](18-join-methods.md) |
-| Planner dựa trên luật, không có thống kê | Dự đoán được, dễ giải thích | Đã có: thống kê ([16](16-statistics.md)), cost model ([17](17-cost-model.md)). Còn: đổi thứ tự join (M4) |
+| Planner dựa trên luật, không có thống kê | Dự đoán được, dễ giải thích | Đã có: thống kê ([16](16-statistics.md)), cost model ([17](17-cost-model.md)). Thứ tự join theo chi phí ([19](19-join-order.md)) |
 | Không có subquery, CTE, UNION, DISTINCT, window | Back-office không cần ở giai đoạn 3 | Thêm vào binder như các toán tử mới |
 | `DROP TABLE` không thu hồi trang | Không có free list (doc 01 §8) | Free list trong trang meta |
 | Mỗi câu lệnh parse và plan lại; catalog đọc lại mỗi lần | Đơn giản; prepared statement của giao thức vẫn tránh được parse ở client | Cache plan theo phiên bản schema |

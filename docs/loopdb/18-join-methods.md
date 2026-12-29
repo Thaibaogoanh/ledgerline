@@ -73,7 +73,7 @@ Kết quả: 4,7 → 1,2 đơn vị một dòng ở 50.000 dòng, 6,9 → 3,1 �
 
 ### 3.4 Phía nào được băm
 
-Luôn là bảng **sau** trong `FROM`. PostgreSQL băm bảng nhỏ hơn. loopdb chưa đổi được thứ tự join, đó là M4. EXPLAIN ở §7 cho thấy cái giá: `customers JOIN orders` băm 100.000 đơn hàng để tra bằng 10.000 khách hàng, thay vì ngược lại.
+Luôn là bảng **sau** trong thứ tự join. PostgreSQL băm bảng nhỏ hơn. Lúc viết bài này loopdb chưa đổi được thứ tự join; từ M4 planner chọn thứ tự, nên chọn được cả phía băm ([loopdb 19](19-join-order.md) §7). EXPLAIN ở §7 cho thấy cái giá: `customers JOIN orders` băm 100.000 đơn hàng để tra bằng 10.000 khách hàng, thay vì ngược lại.
 
 ## 4. Merge join
 
@@ -155,7 +155,7 @@ Sửa bằng một nhận xét làm cho tìm kiếm chính xác: **khi đã cố
 - Chi phí tầng k chỉ phụ thuộc số dòng đến nó và lựa chọn của chính nó.
 - Merge có hợp lệ hay không chỉ phụ thuộc thứ tự của bảng 0.
 
-Vậy: với mỗi ứng viên của bảng 0, chọn rẻ nhất cho từng bảng sau, rồi giữ tổng rẻ nhất. Số lần tính chi phí là `|ứng viên bảng 0| × Σ|ứng viên bảng sau|`, không phải tích của mọi tầng. Điều này còn đúng chừng nào thứ tự join cố định. M4 đổi thứ tự join, khi đó số dòng đến mỗi tầng phụ thuộc thứ tự, và cần quy hoạch động.
+Vậy: với mỗi ứng viên của bảng 0, chọn rẻ nhất cho từng bảng sau, rồi giữ tổng rẻ nhất. Số lần tính chi phí là `|ứng viên bảng 0| × Σ|ứng viên bảng sau|`, không phải tích của mọi tầng. Điều này còn đúng chừng nào thứ tự join cố định. M4 đổi thứ tự join, khi đó số dòng đến mỗi tầng phụ thuộc thứ tự, và cần quy hoạch động ([loopdb 19](19-join-order.md)).
 
 ## 7. Đọc EXPLAIN
 
@@ -181,7 +181,7 @@ HashAggregate  (group: c.region)  (cost=409876.31..409876.31 rows=20)
             ->  Seq Scan on orders o  (cost=0.00..80000.00 rows=100000)
 ```
 
-Mọi đơn của mọi khách: hash join. Chi phí khởi động của `Hash Join` (280.000) là cả bảng băm: 80.000 để đọc `orders` cộng 100.000 × `HASH_BUILD`. Bảng băm là `orders`, bảng lớn hơn (§3.4, M4).
+Mọi đơn của mọi khách: hash join. Chi phí khởi động của `Hash Join` (280.000) là cả bảng băm: 80.000 để đọc `orders` cộng 100.000 × `HASH_BUILD`. Bảng băm là `orders`, bảng lớn hơn (§3.4). Từ M4 ([loopdb 19](19-join-order.md)), planner có thể join `orders` trước và băm `customers`.
 
 ```
 EXPLAIN SELECT c.name, o.amount FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status = 'open';
@@ -218,7 +218,7 @@ Như PostgreSQL, và như ba công tắc của M2: tắt là cộng `DISABLED = 
 ## 10. Giới hạn (cố ý)
 
 - **Không giới hạn bộ nhớ.** Hash và merge giữ cả bảng trong (sau lọc) trong RAM. Một join trên bảng 10 GB sẽ dùng hơn 10 GB. Cần `work_mem` và chia batch (bài tập 1).
-- **Phía được băm cố định** theo thứ tự viết (M4).
+- **Phía được băm cố định** theo thứ tự viết. Đã gỡ ở M4 ([loopdb 19](19-join-order.md)): planner chọn thứ tự join.
 - **Merge chỉ trên một khóa**, từ bảng đầu tiên.
 - **Khóa chỉ là cột**: `a.x + 1 = b.y` không làm khóa băm được.
 - Thời gian đo trên WSL nhiễu 30–50%; các hằng số "tra" và "bước merge" nhỏ hơn độ nhiễu.

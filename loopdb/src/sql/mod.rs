@@ -9,6 +9,7 @@
 //! | `plan`    | name resolution, parameter types, access paths |
 //! | `exec`    | expression evaluation, scans, joins, aggregates, DML |
 //! | `cost`    | cost model: what each access path, sort and join costs |
+//! | `join_order` | join order, methods and access paths by cost (subset DP) |
 //! | `explain` | plan → text |
 //! | `session` | transaction state machine (what a connection sees) |
 //! | `stats`   | ANALYZE statistics and row-count estimates |
@@ -20,6 +21,7 @@ pub mod catalog;
 pub mod cost;
 pub mod exec;
 mod explain;
+mod join_order;
 pub mod lexer;
 pub mod parser;
 pub mod plan;

@@ -233,12 +233,19 @@ fn joins_aggregates_and_limits_are_estimated() {
     }
     ok(&mut s, "ANALYZE");
 
-    // a drives, b is scanned per row of a: 20000 × 1/1000 = 20 per loop.
+    // The joined row count does not depend on the join method (every
+    // method checks the same conditions).
     let q = "SELECT * FROM a JOIN b ON b.a_id = a.id";
-    let plan = explain(&mut s, q);
-    eprintln!("{}", plan.join("\n"));
+    let by_cost = estimate(&mut s, q, "Join");
+    // Rows per loop of a nested loop's inner side: forced (a hash or merge
+    // join reads its inner table once and is cheaper here).
+    ok(&mut s, "SET enable_hashjoin = off");
+    ok(&mut s, "SET enable_mergejoin = off");
+
+    // a drives, b is scanned per row of a: 20000 × 1/1000 = 20 per loop.
     let joined = estimate(&mut s, q, "Nested Loop");
     assert!(q_error(joined, 20_000.0) < 1.1, "{joined}");
+    assert_eq!(joined, by_cost);
     assert_eq!(estimate(&mut s, q, "Seq Scan on b"), 20.0);
 
     // b drives, a is found by its primary key: exactly one row per loop.

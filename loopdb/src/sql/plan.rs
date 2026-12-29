@@ -95,11 +95,44 @@ pub struct Source {
     /// Position of this table's first column in the combined row.
     pub offset: usize,
     pub kind: JoinKind,
+    /// How this table is joined to the rows before it (always
+    /// `NestedLoop` for the first table).
+    pub method: JoinMethod,
+    /// Nested loop: read per outer row, may use outer columns. Hash and
+    /// merge: read once, uses constants only.
     pub access: Access,
     /// Conditions checked once this table's columns are in the row:
     /// the ON clause, plus WHERE conjuncts pushed down to this level.
     pub on: Vec<BExpr>,
     pub filters: Vec<BExpr>,
+}
+
+/// Join algorithms. Every one checks all of `on` and `filters` on each
+/// candidate row, as the nested loop does; the keys only decide which
+/// inner rows are candidates. So a key must never miss a row SQL `=`
+/// would match: keys are columns of the same type on both sides, where
+/// `Value` equality is SQL equality, and NULL keys match nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinMethod {
+    /// For each outer row, read this table through `access`.
+    NestedLoop,
+    /// Read this table once into a hash table on `inner` (column numbers
+    /// of this table); probe it with the `outer` columns of each outer
+    /// row (positions in the combined row).
+    Hash {
+        outer: Vec<usize>,
+        inner: Vec<usize>,
+        /// Conditions on this table alone, applied while building.
+        build_filter: Vec<BExpr>,
+    },
+    /// Read this table once, sorted on `inner`; the outer rows arrive in
+    /// `outer` order (a column of the first table that its access path
+    /// returns in order), so one forward pass over both finds every match.
+    Merge {
+        outer: usize,
+        inner: usize,
+        build_filter: Vec<BExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -616,6 +649,12 @@ fn max_col(e: &BExpr) -> Option<usize> {
     m
 }
 
+fn min_col(e: &BExpr) -> Option<usize> {
+    let mut m: Option<usize> = None;
+    visit_cols(e, &mut |i| m = Some(m.map_or(i, |x| x.min(i))));
+    m
+}
+
 fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
     match e {
         BExpr::Col(i) => f(*i),
@@ -749,6 +788,94 @@ fn prune_dominated(table: &TableDef, settings: &cost::Settings, cands: &mut Vec<
     }
 }
 
+/// Conditions on this table alone (no outer column): what a hash or merge
+/// join can apply once, while reading the table. A LEFT JOIN's WHERE
+/// conjuncts are not among them: they filter after null-extension, and an
+/// inner row they reject still counts as a match.
+fn local_conds(src: &Source) -> Vec<BExpr> {
+    let local = |c: &&BExpr| min_col(c).is_none_or(|m| m >= src.offset);
+    let mut v: Vec<BExpr> = src.on.iter().filter(local).cloned().collect();
+    if src.kind == JoinKind::Inner {
+        v.extend(src.filters.iter().filter(local).cloned());
+    }
+    v
+}
+
+/// `outer_col = inner_col` conjuncts usable as join keys: `(position in the
+/// combined row, column of this table)`. Same type on both sides only:
+/// then `Value` equality is SQL `=`, so hashing and sorting by the raw
+/// values never miss a match.
+fn equi_keys(src: &Source, usable: &[BExpr], types: &[DataType]) -> Vec<(usize, usize)> {
+    let inner = src.offset..src.offset + src.table.columns.len();
+    let mut keys: Vec<(usize, usize)> = Vec::new();
+    for c in usable {
+        let BExpr::Bin(BinOp::Eq, l, r) = c else {
+            continue;
+        };
+        let (BExpr::Col(a), BExpr::Col(b)) = (&**l, &**r) else {
+            continue;
+        };
+        let (o, i) = if inner.contains(b) && *a < src.offset {
+            (*a, *b)
+        } else if inner.contains(a) && *b < src.offset {
+            (*b, *a)
+        } else {
+            continue;
+        };
+        if types[o] == types[i] && !keys.iter().any(|&(_, x)| x == i - src.offset) {
+            keys.push((o, i - src.offset));
+        }
+    }
+    keys
+}
+
+/// Every way to join `src` (not the first table) to the rows before it:
+/// nested loop over each of `nested` (access paths that may use outer
+/// columns), then hash and merge joins over each path that reads the
+/// table once. Merge only on a key from the first table (`first_width`
+/// columns), whose scan order the outer rows keep.
+fn join_candidates(
+    src: &Source,
+    usable: &[BExpr],
+    types: &[DataType],
+    settings: &cost::Settings,
+    first_width: usize,
+    nested: Vec<Access>,
+) -> Vec<(JoinMethod, Access)> {
+    let mut out: Vec<(JoinMethod, Access)> = nested
+        .into_iter()
+        .map(|a| (JoinMethod::NestedLoop, a))
+        .collect();
+    let keys = equi_keys(src, usable, types);
+    if keys.is_empty() {
+        return out;
+    }
+    let build_filter = local_conds(src);
+    let mut once = access_candidates(&src.table, src.offset, &build_filter, false);
+    prune_dominated(&src.table, settings, &mut once);
+    for a in once {
+        out.push((
+            JoinMethod::Hash {
+                outer: keys.iter().map(|k| k.0).collect(),
+                inner: keys.iter().map(|k| k.1).collect(),
+                build_filter: build_filter.clone(),
+            },
+            a.clone(),
+        ));
+        for &(o, i) in keys.iter().filter(|k| k.0 < first_width) {
+            out.push((
+                JoinMethod::Merge {
+                    outer: o,
+                    inner: i,
+                    build_filter: build_filter.clone(),
+                },
+                a.clone(),
+            ));
+        }
+    }
+    out
+}
+
 /// The path for a single-table UPDATE or DELETE: the cheapest scan.
 fn choose_dml_access(
     tx: &impl PageRead,
@@ -774,6 +901,54 @@ fn choose_dml_access(
     Ok(best.map_or(Access::FullScan, |(_, a)| a))
 }
 
+/// The order a scan returns rows in: `(key columns, eq_len, ranged)`. Rows
+/// come in key-column order (table column numbers); the first `eq_len`
+/// are fixed by `=`; `ranged`: the column after them is bounded (so that
+/// one has no NULLs). A table without a primary key has no key columns:
+/// its full scan is in hidden row id order.
+pub fn scan_order(t: &TableDef, access: &Access) -> (Vec<usize>, usize, bool) {
+    match access {
+        Access::FullScan => (t.pk.clone(), 0, false),
+        Access::Key {
+            index,
+            eq,
+            lower,
+            upper,
+        } => {
+            // An index entry is `index key ++ primary key`.
+            let mut cols = match index {
+                None => Vec::new(),
+                Some(i) => t.indexes[*i].columns.clone(),
+            };
+            cols.extend(&t.pk);
+            (cols, eq.len(), lower.is_some() || upper.is_some())
+        }
+    }
+}
+
+/// Does `access` return the rows of `t` in ascending order of column `c`
+/// (NULLs anywhere: a join key that is NULL matches nothing)?
+pub fn scan_ordered_by(t: &TableDef, access: &Access, c: usize) -> bool {
+    let (key_cols, eq_len, _) = scan_order(t, access);
+    let eq_len = eq_len.min(key_cols.len());
+    key_cols[..eq_len].contains(&c) || key_cols.get(eq_len) == Some(&c)
+}
+
+/// Every merge join's outer rows arrive in key order. Rows reach a join
+/// level in the order the first table produced them (no join method
+/// reorders its outer side), so it is enough that the first table's scan
+/// is ordered by the key.
+pub fn merges_valid(p: &SelectPlan) -> bool {
+    p.sources.iter().all(|src| match &src.method {
+        JoinMethod::Merge { outer, .. } => {
+            let first = &p.sources[0];
+            *outer < first.table.columns.len()
+                && scan_ordered_by(&first.table, &first.access, *outer)
+        }
+        _ => true,
+    })
+}
+
 /// Does the access path already return rows in ORDER BY order? Only a
 /// single table, not grouped, ascending keys.
 ///
@@ -795,22 +970,7 @@ fn order_satisfied(p: &SelectPlan, grouped: bool) -> bool {
     }
     let src = &p.sources[0];
     let t = &src.table;
-    let (key_cols, eq_len, ranged): (Vec<usize>, usize, bool) = match &src.access {
-        Access::FullScan => (t.pk.clone(), 0, false),
-        Access::Key {
-            index,
-            eq,
-            lower,
-            upper,
-        } => {
-            let mut cols = match index {
-                None => Vec::new(),
-                Some(i) => t.indexes[*i].columns.clone(),
-            };
-            cols.extend(&t.pk);
-            (cols, eq.len(), lower.is_some() || upper.is_some())
-        }
-    };
+    let (key_cols, eq_len, ranged) = scan_order(t, &src.access);
     // A table without a primary key is in hidden row id order: `key_cols`
     // is empty for a full scan, so no ORDER BY column matches below.
     let mut next = eq_len;
@@ -1225,6 +1385,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
             alias,
             offset,
             kind,
+            method: JoinMethod::NestedLoop,
             access: Access::FullScan,
             on: on_conj,
             filters: Vec::new(),
@@ -1415,7 +1576,6 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     } else {
         Some(and_all(residual))
     };
-    let _ = input_types;
     let mut plan = SelectPlan {
         sources: planned,
         width,
@@ -1437,36 +1597,90 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     //    change the others' costs, so choosing one table at a time, outer
     //    first, finds the cheapest combination.
     let for_order = plan.sources.len() == 1 && !grouped && !plan.order.is_empty();
-    let mut cands: Vec<Vec<Access>> = plan
-        .sources
-        .iter()
-        .zip(&usable)
-        .map(|(src, u)| access_candidates(&src.table, src.offset, u, for_order))
-        .collect();
-    for (src, c) in plan.sources.iter().zip(cands.iter_mut()) {
-        prune_dominated(&src.table, &env.settings, c);
+    let first_width = plan.sources.first().map_or(0, |s| s.table.columns.len());
+    let mut cands: Vec<Vec<(JoinMethod, Access)>> = Vec::new();
+    // "Interesting orders" (System R): a first-table order some later
+    // merge join could use is worth offering, so whole-index scans of the
+    // first table are candidates when a later table joins on its columns.
+    let merge_keys_on_first = plan.sources.iter().zip(&usable).skip(1).any(|(src, u)| {
+        equi_keys(src, u, &input_types)
+            .iter()
+            .any(|&(o, _)| o < first_width)
+    });
+    for (k, (src, u)) in plan.sources.iter().zip(&usable).enumerate() {
+        let ordered = for_order || (k == 0 && merge_keys_on_first);
+        let mut nested = access_candidates(&src.table, src.offset, u, ordered);
+        // One row by its unique key, or a primary-key range nothing else
+        // competes with: chosen without statistics (`WHERE id = $1`).
+        prune_dominated(&src.table, &env.settings, &mut nested);
+        cands.push(if k == 0 {
+            nested
+                .into_iter()
+                .map(|a| (JoinMethod::NestedLoop, a))
+                .collect()
+        } else {
+            join_candidates(src, u, &input_types, &env.settings, first_width, nested)
+        });
     }
+    // Start from nested loops over the last nested-loop path (the full
+    // scan unless pruned): always a valid plan.
     for (src, c) in plan.sources.iter_mut().zip(&cands) {
-        src.access = c.last().cloned().unwrap_or(Access::FullScan);
+        if let Some((m, a)) = c.iter().rfind(|(m, _)| *m == JoinMethod::NestedLoop) {
+            src.method = m.clone();
+            src.access = a.clone();
+        }
     }
     if cands.iter().any(|c| c.len() > 1) {
         let mut stats = cost::Stats::new();
         load_stats(tx, env, plan.sources.iter().map(|s| &s.table), &mut stats)?;
-        for (k, c) in cands.into_iter().enumerate() {
-            if c.len() == 1 {
-                continue;
-            }
-            let mut best: Option<(f64, Access)> = None;
-            for a in c {
-                plan.sources[k].access = a.clone();
-                plan.sort_needed = !order_satisfied(&plan, grouped);
-                let total = cost::select_costs(&plan, &stats, &env.settings).top.total;
-                if best.as_ref().is_none_or(|(b, _)| total < *b) {
-                    best = Some((total, a));
+        // Given the first table's path, every later table's choice is
+        // independent of the others: row counts do not depend on methods,
+        // a level's cost depends only on the rows before it and its own
+        // choice, and whether a merge join is possible depends only on the
+        // first table's order. So: for each first-table path, the cheapest
+        // choice for each later table, one at a time; keep the cheapest
+        // whole query. Exact, and |first| × Σ|others| costings. Ties go to
+        // the earlier candidate. Join order stays as written (M4).
+        let cost_of = |plan: &mut SelectPlan| {
+            plan.sort_needed = !order_satisfied(plan, grouped);
+            cost::select_costs(plan, &stats, &env.settings).top.total
+        };
+        let mut best: Option<(f64, Vec<(JoinMethod, Access)>)> = None;
+        for first in &cands[0] {
+            plan.sources[0].method = first.0.clone();
+            plan.sources[0].access = first.1.clone();
+            for k in 1..cands.len() {
+                let mut level: Option<(f64, &(JoinMethod, Access))> = None;
+                for cand in &cands[k] {
+                    plan.sources[k].method = cand.0.clone();
+                    plan.sources[k].access = cand.1.clone();
+                    if !merges_valid(&plan) {
+                        continue;
+                    }
+                    let t = cost_of(&mut plan);
+                    if level.as_ref().is_none_or(|(b, _)| t < *b) {
+                        level = Some((t, cand));
+                    }
                 }
+                // A nested loop is always valid, so some candidate is.
+                let (_, (m, a)) = level.expect("a valid candidate");
+                plan.sources[k].method = m.clone();
+                plan.sources[k].access = a.clone();
             }
-            if let Some((_, a)) = best {
-                plan.sources[k].access = a;
+            let t = cost_of(&mut plan);
+            if best.as_ref().is_none_or(|(b, _)| t < *b) {
+                let choice = plan
+                    .sources
+                    .iter()
+                    .map(|s| (s.method.clone(), s.access.clone()))
+                    .collect();
+                best = Some((t, choice));
+            }
+        }
+        if let Some((_, choice)) = best {
+            for (src, (m, a)) in plan.sources.iter_mut().zip(choice) {
+                src.method = m;
+                src.access = a;
             }
         }
     }

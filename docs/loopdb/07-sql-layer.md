@@ -210,7 +210,7 @@ Bộ lọc dư thừa này tốn CPU, nhưng chi phí chính là đọc trang, v
 
 ### 5.3 Join và đẩy điều kiện xuống
 
-Join là **nested loop**, cây lệch trái: với mỗi dòng của bảng 0, duyệt các dòng khớp của bảng 1, và cứ thế.
+Join là **nested loop**, cây lệch trái: với mỗi dòng của bảng 0, duyệt các dòng khớp của bảng 1, và cứ thế. (Từ M3 còn có hash join và merge join, trong cùng khung đệ quy này: [loopdb 18](18-join-methods.md).)
 
 - Mỗi điều kiện con (conjunct) của WHERE được gắn vào **tầng sớm nhất** đã có đủ cột của nó. `a.owner = 'alice'` lọc ngay ở tầng `a`, trước khi đụng tới `entries`.
 - Với `INNER JOIN`, conjunct đó còn dùng được để chọn access path của bảng trong.
@@ -345,7 +345,7 @@ Client phải sẵn sàng thử lại khi gặp `40001`. Quy tắc này đúng c
 | Giới hạn | Vì sao chấp nhận | Hướng nâng cấp |
 |---|---|---|
 | Chỉ ba kiểu dữ liệu | Đủ cho sổ cái (tiền là BIGINT đơn vị nhỏ nhất) | `NUMERIC` (số thập phân chính xác), `TIMESTAMPTZ`, `BYTEA` |
-| Join chỉ có nested loop | Với index trên khóa join thì là index nested loop, đủ nhanh cho OLTP | Hash join khi không có index (dựng bảng băm phía nhỏ) |
+| Join chỉ có nested loop (đến M3) | Với index trên khóa join thì là index nested loop, đủ nhanh cho OLTP | Đã thêm hash join và merge join, chọn theo chi phí: [loopdb 18](18-join-methods.md) |
 | Planner dựa trên luật, không có thống kê | Dự đoán được, dễ giải thích | Đã có: thống kê ([16](16-statistics.md)), cost model ([17](17-cost-model.md)). Còn: đổi thứ tự join (M4) |
 | Không có subquery, CTE, UNION, DISTINCT, window | Back-office không cần ở giai đoạn 3 | Thêm vào binder như các toán tử mới |
 | `DROP TABLE` không thu hồi trang | Không có free list (doc 01 §8) | Free list trong trang meta |

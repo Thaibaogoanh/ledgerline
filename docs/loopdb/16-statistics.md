@@ -215,7 +215,7 @@ Hai dòng tệ nhất (`cat = 17`, `cat IN (1, 2, 3)`) là các giá trị hiế
 
 Bảng 60.000 dòng (lấy mẫu 30.000): trung vị 1,00, tệ nhất 1,35 (`cat IN (1, 2, 3)`, thật 80, ước lượng 108). `id >= 45000` ước lượng trong 10% của 15.000.
 
-Join (1.000 × 20.000 dòng): `Nested Loop (rows=20000)`, thật 20.000, ở cả hai thứ tự viết. Phía `a` tra theo khóa chính: `(rows=1)` mỗi vòng.
+Join (1.000 × 20.000 dòng, nested loop ép bằng `SET` từ M3, vì hash join rẻ hơn: [loopdb 18](18-join-methods.md)): `Nested Loop (rows=20000)`, thật 20.000, ở cả hai thứ tự viết. Phía `a` tra theo khóa chính: `(rows=1)` mỗi vòng.
 
 ## 11. So với hệ thống thật
 

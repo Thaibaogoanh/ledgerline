@@ -171,28 +171,127 @@ fn sources(
     out: &mut Vec<String>,
 ) {
     let src = &s.sources[k];
-    if k > 0 {
-        let kind = match src.kind {
-            JoinKind::Inner => "Nested Loop",
-            JoinKind::Left => "Nested Loop Left Join",
-        };
-        out.push(format!(
-            "{}{kind}{}",
-            pad(depth),
-            shown(c.joined_cost[k], c.joined_rows[k])
-        ));
-        sources(s, k - 1, depth + 1, names, c, out);
-    }
-    let d = if k > 0 { depth + 1 } else { depth };
     let mut conds = src.on.clone();
     conds.extend(src.filters.iter().cloned());
+    if k == 0 {
+        let (rows, cost) = (c.per_loop_rows[0], c.per_loop_cost[0]);
+        scan_line(
+            &src.alias,
+            &src.table,
+            &src.access,
+            &conds,
+            rows,
+            cost,
+            depth,
+            names,
+            out,
+        );
+        return;
+    }
+    let left = if src.kind == JoinKind::Left {
+        " Left"
+    } else {
+        ""
+    };
+    let key = |o: usize, i: usize| {
+        format!(
+            "{} = {}",
+            expr(&BExpr::Col(o), names),
+            expr(&BExpr::Col(src.offset + i), names)
+        )
+    };
+    let (title, pairs, read_with): (String, Vec<(usize, usize)>, &Vec<BExpr>) = match &src.method {
+        JoinMethod::NestedLoop => {
+            let title = if left.is_empty() {
+                "Nested Loop"
+            } else {
+                "Nested Loop Left Join"
+            };
+            (title.to_string(), Vec::new(), &conds)
+        }
+        JoinMethod::Hash {
+            outer,
+            inner,
+            build_filter,
+        } => (
+            format!("Hash{left} Join"),
+            outer.iter().copied().zip(inner.iter().copied()).collect(),
+            build_filter,
+        ),
+        JoinMethod::Merge {
+            outer,
+            inner,
+            build_filter,
+        } => (
+            format!("Merge{left} Join"),
+            vec![(*outer, *inner)],
+            build_filter,
+        ),
+    };
+    let cond = if pairs.is_empty() {
+        String::new()
+    } else {
+        let keys: Vec<String> = pairs.iter().map(|&(o, i)| key(o, i)).collect();
+        format!("  (cond: {})", keys.join(" AND "))
+    };
+    let is_key = |e: &BExpr| {
+        pairs.iter().any(|&(o, i)| {
+            let k = BExpr::Bin(
+                BinOp::Eq,
+                Box::new(BExpr::Col(o)),
+                Box::new(BExpr::Col(src.offset + i)),
+            );
+            cost::same_condition(&k, e)
+        })
+    };
+    out.push(format!(
+        "{}{title}{cond}{}",
+        pad(depth),
+        shown(c.joined_cost[k], c.joined_rows[k])
+    ));
+    if !matches!(src.method, JoinMethod::NestedLoop) {
+        // Checked on each candidate row, beyond the keys and what reading
+        // the table once applies (the executor checks those again too).
+        let rest: Vec<String> = conds
+            .iter()
+            .filter(|e| !is_key(e) && !read_with.iter().any(|b| b == *e))
+            .map(|e| expr(e, names))
+            .collect();
+        if !rest.is_empty() {
+            let indent = if depth == 0 { 2 } else { 6 * (depth - 1) + 6 };
+            out.push(format!(
+                "{}Join Filter: {}",
+                " ".repeat(indent),
+                rest.join(" AND ")
+            ));
+        }
+    }
+    sources(s, k - 1, depth + 1, names, c, out);
+    let mut d = depth + 1;
+    match (&src.method, &c.build[k]) {
+        (JoinMethod::Hash { .. }, Some((rows, cost))) => {
+            out.push(format!("{}Hash{}", pad(d), shown(*cost, *rows)));
+            d += 1;
+        }
+        (JoinMethod::Merge { inner, .. }, Some((rows, cost))) => {
+            let col = expr(&BExpr::Col(src.offset + inner), names);
+            out.push(format!(
+                "{}Sort  (key: {col}){}",
+                pad(d),
+                shown(*cost, *rows)
+            ));
+            d += 1;
+        }
+        _ => {}
+    }
+    let (rows, cost) = (c.per_loop_rows[k], c.per_loop_cost[k]);
     scan_line(
         &src.alias,
         &src.table,
         &src.access,
-        &conds,
-        c.per_loop_rows[k],
-        c.per_loop_cost[k],
+        read_with,
+        rows,
+        cost,
         d,
         names,
         out,

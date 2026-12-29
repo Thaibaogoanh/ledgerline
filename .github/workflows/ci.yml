@@ -278,7 +278,7 @@ jobs:
       - name: Build server
         run: cargo build --release --bin loopdb-server --bin loopdb-passwd
       - name: Differential test vs SQLite (20 seeds)
-        run: python3 tests/diff/sqlite_diff.py --server target/release/loopdb-server --seeds 20
+        run: python3 tests/diff/sqlite_diff.py --server target/release/loopdb-server --seeds 20 --require-all-joins
       - name: Cache pgjdbc
         # Maven Central rate-limits shared runners (HTTP 429).
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

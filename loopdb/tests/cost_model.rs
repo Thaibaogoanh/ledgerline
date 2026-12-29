@@ -493,7 +493,10 @@ fn close(got: (f64, f64), want: (f64, f64), what: &str) {
 /// otherwise go unchecked).
 #[test]
 fn explain_costs_follow_the_documented_formulas() {
-    use loopdb::sql::cost::{DESCENT_LEVEL, DISABLED, OPERATOR, ROW, SEQ_PAGE_MISS, SORT};
+    use loopdb::sql::cost::{
+        DESCENT_LEVEL, DISABLED, HASH_BUILD, HASH_PROBE, MATCH_ROW, MERGE_STEP, OPERATOR, ROW,
+        SEQ_PAGE_MISS, SORT,
+    };
     let dir = TempDir::new("cost-formulas");
     let cache = 16.0;
     let mut s = Session::new(open_with(&dir, cache as usize));
@@ -548,10 +551,49 @@ fn explain_costs_follow_the_documented_formulas() {
         "limit over scan",
     );
 
+    // Joins, each method forced (the others get the disabled penalty).
+    // One match per outer row (`id` and `k` are both permutations), one
+    // join condition.
+    let only = |s: &mut Session, m: &str| {
+        for x in ["nestloop", "hashjoin", "mergejoin"] {
+            ok(
+                s,
+                &format!("SET enable_{x} = {}", if x == m { "on" } else { "off" }),
+            );
+        }
+    };
+    let per_match = MATCH_ROW + OPERATOR;
     // Nested loop: the inner side once per outer row.
+    only(&mut s, "nestloop");
     let p = explain(&mut s, "SELECT a.id FROM t a JOIN t b ON b.id = a.k");
     let join = (lookup.0, seq(0.0) + n * lookup.1);
     close(node_cost(&p, "Nested Loop"), join, "nested loop");
+    // Hash join: read and hash the inner table once (before the first
+    // outer row), then one probe per outer row.
+    only(&mut s, "hashjoin");
+    let p = explain(&mut s, "SELECT a.id FROM t a JOIN t b ON b.id = a.k");
+    let built = seq(0.0) + n * HASH_BUILD;
+    close(node_cost(&p, "Hash  "), (built, built), "hash");
+    let join = (built, seq(0.0) + built + n * (HASH_PROBE + per_match));
+    close(node_cost(&p, "Hash Join"), join, "hash join");
+    // Merge join: the outer side in primary-key order, the inner sorted
+    // on its key, one forward step per row on each side.
+    only(&mut s, "mergejoin");
+    let p = explain(&mut s, "SELECT a.id FROM t a JOIN t b ON b.k = a.id");
+    let ready = seq(0.0) + n * n.log2() * SORT;
+    close(node_cost(&p, "Sort"), (ready, ready), "merge sort");
+    let join = (
+        ready,
+        seq(0.0) + ready + n * MERGE_STEP + n * (MERGE_STEP + per_match),
+    );
+    close(node_cost(&p, "Merge Join"), join, "merge join");
+    only(&mut s, "none");
+    let p = explain(&mut s, "SELECT a.id FROM t a JOIN t b ON b.k = a.id");
+    let (start, total) = node_cost(&p, "Join");
+    assert!(start >= DISABLED && total >= DISABLED, "{p}");
+    for x in ["nestloop", "hashjoin", "mergejoin"] {
+        ok(&mut s, &format!("SET enable_{x} = on"));
+    }
 
     // Disabled paths: + DISABLED, startup included, so a LIMIT keeps all
     // of it (startup + fraction of the rest).

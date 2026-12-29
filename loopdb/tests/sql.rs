@@ -209,6 +209,10 @@ fn joins() {
         "42702"
     );
     // Index nested loop: the inner side is probed through its primary key.
+    // Forced: without ANALYZE both tables are assumed 1,000 rows, and then
+    // a merge join (both scans already in key order) is cheaper.
+    tag(&mut s, "SET enable_hashjoin = off");
+    tag(&mut s, "SET enable_mergejoin = off");
     let plan = rows(
         &mut s,
         "EXPLAIN SELECT * FROM accounts a JOIN entries e ON e.account_id = a.id",

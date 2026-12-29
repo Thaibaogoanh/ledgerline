@@ -94,6 +94,19 @@ fn is_write(stmt: &Statement) -> bool {
 
 /// A boolean setting as PostgreSQL spells it: `on`/`off`, `true`/`false`,
 /// `yes`/`no`, `1`/`0`, quoted or not, any case.
+/// The planner switch called `name` (PostgreSQL's names).
+fn planner_flag<'a>(s: &'a mut Settings, name: &str) -> Option<&'a mut bool> {
+    match name {
+        "enable_seqscan" => Some(&mut s.enable_seqscan),
+        "enable_indexscan" => Some(&mut s.enable_indexscan),
+        "enable_sort" => Some(&mut s.enable_sort),
+        "enable_nestloop" => Some(&mut s.enable_nestloop),
+        "enable_hashjoin" => Some(&mut s.enable_hashjoin),
+        "enable_mergejoin" => Some(&mut s.enable_mergejoin),
+        _ => None,
+    }
+}
+
 fn parse_bool(name: &str, value: &str) -> Result<bool> {
     let v = value.trim().trim_matches('\'').trim().to_ascii_lowercase();
     match v.as_str() {
@@ -299,25 +312,16 @@ impl Session {
                 // Planner switches, as in PostgreSQL; other settings
                 // (sent by drivers on connect) are accepted and ignored.
                 // Unlike PostgreSQL, SET is not undone by ROLLBACK.
-                let flag = match name.as_str() {
-                    "enable_seqscan" => Some(&mut self.env.settings.enable_seqscan),
-                    "enable_indexscan" => Some(&mut self.env.settings.enable_indexscan),
-                    "enable_sort" => Some(&mut self.env.settings.enable_sort),
-                    _ => None,
-                };
-                if let Some(flag) = flag {
+                if let Some(flag) = planner_flag(&mut self.env.settings, name) {
                     *flag = parse_bool(name, value)?;
                 }
                 return Ok(Outcome::Command("SET".into()));
             }
             Statement::Show { name } => {
                 let on_off = |b: bool| if b { "on" } else { "off" };
-                let v = if name == "enable_seqscan" {
-                    on_off(self.env.settings.enable_seqscan)
-                } else if name == "enable_indexscan" {
-                    on_off(self.env.settings.enable_indexscan)
-                } else if name == "enable_sort" {
-                    on_off(self.env.settings.enable_sort)
+                let mut settings = self.env.settings;
+                let v = if let Some(flag) = planner_flag(&mut settings, name) {
+                    on_off(*flag)
                 } else if name == "is_superuser" {
                     if self.identity.superuser {
                         "on"

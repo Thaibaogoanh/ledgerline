@@ -10,7 +10,9 @@
 //!
 //! See docs/loopdb/07-sql-layer.md §6.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Bound;
 
 use super::ast::{BinOp, JoinKind};
@@ -415,38 +417,235 @@ fn count_arg(e: &Option<BExpr>, params: &[Value], what: &str) -> Result<Option<u
     }
 }
 
+/// Per-execution state of a join level: what a hash or merge join reads
+/// from its table once, on the first outer row.
+enum LevelState {
+    Unbuilt,
+    Hash(HashTable),
+    Merge(MergeState),
+}
+
+/// The inner rows of a hash join, grouped by the hash of their key.
+///
+/// Only the 64-bit hash is stored, not the key: every candidate row is
+/// checked against all join conditions anyway (the key equality among
+/// them), so a collision only adds a candidate that check rejects. That
+/// saves allocating a key per row. The rows sit in one vector sorted by
+/// hash; `groups` maps a hash to its slice.
+///
+/// The hasher is `RandomState`, seeded per query: with a fixed seed, data
+/// chosen to collide (all keys one hash) would make every probe scan every
+/// row.
+struct HashTable {
+    hasher: RandomState,
+    rows: Vec<Vec<Value>>,
+    groups: HashMap<u64, (usize, usize)>,
+}
+
+impl HashTable {
+    /// The hash of `cols` of `row`; `None` if one is NULL (NULL = x is
+    /// never true).
+    fn key(&self, row: &[Value], cols: &[usize]) -> Option<u64> {
+        let mut h = self.hasher.build_hasher();
+        for &c in cols {
+            if row[c].is_null() {
+                return None;
+            }
+            row[c].hash(&mut h);
+        }
+        Some(h.finish())
+    }
+}
+
+struct MergeState {
+    /// The inner rows with a non-NULL key, sorted by it: `keys[i]` is the
+    /// key of `rows[i]`.
+    keys: Vec<Value>,
+    rows: Vec<Vec<Value>>,
+    /// `rows[start..end]` have key `last`, the previous outer key.
+    start: usize,
+    end: usize,
+    last: Option<Value>,
+}
+
+/// The rows of `src` its access path returns (constants only: a hash or
+/// merge join reads its table once), minus those `build_filter` rejects.
+fn read_once<T: PageRead>(
+    tx: &T,
+    src: &Source,
+    build_filter: &[BExpr],
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    let b = bounds(&src.table, &src.access, &[], params)?;
+    let mut out = Vec::new();
+    // Conditions refer to the combined row; the outer part is unused.
+    let mut tmp = vec![Value::Null; src.offset];
+    iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+        if build_filter.is_empty() {
+            out.push(r);
+            return Ok(true);
+        }
+        tmp.extend(r);
+        if all_true(build_filter, &tmp, params)? {
+            out.push(tmp.split_off(src.offset));
+        } else {
+            tmp.truncate(src.offset);
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Rows of the inner table that may join the current outer row, by
+/// method; every one is still checked against all conditions.
+fn candidates<'s, T: PageRead>(
+    tx: &T,
+    src: &Source,
+    state: &'s mut LevelState,
+    row: &[Value],
+    params: &[Value],
+) -> Result<&'s [Vec<Value>]> {
+    match &src.method {
+        JoinMethod::NestedLoop => unreachable!("nested loops read per row"),
+        JoinMethod::Hash {
+            outer,
+            inner,
+            build_filter,
+        } => {
+            if matches!(state, LevelState::Unbuilt) {
+                let mut t = HashTable {
+                    hasher: RandomState::new(),
+                    rows: Vec::new(),
+                    groups: HashMap::new(),
+                };
+                let mut hashed: Vec<(u64, Vec<Value>)> = read_once(tx, src, build_filter, params)?
+                    .into_iter()
+                    .filter_map(|r| t.key(&r, inner).map(|h| (h, r)))
+                    .collect();
+                // Stable: within a key, rows stay in scan order, so the output
+                // order does not depend on the per-query hash seed.
+                hashed.sort_by_key(|p| p.0);
+                t.rows.reserve(hashed.len());
+                for (h, r) in hashed {
+                    let at = t.rows.len();
+                    t.groups.entry(h).or_insert((at, at)).1 = at + 1;
+                    t.rows.push(r);
+                }
+                *state = LevelState::Hash(t);
+            }
+            let LevelState::Hash(t) = state else {
+                unreachable!()
+            };
+            Ok(match t.key(row, outer).and_then(|h| t.groups.get(&h)) {
+                Some(&(a, b)) => &t.rows[a..b],
+                None => &[],
+            })
+        }
+        JoinMethod::Merge {
+            outer,
+            inner,
+            build_filter,
+        } => {
+            if matches!(state, LevelState::Unbuilt) {
+                let mut pairs: Vec<(Value, Vec<Value>)> = read_once(tx, src, build_filter, params)?
+                    .into_iter()
+                    .map(|r| (r[*inner].clone(), r))
+                    .filter(|(k, _)| !k.is_null())
+                    .collect();
+                // Stable, and linear when the scan was already in order.
+                pairs.sort_by(|a, b| a.0.sort_cmp(&b.0));
+                let (keys, rows) = pairs.into_iter().unzip();
+                *state = LevelState::Merge(MergeState {
+                    keys,
+                    rows,
+                    start: 0,
+                    end: 0,
+                    last: None,
+                });
+            }
+            let LevelState::Merge(m) = state else {
+                unreachable!()
+            };
+            let v = &row[*outer];
+            if v.is_null() {
+                return Ok(&[]);
+            }
+            if m.last.as_ref() != Some(v) {
+                if m.last.as_ref().is_some_and(|l| v.sort_cmp(l).is_lt()) {
+                    // The planner only merges on an ordered first table;
+                    // never answer from a broken assumption.
+                    return Err(Error::sql("XX000", "merge join input is not in key order"));
+                }
+                let mut i = m.end;
+                while i < m.keys.len() && m.keys[i].sort_cmp(v).is_lt() {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < m.keys.len() && m.keys[j] == *v {
+                    j += 1;
+                }
+                (m.start, m.end, m.last) = (i, j, Some(v.clone()));
+            }
+            Ok(&m.rows[m.start..m.end])
+        }
+    }
+}
+
 fn join_level<T: PageRead>(
     tx: &T,
     p: &SelectPlan,
     level: usize,
     row: &mut Vec<Value>,
     params: &[Value],
+    states: &mut [LevelState],
     f: &mut dyn FnMut(&[Value]) -> Result<bool>,
 ) -> Result<bool> {
     let Some(src) = p.sources.get(level) else {
         return f(row);
     };
-    let b = bounds(&src.table, &src.access, row, params)?;
+    let (state, rest) = states.split_first_mut().expect("one state per level");
     let mut matched = false;
     let mut keep_going = true;
-    iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+    // One inner row: the same checks for every method.
+    let mut one = |r: &mut dyn Iterator<Item = Value>,
+                   row: &mut Vec<Value>,
+                   rest: &mut [LevelState],
+                   matched: &mut bool|
+     -> Result<bool> {
         row.truncate(src.offset);
         row.extend(r);
         if !all_true(&src.on, row, params)? {
             return Ok(true);
         }
-        matched = true;
+        *matched = true;
         if !all_true(&src.filters, row, params)? {
             return Ok(true);
         }
-        keep_going = join_level(tx, p, level + 1, row, params, f)?;
-        Ok(keep_going)
-    })?;
+        join_level(tx, p, level + 1, row, params, rest, f)
+    };
+    match &src.method {
+        JoinMethod::NestedLoop => {
+            let b = bounds(&src.table, &src.access, row, params)?;
+            iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+                keep_going = one(&mut r.into_iter(), row, rest, &mut matched)?;
+                Ok(keep_going)
+            })?;
+        }
+        _ => {
+            let cands = candidates(tx, src, state, row, params)?;
+            for r in cands {
+                keep_going = one(&mut r.iter().cloned(), row, rest, &mut matched)?;
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+    }
     if keep_going && !matched && src.kind == JoinKind::Left {
         row.truncate(src.offset);
         row.extend(std::iter::repeat_n(Value::Null, src.table.columns.len()));
         if all_true(&src.filters, row, params)? {
-            keep_going = join_level(tx, p, level + 1, row, params, f)?;
+            keep_going = join_level(tx, p, level + 1, row, params, rest, f)?;
         }
     }
     Ok(keep_going)
@@ -464,7 +663,8 @@ fn for_each_input<T: PageRead>(
         }
     }
     let mut row = Vec::with_capacity(p.width);
-    join_level(tx, p, 0, &mut row, params, f)?;
+    let mut states: Vec<LevelState> = p.sources.iter().map(|_| LevelState::Unbuilt).collect();
+    join_level(tx, p, 0, &mut row, params, &mut states, f)?;
     Ok(())
 }
 

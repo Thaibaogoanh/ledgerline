@@ -150,6 +150,8 @@ Các trường hợp khác `order_satisfied` nhận ra:
 
 Với nested loop theo thứ tự viết trong câu lệnh, chi phí là `T₀ + rows₀ × T₁ + rows₀₁ × T₂ + …`. Số dòng của từng bước không phụ thuộc vào đường truy cập: mọi đường đều áp cùng tập điều kiện. Vậy đổi đường truy cập của bảng `k` chỉ đổi `T_k`, không đổi phần còn lại. Chọn tốt nhất cho từng bảng, từ ngoài vào trong, cho đúng tổ hợp tốt nhất. Khi thứ tự join cũng được chọn (M4) thì không còn đơn giản vậy: số tổ hợp tăng theo giai thừa, phải dùng quy hoạch động.
 
+M3 thêm hash join và merge join. Lập luận trên vẫn đúng với một sửa đổi: merge join phụ thuộc thứ tự của bảng đầu tiên, nên planner duyệt mọi đường đi của bảng đầu, và với mỗi đường chọn riêng từng bảng sau ([loopdb 18 §6](18-join-methods.md)).
+
 ## 7. Đường nóng không đọc thống kê
 
 Planner dựa trên chi phí phải trả một cái giá mà planner theo luật không phải trả: đọc thống kê. Với truy vấn ngắn, cái giá đó lớn hơn chính truy vấn. Ba bước giữ cho nó gần bằng 0.
@@ -214,7 +216,7 @@ Hằng số của PostgreSQL không được đo cho máy của bạn. Đó là 
 - **Cache được coi là nóng hoặc chia đều.** Lần chạy đầu sau khi khởi động (cache lạnh) chậm hơn mô hình nói.
 - **Chi phí tính trên Linux.** Trên Windows tỉ lệ khác (§3). Planner chọn plan theo tỉ lệ, nên có thể sai quanh chỗ giao nhau trên Windows.
 - **Không có scan ngược** (`ORDER BY ... DESC` luôn sort), **không có index-only scan**.
-- **Thứ tự join vẫn cố định** (M4), **chỉ có nested loop** (M3).
+- **Thứ tự join vẫn cố định** (M4). Lúc viết bài này chỉ có nested loop; hash join và merge join đến ở M3 ([loopdb 18](18-join-methods.md)), cùng cách chọn theo chi phí.
 - **Không có `EXPLAIN ANALYZE`.** So sánh ước lượng với thực tế vẫn dùng `cost_calibrate`.
 
 ## 12. Kiểm chứng

@@ -103,8 +103,10 @@ class Gen:
     def query(self):
         """Returns (sql, ordered). Unordered results are compared as multisets."""
         r = self.r
-        k = r.randint(0, 7)
+        k = r.randint(0, 12)
         p = self.pred()
+        if k >= 8:
+            return self.join_query(k, p)
         if k == 0:
             return f"SELECT a.id, a.g, a.x, a.s FROM a WHERE {p}", False
         if k == 1:
@@ -136,6 +138,48 @@ class Gen:
         )
 
 
+    def join_query(self, k, p):
+        """Joins the planner may run as nested loop, hash or merge join."""
+        r = self.r
+        if k == 8:
+            # Unindexed key on both sides; `a.x` is nullable (NULL matches
+            # nothing), duplicates on both sides.
+            return f"SELECT a.id, b.id FROM a JOIN b ON b.y = a.x WHERE {p}", False
+        if k == 9:
+            # LEFT JOIN on a nullable key with an extra ON condition and a
+            # WHERE on the inner side (filters after null-extension).
+            return (
+                f"SELECT a.id, b.id, b.y FROM a LEFT JOIN b ON b.y = a.g AND b.id > {self.num()} "
+                f"WHERE {p} AND (b.y IS NULL OR b.y < {r.randint(0, 60)})",
+                False,
+            )
+        if k == 10:
+            # Text keys: self-join, '' and NULL among them.
+            return f"SELECT a.id, c.id FROM a JOIN a c ON c.s = a.s WHERE {p}", False
+        if k == 11:
+            # Three tables, two keys from different levels.
+            return (
+                f"SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id JOIN a c ON c.g = b.y "
+                f"AND c.x = a.x WHERE {p}",
+                False,
+            )
+        # Ordered output over a join (merge join keeps the first table's
+        # order); only non-NULL keys in ORDER BY (SQLite puts NULL first).
+        n = r.randint(0, 15)
+        return (
+            f"SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE {p} ORDER BY a.id, b.id LIMIT {n}",
+            True,
+        )
+
+    def planner_switch(self):
+        """loopdb only: change which plans the planner may pick."""
+        r = self.r
+        if r.random() < 0.3:
+            return "ANALYZE"
+        flag = r.choice(["enable_nestloop", "enable_hashjoin", "enable_mergejoin", "enable_seqscan", "enable_indexscan", "enable_sort"])
+        return f"SET {flag} = {r.choice(['on', 'off'])}"
+
+
 def norm(rows):
     return [tuple(None if v is None else str(v) for v in row) for row in rows]
 
@@ -150,6 +194,10 @@ def free_port():
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+METHODS = ("Nested Loop", "Hash Join", "Hash Left Join", "Merge Join", "Merge Left Join")
+methods = {m: 0 for m in METHODS}
 
 
 def run_seed(server_bin, seed, steps, workdir):
@@ -175,6 +223,11 @@ def run_seed(server_bin, seed, steps, workdir):
             history.append(stmt)
         queries = 0
         for step in range(steps):
+            if rng.random() < 0.05:
+                sql = gen.planner_switch()
+                history.append(f"{sql}  -- loopdb only")
+                pg.query(sql)
+                continue
             if rng.random() < 0.4:
                 sql = gen.mutation()
                 history.append(sql)
@@ -192,6 +245,12 @@ def run_seed(server_bin, seed, steps, workdir):
                 continue
             sql, ordered = gen.query()
             queries += 1
+            if " JOIN " in sql:
+                # Which join methods ran: a pass means little if one never did.
+                for (line,) in pg.query("EXPLAIN " + sql)[0].rows:
+                    for m in METHODS:
+                        if line.lstrip("-> ").startswith(m):
+                            methods[m] += 1
             got = norm(pg.query(sql)[0].rows)
             want = norm(lite.execute(sql).fetchall())
             if not ordered:
@@ -225,6 +284,7 @@ def main():
     ap.add_argument("--server", required=True, help="path to loopdb-server")
     ap.add_argument("--seeds", type=int, default=10)
     ap.add_argument("--steps", type=int, default=400)
+    ap.add_argument("--require-all-joins", action="store_true", help="fail if a join method never ran")
     a = ap.parse_args()
     a.server = os.path.abspath(a.server)
     work = tempfile.mkdtemp(prefix="loopdb-diff-")
@@ -237,6 +297,10 @@ def main():
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"differential OK: {a.seeds} seeds, {total_q} queries and {total_m} statements matched SQLite {sqlite3.sqlite_version}")
+    print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
+    if a.require_all_joins and not all(methods.values()):
+        print("some join method was never used: the joins above prove nothing about it")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

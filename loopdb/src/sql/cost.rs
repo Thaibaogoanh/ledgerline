@@ -461,6 +461,21 @@ pub struct Step {
     pub cost: Cost,
 }
 
+/// Rows out of a join level of `kind`, given `outer` rows in and `r`
+/// matching inner rows per outer row. Shared by the join order search.
+pub(super) fn join_rows(kind: JoinKind, outer: f64, r: f64) -> f64 {
+    match kind {
+        JoinKind::Inner => outer * r,
+        // Every outer row comes out at least once (null-extended).
+        JoinKind::Left => (outer * r).max(outer),
+        // `r` inner rows match an outer row on average: read as the chance
+        // that one does (at most 1), as PostgreSQL's semi-join selectivity
+        // does in its simplest form.
+        JoinKind::Semi => outer * r.min(1.0),
+        JoinKind::Anti => outer * (1.0 - r.min(1.0)),
+    }
+}
+
 /// The cost of joining `src` (by its method and access path) to `outer`
 /// rows produced at cost `oc`; `conds` = its ON and WHERE conditions.
 /// Every term is `oc` plus something that depends only on `outer` and
@@ -477,11 +492,7 @@ pub fn join_step(
     // Rows per outer row: the same for every method, as every method
     // checks the same conditions.
     let r = scan_rows(e, stats, &src.table, src.offset, &src.access, conds);
-    let rows = match src.kind {
-        JoinKind::Inner => outer * r,
-        // Every outer row comes out at least once (null-extended).
-        JoinKind::Left => (outer * r).max(outer),
-    };
+    let rows = join_rows(src.kind, outer, r);
     let per_match = MATCH_ROW + OPERATOR * conds.len() as f64;
     let (scan_rows_, scan, build, mut cost, enabled) = match &src.method {
         JoinMethod::NestedLoop => {

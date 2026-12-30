@@ -166,11 +166,12 @@ fn joins(
 ) -> Result<()> {
     let n = plan.sources.len();
     let settings = &env.settings;
-    // The leading INNER joins move; a LEFT JOIN and what follows stay.
+    // The leading INNER joins move; a LEFT JOIN, a semi- or anti-join
+    // (a subquery, always after the FROM tables) and what follows stay.
     let r = plan
         .sources
         .iter()
-        .position(|s| s.kind == JoinKind::Left)
+        .position(|s| s.kind != JoinKind::Inner)
         .unwrap_or(n)
         .min(settings.join_collapse_limit.clamp(1, MAX_DP_TABLES));
     let ranges: Vec<Range<usize>> = plan
@@ -248,10 +249,7 @@ fn joins(
         let mut conds = s.on.clone();
         conds.extend(s.filters.iter().cloned());
         let per = scan_rows(k, &conds);
-        out_rows = match s.kind {
-            JoinKind::Inner => out_rows * per,
-            JoinKind::Left => (out_rows * per).max(out_rows),
-        };
+        out_rows = cost::join_rows(s.kind, out_rows, per);
     }
     // A LIMIT stops a streaming join early: weigh startup and total as
     // the LIMIT will. With an aggregate or a sort above, all of it counts.

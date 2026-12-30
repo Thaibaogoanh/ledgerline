@@ -16,6 +16,9 @@
 //!    b.y = 5`, so both tables can use an index on the constant.
 //! 5. **Join removal**: a LEFT JOIN on a unique key of a table none of
 //!    whose columns are used changes nothing, and is dropped.
+//! 6. **Unique semi-joins**: `x IN (SELECT id FROM t)` on a unique key of
+//!    `t` matches at most one row, so it is an inner join, which the join
+//!    order search may move (docs/loopdb/21-subqueries.md).
 
 use std::ops::Range;
 
@@ -30,6 +33,7 @@ pub(super) fn rewrite(plan: &mut SelectPlan, types: &[DataType]) {
     one_time_filters(plan);
     equivalence_classes(plan, types);
     remove_joins(plan);
+    unique_semi_joins(plan);
 }
 
 // ------------------------------------------------------------ 1. folding
@@ -173,8 +177,11 @@ fn simplify_outer_joins(plan: &mut SelectPlan) {
         let cols = own_cols(&plan.sources[k]);
         let rejected = plan.sources.iter().enumerate().any(|(j, s)| {
             s.filters.iter().any(|c| rejects_nulls(c, &cols))
+                // A semi-join (EXISTS, IN) passes a row only if every ON
+                // condition is TRUE for some inner row: one that a NULL
+                // row makes never TRUE removes it too. Not an anti-join.
                 || (j > k
-                    && s.kind == JoinKind::Inner
+                    && matches!(s.kind, JoinKind::Inner | JoinKind::Semi)
                     && s.on.iter().any(|c| rejects_nulls(c, &cols)))
         });
         if rejected {
@@ -412,26 +419,51 @@ fn remove_joins(plan: &mut SelectPlan) {
         if used_cols(plan, k)[own.clone()].iter().any(|&u| u) {
             continue;
         }
-        // Columns of `b` fixed by the ON clause to something not from `b`.
-        let mut bound: Vec<usize> = Vec::new();
-        for c in &s.on {
-            if let BExpr::Bin(BinOp::Eq, l, r) = c {
-                for (x, y) in [(l, r), (r, l)] {
-                    if let BExpr::Col(i) = **x {
-                        let mut outside = true;
-                        visit_cols(y, &mut |j| outside &= !own.contains(&j));
-                        if own.contains(&i) && outside {
-                            bound.push(i - s.offset);
-                        }
+        if unique_on(s) {
+            plan.sources.remove(k);
+        }
+    }
+}
+
+/// Whether `s`'s ON clause fixes a unique key of its table (the primary
+/// key or a unique index, every column) to values from outside `s`:
+/// then each row from before `s` matches at most one row of it.
+fn unique_on(s: &Source) -> bool {
+    let own = own_cols(s);
+    // Columns of `s` fixed by the ON clause to something not from `s`.
+    let mut bound: Vec<usize> = Vec::new();
+    for c in &s.on {
+        if let BExpr::Bin(BinOp::Eq, l, r) = c {
+            for (x, y) in [(l, r), (r, l)] {
+                if let BExpr::Col(i) = **x {
+                    let mut outside = true;
+                    visit_cols(y, &mut |j| outside &= !own.contains(&j));
+                    if own.contains(&i) && outside {
+                        bound.push(i - s.offset);
                     }
                 }
             }
         }
-        let t = &s.table;
-        let covers = |cols: &[usize]| !cols.is_empty() && cols.iter().all(|c| bound.contains(c));
-        let unique = covers(&t.pk) || t.indexes.iter().any(|ix| ix.unique && covers(&ix.columns));
-        if unique {
-            plan.sources.remove(k);
+    }
+    let t = &s.table;
+    let covers = |cols: &[usize]| !cols.is_empty() && cols.iter().all(|c| bound.contains(c));
+    covers(&t.pk) || t.indexes.iter().any(|ix| ix.unique && covers(&ix.columns))
+}
+
+// ------------------------------------------------- 6. unique semi-joins
+
+/// A semi-join passes an outer row once if it has a match; an inner join
+/// passes it once per match. With at most one match (a unique key fixed
+/// by the ON clause) they are the same, and an inner join may be
+/// reordered: `orders WHERE cust_id IN (SELECT id FROM customers WHERE
+/// region = 3)` can start from the 40 customers and probe the orders
+/// index, as the JOIN written by hand would. The subquery's columns are
+/// not visible outside it, so the extra columns change no output. (Not
+/// for anti-joins: an inner join cannot express "no match".)
+fn unique_semi_joins(plan: &mut SelectPlan) {
+    for k in 1..plan.sources.len() {
+        if plan.sources[k].kind == JoinKind::Semi && unique_on(&plan.sources[k]) {
+            plan.sources[k].kind = JoinKind::Inner;
         }
     }
 }

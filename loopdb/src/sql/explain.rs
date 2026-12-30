@@ -196,10 +196,11 @@ fn sources(
         );
         return;
     }
-    let left = if src.kind == JoinKind::Left {
-        " Left"
-    } else {
-        ""
+    let left = match src.kind {
+        JoinKind::Inner => "",
+        JoinKind::Left => " Left",
+        JoinKind::Semi => " Semi",
+        JoinKind::Anti => " Anti",
     };
     let key = |o: usize, i: usize| {
         format!(
@@ -211,11 +212,11 @@ fn sources(
     let (title, pairs, read_with): (String, Vec<(usize, usize)>, &Vec<BExpr>) = match &src.method {
         JoinMethod::NestedLoop => {
             let title = if left.is_empty() {
-                "Nested Loop"
+                "Nested Loop".to_string()
             } else {
-                "Nested Loop Left Join"
+                format!("Nested Loop{left} Join")
             };
-            (title.to_string(), Vec::new(), &conds)
+            (title, Vec::new(), &conds)
         }
         JoinMethod::Hash {
             outer,

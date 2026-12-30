@@ -629,6 +629,11 @@ fn join_level<T: PageRead>(
             return Ok(true);
         }
         *matched = true;
+        // Semi- and anti-joins need one match, not all of them: stop
+        // reading this level (the outer row is decided after the loop).
+        if matches!(src.kind, JoinKind::Semi | JoinKind::Anti) {
+            return Ok(false);
+        }
         if !all_true(&src.filters, row, params)? {
             return Ok(true);
         }
@@ -652,11 +657,27 @@ fn join_level<T: PageRead>(
             }
         }
     }
-    if keep_going && !matched && src.kind == JoinKind::Left {
-        let nulls = std::iter::repeat_n(Value::Null, src.table.columns.len());
-        place(row, src.offset, nulls);
-        if all_true(&src.filters, row, params)? {
-            keep_going = join_level(tx, p, level + 1, row, params, rest, f)?;
+    match src.kind {
+        JoinKind::Inner => {}
+        JoinKind::Left => {
+            if keep_going && !matched {
+                let nulls = std::iter::repeat_n(Value::Null, src.table.columns.len());
+                place(row, src.offset, nulls);
+                if all_true(&src.filters, row, params)? {
+                    keep_going = join_level(tx, p, level + 1, row, params, rest, f)?;
+                }
+            }
+        }
+        // The loop stopped at the first match (`keep_going` is false then
+        // only for that reason): the outer row goes on once, or not at all.
+        // Nothing reads the subquery's columns afterwards.
+        JoinKind::Semi | JoinKind::Anti => {
+            debug_assert!(src.filters.is_empty());
+            keep_going = if matched == (src.kind == JoinKind::Semi) {
+                join_level(tx, p, level + 1, row, params, rest, f)?
+            } else {
+                true
+            };
         }
     }
     Ok(keep_going)

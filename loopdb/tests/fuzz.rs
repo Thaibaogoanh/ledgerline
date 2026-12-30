@@ -15,8 +15,8 @@ mod common;
 
 use common::{Rng, TempDir};
 use loopdb::pgwire::Server;
-use loopdb::sql::parser::parse_sql;
-use loopdb::sql::Session;
+use loopdb::sql::parser::{parse_sql, MAX_EXPR_DEPTH};
+use loopdb::sql::{Identity, Session};
 use loopdb::{Database, Options};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -284,7 +284,7 @@ fn deeply_nested_input_is_rejected_not_a_stack_overflow() {
 fn expressions_just_below_the_depth_limit_parse_and_execute() {
     // The limit is only safe if the deepest ACCEPTED expression can also be
     // planned, evaluated and dropped on a connection thread's 2 MiB stack.
-    let n = loopdb::sql::parser::MAX_EXPR_DEPTH - 2;
+    let n = MAX_EXPR_DEPTH - 2;
     let cases: Vec<(String, String)> = vec![
         (
             format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
@@ -530,4 +530,60 @@ fn wire_protocol_survives_mutated_messages() {
         alive.push(c);
     }
     println!("wire fuzz: {iters} connections of mutated messages, server healthy, {max_conns} slots free");
+}
+
+/// Subqueries nest whole statements (docs/loopdb/21): too deep is 54001
+/// from the parser, and the deepest accepted nesting must get through
+/// privilege checks and the binder (which rejects it) on a 2 MiB stack.
+#[test]
+fn nested_subqueries_are_bounded() {
+    let wrap = |n: usize| {
+        format!(
+            "SELECT 1 FROM t WHERE {}1 = 1{}",
+            "EXISTS (SELECT 1 FROM t WHERE ".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    let too_deep = wrap(100_000);
+    let r = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || parse_sql(&too_deep).map(|_| ()).map_err(|e| e.sqlstate()))
+        .unwrap()
+        .join()
+        .expect("deep subqueries: panicked");
+    assert_eq!(r, Err("54001"));
+    // The deepest nesting the parser accepts.
+    let accepted = (1..MAX_EXPR_DEPTH)
+        .rev()
+        .find(|&n| parse_sql(&wrap(n)).is_ok())
+        .unwrap();
+    assert!(accepted >= 8, "{accepted}");
+    let sql = wrap(accepted);
+    let state = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let dir = TempDir::new("fuzz-deep-sub");
+            let db = Database::open(dir.path().join("d.db"), Options::default()).unwrap();
+            let mut s = Session::new(db.clone());
+            s.query("CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap();
+            s.query("GRANT SELECT ON t TO eve").unwrap();
+            let su = s.query(&sql).map(|_| ()).map_err(|e| e.sqlstate());
+            // A superuser skips the privilege check, which walks every
+            // subquery: run it as an ordinary user too.
+            let mut eve = Session::with_identity(
+                db,
+                Identity {
+                    name: "eve".into(),
+                    superuser: false,
+                    accounts: None,
+                },
+            );
+            let user = eve.query(&sql).map(|_| ()).map_err(|e| e.sqlstate());
+            assert_eq!(su, user);
+            su
+        })
+        .unwrap()
+        .join()
+        .expect("deepest accepted subqueries: overflowed or panicked");
+    assert_eq!(state, Err("0A000"), "nested subqueries are not supported");
 }

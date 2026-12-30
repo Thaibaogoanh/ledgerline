@@ -318,3 +318,40 @@ fn reopened_database_keeps_owners_and_grants() {
     ok(&mut user(&db, "app"), "DROP TABLE owned");
     denied(&mut user(&db, "app"), "DROP TABLE accounts");
 }
+
+/// A subquery reads its table: SELECT on it is needed, in a SELECT and
+/// in a DML statement (docs/loopdb/21). Otherwise `WHERE EXISTS (SELECT
+/// 1 FROM secret WHERE ...)` would answer questions about `secret`.
+#[test]
+fn subqueries_need_select_on_their_tables() {
+    let dir = TempDir::new("priv-subquery");
+    let db = open(&dir);
+    let mut a = admin(&db);
+    ok(&mut a, "CREATE TABLE pub (id BIGINT PRIMARY KEY, n BIGINT)");
+    ok(
+        &mut a,
+        "CREATE TABLE secret (id BIGINT PRIMARY KEY, v BIGINT)",
+    );
+    ok(&mut a, "INSERT INTO pub VALUES (1, 1), (2, 2)");
+    ok(&mut a, "INSERT INTO secret VALUES (1, 42)");
+    ok(&mut a, "GRANT SELECT, UPDATE, DELETE ON pub TO eve");
+    let mut eve = user(&db, "eve");
+    ok(&mut eve, "SELECT id FROM pub WHERE n > 0");
+    for q in [
+        "SELECT id FROM pub WHERE EXISTS (SELECT 1 FROM secret WHERE secret.v = 42)",
+        "SELECT id FROM pub WHERE id NOT IN (SELECT id FROM secret)",
+        "SELECT id FROM pub WHERE n IN (SELECT id FROM secret WHERE v > 40) AND id > 0",
+        // Not runnable (a subquery in the output list), still checked.
+        "SELECT (SELECT v FROM secret) FROM pub",
+        "UPDATE pub SET n = 0 WHERE EXISTS (SELECT 1 FROM secret WHERE v = 42)",
+        "DELETE FROM pub WHERE id IN (SELECT id FROM secret)",
+        "EXPLAIN SELECT id FROM pub WHERE EXISTS (SELECT 1 FROM secret)",
+    ] {
+        denied(&mut eve, q);
+    }
+    ok(&mut a, "GRANT SELECT ON secret TO eve");
+    ok(
+        &mut eve,
+        "SELECT id FROM pub WHERE EXISTS (SELECT 1 FROM secret WHERE secret.v = 42)",
+    );
+}

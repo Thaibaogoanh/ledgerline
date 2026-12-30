@@ -129,6 +129,11 @@ pub struct TableRef {
 pub enum JoinKind {
     Inner,
     Left,
+    /// Each outer row once if some inner row matches (`EXISTS`, `IN`);
+    /// never written in FROM, made from a subquery (docs/loopdb/21).
+    Semi,
+    /// Each outer row if no inner row matches (`NOT EXISTS`, `NOT IN`).
+    Anti,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +234,17 @@ pub enum Expr {
         list: Vec<Expr>,
         negated: bool,
     },
+    /// `expr [NOT] IN (SELECT ...)` (docs/loopdb/21).
+    InSubquery {
+        expr: Box<Expr>,
+        query: Box<Select>,
+        negated: bool,
+    },
+    /// `EXISTS (SELECT ...)`; `NOT EXISTS` is `Unary { Not, Exists }`.
+    Exists(Box<Select>),
+    /// `(SELECT ...)` as a value: parsed so that the error can say what
+    /// is not supported.
+    ScalarSubquery(Box<Select>),
     Between {
         expr: Box<Expr>,
         low: Box<Expr>,

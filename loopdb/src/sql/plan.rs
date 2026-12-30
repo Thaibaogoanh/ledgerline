@@ -237,11 +237,17 @@ struct ScopeCol {
     table: String,
     name: String,
     ty: DataType,
+    /// 0 for the query's own tables, k for the k-th subquery's (docs
+    /// loopdb/21): a subquery sees its own tables first, then the outer
+    /// query's; the outer query never sees a subquery's.
+    scope: usize,
 }
 
 /// Binds AST expressions against a row layout.
 struct Binder {
     cols: Vec<ScopeCol>,
+    /// The scopes names resolve in, innermost last.
+    visible: Vec<usize>,
     params: Vec<Option<DataType>>,
     /// Set while binding the post-aggregation part of a grouped query.
     agg: Option<AggScope>,
@@ -280,7 +286,13 @@ fn contains_aggregate(e: &Expr) -> bool {
             expr, low, high, ..
         } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
         Expr::Like { expr, pattern, .. } => contains_aggregate(expr) || contains_aggregate(pattern),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Param(_) => false,
+        // A subquery's aggregates are its own.
+        Expr::Literal(_)
+        | Expr::Column { .. }
+        | Expr::Param(_)
+        | Expr::InSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_) => false,
     }
 }
 
@@ -288,33 +300,54 @@ impl Binder {
     fn new(cols: Vec<ScopeCol>) -> Binder {
         Binder {
             cols,
+            visible: vec![0],
             params: Vec::new(),
             agg: None,
         }
     }
 
     fn resolve(&self, table: Option<&str>, name: &str) -> Result<usize> {
+        // Innermost scope first: a subquery's own table shadows an outer
+        // table of the same name, as in SQL.
+        for &scope in self.visible.iter().rev() {
+            let here = |c: &ScopeCol| c.scope == scope;
+            if let Some(t) = table {
+                if !self.cols.iter().any(|c| here(c) && c.table == t) {
+                    continue;
+                }
+            }
+            let mut found = None;
+            for (i, c) in self.cols.iter().enumerate() {
+                if here(c) && c.name == name && table.is_none_or(|t| c.table == t) {
+                    if found.is_some() {
+                        return Err(Error::sql(
+                            "42702",
+                            format!("column reference \"{name}\" is ambiguous"),
+                        ));
+                    }
+                    found = Some(i);
+                }
+            }
+            if let Some(i) = found {
+                return Ok(i);
+            }
+            if table.is_some() {
+                break; // the table is here, the column is not
+            }
+        }
         if let Some(t) = table {
-            if !self.cols.iter().any(|c| c.table == t) {
+            let visible = |c: &ScopeCol| self.visible.contains(&c.scope);
+            if !self.cols.iter().any(|c| visible(c) && c.table == t) {
                 return Err(Error::sql(
                     "42P01",
                     format!("missing FROM-clause entry for table \"{t}\""),
                 ));
             }
         }
-        let mut found = None;
-        for (i, c) in self.cols.iter().enumerate() {
-            if c.name == name && table.is_none_or(|t| c.table == t) {
-                if found.is_some() {
-                    return Err(Error::sql(
-                        "42702",
-                        format!("column reference \"{name}\" is ambiguous"),
-                    ));
-                }
-                found = Some(i);
-            }
-        }
-        found.ok_or_else(|| Error::sql("42703", format!("column \"{name}\" does not exist")))
+        Err(Error::sql(
+            "42703",
+            format!("column \"{name}\" does not exist"),
+        ))
     }
 
     fn note_param(&mut self, e: &BExpr, ty: Option<DataType>) {
@@ -360,6 +393,12 @@ impl Binder {
             }
         }
         Ok(match e {
+            // Flattened into semi- and anti-joins before binding when they
+            // are conditions of WHERE (`subquery_joins`); anywhere else
+            // they are not supported.
+            Expr::InSubquery { .. } | Expr::Exists(_) | Expr::ScalarSubquery(_) => {
+                return Err(not_supported_subquery());
+            }
             Expr::Literal(v) => BExpr::Const(v.clone()),
             Expr::Param(n) => {
                 if self.params.len() < *n {
@@ -1238,6 +1277,7 @@ fn table_scope(def: &TableDef, alias: &str) -> Vec<ScopeCol> {
             table: alias.to_string(),
             name: c.name.clone(),
             ty: c.ty,
+            scope: 0,
         })
         .collect()
 }
@@ -1355,6 +1395,107 @@ fn plan_insert(
     })
 }
 
+fn not_supported_subquery() -> Error {
+    Error::sql(
+        "0A000",
+        "subqueries are supported only as AND-ed conditions of WHERE: \
+         [NOT] EXISTS (SELECT ... FROM t ...) and x [NOT] IN (SELECT y FROM t ...)",
+    )
+}
+
+/// A subquery condition of WHERE, to become a semi-join (`EXISTS`, `IN`)
+/// or an anti-join (`NOT EXISTS`, `NOT IN`).
+struct SubLink<'a> {
+    query: &'a Select,
+    anti: bool,
+    /// `x` of `x IN (SELECT y ...)`.
+    test: Option<&'a Expr>,
+}
+
+fn ast_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            ast_conjuncts(left, out);
+            ast_conjuncts(right, out);
+        }
+        e => out.push(e),
+    }
+}
+
+fn sublink(mut e: &Expr) -> Option<SubLink<'_>> {
+    // NOT NOT EXISTS is EXISTS: a subquery condition is TRUE or FALSE,
+    // never NULL, for EXISTS. For IN, `NOT (x IN (...))` is `x NOT IN`.
+    let mut negated = false;
+    while let Expr::Unary {
+        op: UnOp::Not,
+        expr,
+    } = e
+    {
+        negated = !negated;
+        e = expr;
+    }
+    match e {
+        Expr::Exists(query) => Some(SubLink {
+            query,
+            anti: negated,
+            test: None,
+        }),
+        Expr::InSubquery {
+            expr,
+            query,
+            negated: n,
+        } => Some(SubLink {
+            query,
+            anti: negated != *n,
+            test: Some(expr),
+        }),
+        _ => None,
+    }
+}
+
+/// The subqueries a semi- or anti-join can run: one table, no grouping,
+/// no aggregate (`EXISTS (SELECT count(*) ...)` is always TRUE), no
+/// LIMIT; for IN, one output column.
+fn check_flattenable(l: &SubLink) -> Result<()> {
+    let q = l.query;
+    let unsupported = |what: &str| {
+        Err(Error::sql(
+            "0A000",
+            format!("subqueries with {what} are not supported"),
+        ))
+    };
+    let Some(from) = &q.from else {
+        return unsupported("no FROM");
+    };
+    if !from.joins.is_empty() {
+        return unsupported("more than one table");
+    }
+    if !q.group_by.is_empty() || q.having.is_some() {
+        return unsupported("GROUP BY or HAVING");
+    }
+    if q.limit.is_some() || q.offset.is_some() {
+        return unsupported("LIMIT or OFFSET");
+    }
+    let aggregate = q
+        .items
+        .iter()
+        .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_aggregate(expr)));
+    if aggregate {
+        return unsupported("aggregates");
+    }
+    if l.test.is_some() && !(q.items.len() == 1 && matches!(q.items[0], SelectItem::Expr { .. })) {
+        return Err(Error::sql(
+            "42601",
+            "subquery of IN must return exactly one column",
+        ));
+    }
+    Ok(())
+}
+
 fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     // 1. FROM: load tables, build the combined row layout.
     let mut sources = Vec::new();
@@ -1376,6 +1517,42 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
             scope.extend(table_scope(&def, &alias));
             sources.push((def, alias, offset, kind, on));
         }
+    }
+    // 1b. Subqueries that are AND-ed conditions of WHERE become semi- and
+    //     anti-joins after the FROM tables (docs/loopdb/21): their table
+    //     gets columns in the row like any other, in its own scope.
+    let mut where_rest: Vec<&Expr> = Vec::new();
+    let mut links: Vec<SubLink> = Vec::new();
+    if let Some(f) = &s.filter {
+        let mut conj = Vec::new();
+        ast_conjuncts(f, &mut conj);
+        for c in conj {
+            match sublink(c) {
+                Some(l) => {
+                    check_flattenable(&l)?;
+                    links.push(l);
+                }
+                None => where_rest.push(c),
+            }
+        }
+    }
+    if !links.is_empty() && s.from.is_none() {
+        return Err(Error::sql(
+            "0A000",
+            "a subquery in a SELECT without FROM is not supported",
+        ));
+    }
+    let mut sub_sources = Vec::new();
+    for (k, l) in links.iter().enumerate() {
+        let tref = &l.query.from.as_ref().expect("checked").first;
+        let def = catalog::require_table(tx, &tref.name)?;
+        let alias = tref.alias.clone().unwrap_or_else(|| tref.name.clone());
+        let offset = scope.len();
+        scope.extend(table_scope(&def, &alias).into_iter().map(|mut c| {
+            c.scope = k + 1;
+            c
+        }));
+        sub_sources.push((def, alias, offset));
     }
     let width = scope.len();
     let mut b = Binder::new(scope);
@@ -1407,11 +1584,94 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
             filters: Vec::new(),
         });
     }
+    // The subqueries' conditions, as the ON clause of their join. Names
+    // resolve in the subquery first, then in the outer query
+    // (correlation): `WHERE EXISTS (SELECT 1 FROM o WHERE o.c = c.id)`.
+    for (k, ((def, alias, offset), l)) in sub_sources.into_iter().zip(&links).enumerate() {
+        let inner = vec![0, k + 1];
+        let mut on = Vec::new();
+        if let Some(test) = l.test {
+            let SelectItem::Expr { expr: item, .. } = &l.query.items[0] else {
+                unreachable!("checked")
+            };
+            b.visible = vec![0];
+            let x = b.bind(test)?;
+            b.visible = inner.clone();
+            let y = b.bind(item)?;
+            let (tx_, ty_) = (b.bound_type(&x), b.bound_type(&y));
+            if let (Some(a), Some(c)) = (tx_, ty_) {
+                if a != c {
+                    return Err(Error::sql(
+                        "42804",
+                        format!("operator does not exist: {a:?} = {c:?} (IN subquery)"),
+                    ));
+                }
+            }
+            b.note_param(&x, ty_);
+            b.note_param(&y, tx_);
+            let eq = BExpr::Bin(BinOp::Eq, Box::new(y.clone()), Box::new(x.clone()));
+            let non_null = |e: &BExpr, srcs: &[Source], sub: Option<(&TableDef, usize)>| {
+                let BExpr::Col(i) = e else { return false };
+                let col_ok = |t: &TableDef, at: usize| {
+                    t.columns[*i - at].not_null || t.pk.contains(&(*i - at))
+                };
+                match sub {
+                    Some((t, at)) => (at..at + t.columns.len()).contains(i) && col_ok(t, at),
+                    None => srcs.iter().any(|s| {
+                        s.kind == JoinKind::Inner
+                            && (s.offset..s.offset + s.table.columns.len()).contains(i)
+                            && col_ok(&s.table, s.offset)
+                    }),
+                }
+            };
+            // NOT IN is NULL, so never TRUE, when the outer value is NULL
+            // and the subquery has a row, or when the subquery has a NULL
+            // and no match: an anti-join must count those rows as
+            // matches. Without NULLs it is a plain anti-join on `=`.
+            if l.anti && !(non_null(&x, &planned, None) && non_null(&y, &[], Some((&def, offset))))
+            {
+                let or = |a: BExpr, c: BExpr| BExpr::Bin(BinOp::Or, Box::new(a), Box::new(c));
+                on.push(or(
+                    or(eq, BExpr::IsNull(Box::new(y), false)),
+                    BExpr::IsNull(Box::new(x), false),
+                ));
+            } else {
+                on.push(eq);
+            }
+        }
+        b.visible = inner;
+        if let Some(w) = &l.query.filter {
+            if contains_aggregate(w) {
+                return Err(Error::sql(
+                    "42803",
+                    "aggregate functions are not allowed in WHERE",
+                ));
+            }
+            let e = b.bind(w)?;
+            b.note_param(&e, Some(DataType::Bool));
+            split_conjuncts(e, &mut on);
+        }
+        b.visible = vec![0];
+        planned.push(Source {
+            table: def,
+            alias,
+            offset,
+            kind: if l.anti {
+                JoinKind::Anti
+            } else {
+                JoinKind::Semi
+            },
+            method: JoinMethod::NestedLoop,
+            access: Access::FullScan,
+            on,
+            filters: Vec::new(),
+        });
+    }
 
     // 3. WHERE: split into conjuncts, push each to the earliest level that
     //    has all its columns.
     let mut residual = Vec::new();
-    if let Some(f) = &s.filter {
+    for f in where_rest {
         if contains_aggregate(f) {
             return Err(Error::sql(
                 "42803",
@@ -1471,7 +1731,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
                 }
                 let only = match item {
                     SelectItem::QualifiedWildcard(t) => {
-                        if !b.cols.iter().any(|c| &c.table == t) {
+                        if !b.cols.iter().any(|c| c.scope == 0 && &c.table == t) {
                             return Err(Error::sql(
                                 "42P01",
                                 format!("missing FROM-clause entry for table \"{t}\""),
@@ -1488,7 +1748,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
                     ));
                 }
                 for (i, c) in b.cols.iter().enumerate() {
-                    if only.as_ref().is_none_or(|t| &c.table == t) {
+                    if c.scope == 0 && only.as_ref().is_none_or(|t| &c.table == t) {
                         outputs.push(BExpr::Col(i));
                         columns.push(ColumnInfo {
                             name: c.name.clone(),

@@ -786,6 +786,28 @@ impl Parser {
         self.expr_bp(0)
     }
 
+    /// `SELECT ... )` after the opening parenthesis of a subquery. A
+    /// subquery nests a whole statement: it counts as several levels of
+    /// expression depth, as its frames are larger (`MAX_EXPR_DEPTH`).
+    /// Not inlined, and boxed: a `Select` is large, and inlined into
+    /// `prefix` it would grow every expression level's stack frame.
+    #[inline(never)]
+    fn subquery(&mut self) -> Result<Box<Select>> {
+        const SUBQUERY_LEVELS: usize = 8;
+        self.depth += SUBQUERY_LEVELS;
+        let r = if self.depth > MAX_EXPR_DEPTH {
+            Err(too_deep())
+        } else {
+            self.expect_kw("select")
+                .and_then(|_| self.select_body())
+                .and_then(|s| self.expect_sym(")").map(|_| Box::new(s)))
+        };
+        self.depth -= SUBQUERY_LEVELS;
+        // A leaf for the height of the expression around it.
+        self.height = 1;
+        r
+    }
+
     /// Pratt loop: parse a prefix expression, then keep absorbing infix
     /// operators whose binding power is greater than `min_bp`.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
@@ -833,6 +855,16 @@ impl Parser {
                 let negated = self.eat_kw("not");
                 if self.eat_kw("in") {
                     self.expect_sym("(")?;
+                    if self.is_kw("select") {
+                        let query = self.subquery()?;
+                        h = self.grow(h)?;
+                        left = Expr::InSubquery {
+                            expr: Box::new(left),
+                            query,
+                            negated,
+                        };
+                        continue;
+                    }
                     let mut list = vec![self.expr()?];
                     let mut items = self.height;
                     while self.eat_sym(",") {
@@ -935,9 +967,22 @@ impl Parser {
             Token::Str(s) => Ok(Expr::Literal(Value::Text(s))),
             Token::Param(n) => Ok(Expr::Param(n)),
             Token::Sym("(") => {
+                if self.is_kw("select") {
+                    return Ok(Expr::ScalarSubquery(self.subquery()?));
+                }
                 let e = self.expr()?;
                 self.expect_sym(")")?;
                 Ok(e)
+            }
+            Token::Ident {
+                name,
+                quoted: false,
+            } if name == "exists"
+                && self.peek() == &Token::Sym("(")
+                && self.is_kw_at(1, "select") =>
+            {
+                self.pos += 1;
+                Ok(Expr::Exists(self.subquery()?))
             }
             Token::Sym("-") => {
                 // Fold `-<int>` so that i64::MIN-adjacent literals and

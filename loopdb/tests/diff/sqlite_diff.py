@@ -104,8 +104,10 @@ class Gen:
     def query(self):
         """Returns (sql, ordered). Unordered results are compared as multisets."""
         r = self.r
-        k = r.randint(0, 19)
+        k = r.randint(0, 23)
         p = self.pred()
+        if k >= 20:
+            return self.subquery_query(k, p)
         if k >= 16:
             return self.rewrite_query(k, p)
         if k >= 13:
@@ -224,6 +226,40 @@ class Gen:
             return f"SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id AND {c} WHERE {p}", False
         return f"SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND {c} WHERE {p}", False
 
+    def subquery_query(self, k, p):
+        """[NOT] IN and [NOT] EXISTS, run as semi- and anti-joins
+        (docs/loopdb/21). NULLs on either side of NOT IN."""
+        r = self.r
+        neg = r.choice(["", "NOT "])
+        if k == 20:
+            # Nullable outer side (a.x), NOT NULL inner side (b.y).
+            return f"SELECT a.id, a.x FROM a WHERE a.x {neg}IN (SELECT b.y FROM b WHERE {self.pred('b')}) AND {p}", False
+        if k == 21:
+            # Nullable inner side (b.a_id): NOT IN is never TRUE if a NULL
+            # survives the subquery's WHERE.
+            # `b.id` is unique: IN on it is an inner join (rewrite 6).
+            inner = r.choice(["b.a_id", "b.a_id + 1", "b.y - b.a_id", "b.id"])
+            return f"SELECT a.id FROM a WHERE a.g {neg}IN (SELECT {inner} FROM b WHERE {self.pred('b')}) AND {p}", False
+        if k == 22:
+            # Correlated, on the indexed key or not.
+            corr = r.choice(["b.a_id = a.id", "b.y = a.x", "b.y = a.g + b.a_id", "b.y > a.x"])
+            return (
+                f"SELECT a.id, a.g FROM a WHERE {neg}EXISTS (SELECT 1 FROM b WHERE {corr} AND {self.pred('b')}) AND {p}",
+                False,
+            )
+        w = r.choice([
+            # A self-correlated subquery; an uncorrelated one.
+            f"{neg}EXISTS (SELECT 1 FROM a c WHERE c.g = a.g AND c.id <> a.id AND {self.pred('c')})",
+            f"{neg}EXISTS (SELECT 1 FROM b WHERE b.y > {self.num()})",
+            # Over a join, correlated to the second table.
+            f"{neg}EXISTS (SELECT 1 FROM a c WHERE c.x = b.y)",
+            f"b.y {neg}IN (SELECT c.g FROM a c WHERE {self.pred('c')})",
+        ])
+        if "b." in w and not w.startswith(f"{neg}EXISTS (SELECT 1 FROM b"):
+            join = r.choice(["JOIN", "LEFT JOIN"])
+            return f"SELECT a.id, b.id FROM a {join} b ON b.a_id = a.id WHERE {w} AND {p}", False
+        return f"SELECT a.id FROM a WHERE {w} AND {p}", False
+
     def planner_switch(self):
         """loopdb only: change which plans the planner may pick."""
         r = self.r
@@ -255,6 +291,8 @@ def free_port():
 
 METHODS = ("Nested Loop", "Hash Join", "Hash Left Join", "Merge Join", "Merge Left Join")
 methods = {m: 0 for m in METHODS}
+SUBLINKS = ("Semi Join", "Anti Join")
+sublinks = {m: 0 for m in SUBLINKS}
 reordered = 0
 rewritten = 0
 
@@ -321,13 +359,16 @@ def run_seed(server_bin, seed, steps, workdir):
                 continue
             sql, ordered = gen.query()
             queries += 1
-            if " JOIN " in sql:
+            if " JOIN " in sql or "(SELECT" in sql:
                 # Which join methods ran: a pass means little if one never did.
                 plan = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
                 for line in plan:
                     for m in METHODS:
                         if line.lstrip("-> ").startswith(m):
                             methods[m] += 1
+                    for m in SUBLINKS:
+                        if m in line:
+                            sublinks[m] += 1
                 written = [alias or table for table, alias in WRITTEN.findall(sql)]
                 if scan_order(plan) != written:
                     reordered += 1
@@ -384,10 +425,14 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
     print(f"differential OK: {a.seeds} seeds, {total_q} queries and {total_m} statements matched SQLite {sqlite3.sqlite_version}")
     print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
+    print("subqueries run as: " + ", ".join(f"{m} {n}" for m, n in sublinks.items()))
     print(f"joins run in another order than written: {reordered}")
     print(f"join plans changed by the rewrites: {rewritten}")
     if a.require_all_joins and not all(methods.values()):
         print("some join method was never used: the joins above prove nothing about it")
+        sys.exit(1)
+    if a.require_all_joins and not all(sublinks.values()):
+        print("no semi- or no anti-join ran: the subqueries above prove nothing about it")
         sys.exit(1)
     if a.require_all_joins and not reordered:
         print("no join was reordered: the joins above prove nothing about join order")

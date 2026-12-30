@@ -108,14 +108,86 @@ fn reads_columns(e: &Expr) -> bool {
         } => reads_columns(expr) || reads_columns(low) || reads_columns(high),
         Expr::Like { expr, pattern, .. } => reads_columns(expr) || reads_columns(pattern),
         Expr::Func { args, star, .. } => *star || args.iter().any(reads_columns),
+        // A subquery reads its tables (and maybe the outer row).
+        Expr::InSubquery { .. } | Expr::Exists(_) | Expr::ScalarSubquery(_) => true,
     }
 }
 
-fn select_tables(s: &Select) -> impl Iterator<Item = &str> {
-    s.from
-        .iter()
-        .flat_map(|f| std::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table)))
-        .map(|t| t.name.as_str())
+/// The subqueries directly inside `e`.
+fn subqueries<'a>(e: &'a Expr, out: &mut Vec<&'a Select>) {
+    match e {
+        Expr::Column { .. } | Expr::Literal(_) | Expr::Param(_) => {}
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            subqueries(expr, out)
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        } => {
+            subqueries(left, out);
+            subqueries(right, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            subqueries(expr, out);
+            list.iter().for_each(|x| subqueries(x, out));
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            for x in [expr, low, high] {
+                subqueries(x, out);
+            }
+        }
+        Expr::Func { args, .. } => args.iter().for_each(|x| subqueries(x, out)),
+        Expr::InSubquery { expr, query, .. } => {
+            subqueries(expr, out);
+            out.push(query);
+        }
+        Expr::Exists(q) | Expr::ScalarSubquery(q) => out.push(q),
+    }
+}
+
+/// Tables read by the subqueries in `exprs`, at any depth.
+fn subquery_tables<'a>(exprs: impl IntoIterator<Item = &'a Expr>, out: &mut Vec<&'a str>) {
+    let mut subs = Vec::new();
+    for e in exprs {
+        subqueries(e, &mut subs);
+    }
+    for q in subs {
+        select_tables(q, out);
+    }
+}
+
+fn item_exprs(items: &[SelectItem]) -> impl Iterator<Item = &Expr> {
+    items.iter().filter_map(|i| match i {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    })
+}
+
+/// Every table `s` reads: its FROM clause, and the tables of every
+/// subquery anywhere in it (`WHERE EXISTS (SELECT 1 FROM secret ...)`
+/// reads `secret`, so it needs SELECT on `secret`).
+fn select_tables<'a>(s: &'a Select, out: &mut Vec<&'a str>) {
+    if let Some(f) = &s.from {
+        out.push(&f.first.name);
+        out.extend(f.joins.iter().map(|j| j.table.name.as_str()));
+    }
+    let exprs = item_exprs(&s.items)
+        .chain(
+            s.from
+                .iter()
+                .flat_map(|f| f.joins.iter().filter_map(|j| j.on.as_ref())),
+        )
+        .chain(&s.filter)
+        .chain(&s.group_by)
+        .chain(&s.having)
+        .chain(s.order_by.iter().map(|o| &o.expr))
+        .chain(&s.limit)
+        .chain(&s.offset);
+    subquery_tables(exprs, out);
 }
 
 /// Refuse `stmt` if `id` may not run it. Called inside the statement's
@@ -125,9 +197,41 @@ pub fn check<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<()>
         return Ok(());
     }
     let returns = |r: &[SelectItem]| if r.is_empty() { 0 } else { SELECT };
+    // Subqueries in a DML statement read their tables.
+    let mut read = Vec::new();
+    match stmt {
+        Statement::Insert {
+            rows, returning, ..
+        } => subquery_tables(
+            rows.iter().flatten().chain(item_exprs(returning)),
+            &mut read,
+        ),
+        Statement::Update {
+            assignments,
+            filter,
+            returning,
+            ..
+        } => subquery_tables(
+            assignments
+                .iter()
+                .map(|(_, e)| e)
+                .chain(filter)
+                .chain(item_exprs(returning)),
+            &mut read,
+        ),
+        Statement::Delete {
+            filter, returning, ..
+        } => subquery_tables(filter.iter().chain(item_exprs(returning)), &mut read),
+        _ => {}
+    }
+    for t in read {
+        need(tx, id, t, SELECT)?;
+    }
     match stmt {
         Statement::Select(s) => {
-            for t in select_tables(s) {
+            let mut tables = Vec::new();
+            select_tables(s, &mut tables);
+            for t in tables {
                 need(tx, id, t, SELECT)?;
             }
             Ok(())

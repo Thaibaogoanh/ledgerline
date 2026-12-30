@@ -60,6 +60,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 50. [loopdb 18 — Hash join và merge join: khóa chỉ chọn ứng viên, bảng băm chỉ giữ hash và hạt giống ngẫu nhiên, thứ tự của bảng đầu cho merge ("interesting orders"), tìm kiếm chính xác khi thứ tự join cố định](loopdb/18-join-methods.md)
 51. [loopdb 19 — Thứ tự join bằng quy hoạch động: dòng giữ bố cục của FROM, gom ON và WHERE của dãy INNER JOIN, DP trên tập con kiểu System R và vì sao chính xác, chi phí tuyến tính theo số dòng ngoài, LEFT JOIN là rào chắn, `join_collapse_limit`](loopdb/19-join-order.md)
 52. [loopdb 20 — Viết lại truy vấn: gấp hằng số, LEFT JOIN thành INNER JOIN bằng phân tích NULL, bộ lọc một lần, lớp tương đương có hằng, bỏ LEFT JOIN thừa trên khóa duy nhất](loopdb/20-rewrites.md)
+53. [loopdb 21 — Subquery thành semi-join và anti-join: `EXISTS`, `IN`, `NOT IN` với NULL, phạm vi tên, semi-join trên khóa duy nhất thành inner join](loopdb/21-subqueries.md)
 
 ## Theo thành phần
 

@@ -189,12 +189,31 @@ fn merge_join_uses_existing_order() {
     );
     assert!(p.contains("Sort  (key: i.k)"), "{p}");
     // A column fixed by `=` is in order too: every row has the same value.
+    // With a parameter: a constant would fix `i.k` as well (equivalence
+    // classes, docs/loopdb/20) and leave no join key.
+    let r = s
+        .query_with(
+            "EXPLAIN SELECT o.id, i.id FROM o JOIN i ON i.k = o.k WHERE o.k = $1",
+            &[loopdb::sql::Value::Int(5)],
+        )
+        .unwrap();
+    let p: Vec<String> = r[0]
+        .rows
+        .iter()
+        .map(|r| r[0].to_pg_text().unwrap())
+        .collect();
+    let p = p.join("\n");
+    assert!(
+        p.starts_with("Merge Join") && p.contains("(cond: k = $1)"),
+        "{p}"
+    );
     let p = explain(
         &mut s,
         "SELECT o.id, i.id FROM o JOIN i ON i.k = o.k WHERE o.k = 5",
     );
     assert!(
-        p.starts_with("Merge Join") && p.contains("(cond: k = 5)"),
+        p.contains("Index Scan using o_k on o  (cond: k = 5)")
+            && p.contains("Index Scan using i_k on i  (cond: k = 5)"),
         "{p}"
     );
     all_methods(&mut s);

@@ -104,8 +104,10 @@ class Gen:
     def query(self):
         """Returns (sql, ordered). Unordered results are compared as multisets."""
         r = self.r
-        k = r.randint(0, 15)
+        k = r.randint(0, 19)
         p = self.pred()
+        if k >= 16:
+            return self.rewrite_query(k, p)
         if k >= 13:
             return self.reorder_query(k, p)
         if k >= 8:
@@ -197,6 +199,31 @@ class Gen:
             False,
         )
 
+    def rewrite_query(self, k, p):
+        """Queries the rewrites change (docs/loopdb/20): LEFT JOIN with a
+        WHERE that may reject NULLs, equalities with constants, removable
+        LEFT JOINs, constant conditions."""
+        r = self.r
+        if k == 16:
+            w = r.choice([
+                f"b.y > {self.num()}", "b.y IS NULL", "b.id IS NOT NULL", "coalesce(b.y, 0) = 0",
+                "(b.y = a.g OR a.g = 1)", "NOT (b.y IS NULL)", f"b.y + 1 = {self.num()}",
+            ])
+            return f"SELECT a.id, b.id, b.y FROM a LEFT JOIN b ON b.a_id = a.id WHERE {w} AND {p}", False
+        if k == 17:
+            n = r.randint(0, 80)
+            w = r.choice([f"a.id = {n}", f"b.a_id = {n}", f"b.a_id = {n} AND a.id = {r.randint(0, 80)}",
+                          f"a.id = {n} AND a.g = a.id", f"a.x = {self.num()} AND b.y = a.x"])
+            return f"SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE {w} AND {p}", False
+        if k == 18:
+            out = r.choice(["a.id, a.g", "a.id, c.g", "count(*)"])
+            on = r.choice(["c.id = a.x", "c.id = a.x AND c.g > 2", "c.g = a.g"])
+            return f"SELECT {out} FROM a LEFT JOIN a c ON {on} WHERE {p}", False
+        c = r.choice(["1 = 1", "2 > 3", "NOT (1 = 2)", f"(a.g > {self.num()} OR TRUE)", f"(1 = 2 OR b.y > {self.num()})", f"(b.y < 3 AND FALSE)", "1 + 1 = 2"])
+        if r.random() < 0.5:
+            return f"SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id AND {c} WHERE {p}", False
+        return f"SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND {c} WHERE {p}", False
+
     def planner_switch(self):
         """loopdb only: change which plans the planner may pick."""
         r = self.r
@@ -204,6 +231,8 @@ class Gen:
             return "ANALYZE"
         if r.random() < 0.15:
             return f"SET join_collapse_limit = {r.choice([1, 2, 8])}"
+        if r.random() < 0.15:
+            return f"SET enable_rewrites = {r.choice(['on', 'off'])}"
         flag = r.choice(["enable_nestloop", "enable_hashjoin", "enable_mergejoin", "enable_seqscan", "enable_indexscan", "enable_sort"])
         return f"SET {flag} = {r.choice(['on', 'off'])}"
 
@@ -227,6 +256,7 @@ def free_port():
 METHODS = ("Nested Loop", "Hash Join", "Hash Left Join", "Merge Join", "Merge Left Join")
 methods = {m: 0 for m in METHODS}
 reordered = 0
+rewritten = 0
 
 WRITTEN = re.compile(r"\b(?:FROM|JOIN) (\w+)(?: (?!ON\b|JOIN\b|LEFT\b|WHERE\b)(\w+))?")
 
@@ -243,7 +273,7 @@ def scan_order(plan_lines):
 
 
 def run_seed(server_bin, seed, steps, workdir):
-    global reordered
+    global reordered, rewritten
     rng = random.Random(seed)
     gen = Gen(rng)
     data = os.path.join(workdir, f"diff-{seed}.db")
@@ -265,11 +295,14 @@ def run_seed(server_bin, seed, steps, workdir):
             lite.execute(stmt)
             history.append(stmt)
         queries = 0
+        rewrites_off = False
         for step in range(steps):
             if rng.random() < 0.05:
                 sql = gen.planner_switch()
                 history.append(f"{sql}  -- loopdb only")
                 pg.query(sql)
+                if sql.startswith("SET enable_rewrites"):
+                    rewrites_off = sql.endswith("off")
                 continue
             if rng.random() < 0.4:
                 sql = gen.mutation()
@@ -298,6 +331,12 @@ def run_seed(server_bin, seed, steps, workdir):
                 written = [alias or table for table, alias in WRITTEN.findall(sql)]
                 if scan_order(plan) != written:
                     reordered += 1
+                # Did the rewrites change the plan? (Restores the switch.)
+                pg.query("SET enable_rewrites = off")
+                plain = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
+                pg.query("SET enable_rewrites = " + ("off" if rewrites_off else "on"))
+                if plain != plan:
+                    rewritten += 1
             got = norm(pg.query(sql)[0].rows)
             want = norm(lite.execute(sql).fetchall())
             if not ordered:
@@ -346,11 +385,15 @@ def main():
     print(f"differential OK: {a.seeds} seeds, {total_q} queries and {total_m} statements matched SQLite {sqlite3.sqlite_version}")
     print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
     print(f"joins run in another order than written: {reordered}")
+    print(f"join plans changed by the rewrites: {rewritten}")
     if a.require_all_joins and not all(methods.values()):
         print("some join method was never used: the joins above prove nothing about it")
         sys.exit(1)
     if a.require_all_joins and not reordered:
         print("no join was reordered: the joins above prove nothing about join order")
+        sys.exit(1)
+    if a.require_all_joins and not rewritten:
+        print("no plan was rewritten: the joins above prove nothing about the rewrites")
         sys.exit(1)
 
 

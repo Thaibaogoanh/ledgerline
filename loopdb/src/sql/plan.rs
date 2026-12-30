@@ -1590,7 +1590,12 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         offset,
     };
 
-    // 7. Join order, join methods and access paths, by cost
+    // 7. Rewrites (`rewrite.rs`): the same query, cheaper to plan and run.
+    if env.settings.enable_rewrites {
+        super::rewrite::rewrite(&mut plan, &input_types);
+    }
+
+    // 8. Join order, join methods and access paths, by cost
     //    (`join_order.rs`): ORDER BY and LIMIT are known now, and they
     //    change which choice is cheapest.
     super::join_order::choose(tx, env, &mut plan, grouped, &input_types)?;

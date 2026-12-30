@@ -90,6 +90,9 @@ pub struct Settings {
     /// Leading inner joins the planner may reorder (PostgreSQL's
     /// `join_collapse_limit`; 1 = keep the written order).
     pub join_collapse_limit: usize,
+    /// Query rewrites (`rewrite.rs`); loopdb only, for tests and
+    /// measurements: PostgreSQL has no switch for them.
+    pub enable_rewrites: bool,
 }
 
 impl Default for Settings {
@@ -103,6 +106,7 @@ impl Default for Settings {
             enable_mergejoin: true,
             cache_pages: 4096,
             join_collapse_limit: super::join_order::MAX_DP_TABLES,
+            enable_rewrites: true,
         }
     }
 }

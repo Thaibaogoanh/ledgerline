@@ -155,6 +155,17 @@ fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<Stri
         line(out, &mut depth, format!("Result{}", shown(zero, 1.0)));
         return;
     }
+    // Conditions on no column, checked once before any table is read
+    // (`rewrite::one_time_filters`), as PostgreSQL shows them.
+    if let Some(f) = &s.const_filter {
+        line(out, &mut depth, "Result".to_string());
+        let indent = if depth == 1 { 2 } else { 6 * (depth - 2) + 6 };
+        out.push(format!(
+            "{}One-Time Filter: {}",
+            " ".repeat(indent),
+            expr(f, &names)
+        ));
+    }
     sources(s, s.sources.len() - 1, depth, &names, &c, out);
 }
 

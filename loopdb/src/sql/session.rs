@@ -102,6 +102,8 @@ fn planner_flag<'a>(s: &'a mut Settings, name: &str) -> Option<&'a mut bool> {
         "enable_nestloop" => Some(&mut s.enable_nestloop),
         "enable_hashjoin" => Some(&mut s.enable_hashjoin),
         "enable_mergejoin" => Some(&mut s.enable_mergejoin),
+        // loopdb only (docs/loopdb/20).
+        "enable_rewrites" => Some(&mut s.enable_rewrites),
         _ => None,
     }
 }

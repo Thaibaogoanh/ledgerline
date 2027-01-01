@@ -447,3 +447,127 @@ fn aggregates_over_a_batch_of_nulls() {
         let _ = same(&mut s, q, &[]).unwrap();
     }
 }
+
+/// Joins (docs/loopdb/23): the first table and the hash/merge build sides
+/// are read in batches, every scan decodes only the columns the plan
+/// reads; the rows, their order and the first error stay the row
+/// executor's.
+#[test]
+fn joins_read_their_leaf_scans_in_batches() {
+    let dir = TempDir::new("vec-joins");
+    let mut s = session(&dir);
+    table(&mut s, 2500);
+    // `u`: 40 rows; `y` is 0 for u.id = 7, NULL for u.id % 11 = 5.
+    ok(
+        &mut s,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, y BIGINT, w TEXT)",
+    );
+    let vals: Vec<String> = (0..40)
+        .map(|i| {
+            let y = match i {
+                7 => "0".to_string(),
+                i if i % 11 == 5 => "NULL".to_string(),
+                i => (i * 3 - 20).to_string(),
+            };
+            format!("({i}, {y}, 'u{}')", i % 4)
+        })
+        .collect();
+    ok(&mut s, &format!("INSERT INTO u VALUES {}", vals.join(",")));
+    ok(&mut s, "ANALYZE");
+    let plan = explain(&mut s, "SELECT t.id, u.w FROM t JOIN u ON u.id = t.g");
+    assert!(plan.contains("batched scans"), "{plan}");
+    ok(&mut s, "SET enable_vectorized = off");
+    let plan = explain(&mut s, "SELECT t.id, u.w FROM t JOIN u ON u.id = t.g");
+    ok(&mut s, "SET enable_vectorized = on");
+    assert!(!plan.contains("batched"), "{plan}");
+
+    let methods: &[&[&str]] = &[
+        &[],
+        &["SET enable_hashjoin = off", "SET enable_mergejoin = off"],
+        &["SET enable_nestloop = off", "SET enable_mergejoin = off"],
+        &["SET enable_nestloop = off", "SET enable_hashjoin = off"],
+    ];
+    let fixed = [
+        // A first-table condition fails (x = 0 in row 0) ...
+        "SELECT t.id, u.id FROM t JOIN u ON u.id = t.g WHERE 1000 / t.x > 1",
+        // ... not when AND stops first, or LIMIT stops first.
+        "SELECT t.id, u.id FROM t JOIN u ON u.id = t.g WHERE t.x <> 0 AND 1000 / t.x > 1",
+        "SELECT t.id, u.w FROM t JOIN u ON u.id = t.g WHERE t.id > 0 AND 1000 / t.x > -99 LIMIT 5",
+        // A later level fails first (u.id = 7 joins t.g = 7, row 7),
+        // before the first-table error of row 50.
+        "SELECT t.id, 1000 / u.y FROM t JOIN u ON u.id = t.g WHERE t.id > 0 AND 100 / t.x > -99",
+        // A build-side filter fails.
+        "SELECT t.id, u.id FROM t JOIN u ON u.id = t.g WHERE 10 / u.y > 0",
+        "SELECT t.id, u.id FROM t JOIN u ON u.id = t.g WHERE u.y IS NOT NULL AND u.y <> 0 AND 10 / u.y > 0",
+        // Columns read only by the output, ORDER BY, GROUP BY or a later
+        // level's condition are decoded.
+        "SELECT t.pad, u.w FROM t JOIN u ON u.id = t.g WHERE t.id < 30 ORDER BY t.id, u.id",
+        "SELECT u.w, count(*), sum(t.x), max(t.s) FROM t JOIN u ON u.id = t.g GROUP BY u.w ORDER BY u.w",
+        "SELECT t.id FROM t JOIN u ON u.id = t.g AND u.w = t.s ORDER BY t.id",
+        "SELECT t.id, u.id FROM t LEFT JOIN u ON u.id = t.x WHERE t.id < 200 ORDER BY t.id",
+        "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.x AND u.y > 0) ORDER BY t.id",
+    ];
+    for set in methods {
+        for stmt in *set {
+            ok(&mut s, stmt);
+        }
+        for q in fixed {
+            let _ = same(&mut s, q, &[]);
+        }
+        for name in ["enable_nestloop", "enable_hashjoin", "enable_mergejoin"] {
+            ok(&mut s, &format!("SET {name} = on"));
+        }
+    }
+    assert_eq!(same(&mut s, fixed[0], &[]), Err("22012".into()));
+    assert!(same(&mut s, fixed[1], &[]).is_ok());
+    assert!(same(&mut s, fixed[2], &[]).is_ok());
+    assert_eq!(same(&mut s, fixed[3], &[]), Err("22012".into()));
+
+    // Random two-table queries, with any join method and in either order.
+    let mut rng = Rng::new(23);
+    let t_conds = [
+        "t.x > 3",
+        "t.x IS NULL",
+        "1000 / t.x > 5",
+        "t.s LIKE 'w1%'",
+        "t.big + t.id * 100 > 0",
+        "t.b",
+        "t.g < 5",
+        "(t.x % 3 = 1 OR t.s IS NULL)",
+    ];
+    let u_conds = ["u.y > 0", "100 / u.y < 50", "u.w = 'u1'", "u.y IS NULL"];
+    let joins = ["u.id = t.g", "u.id = t.x", "u.y = t.x", "u.w = t.s"];
+    let mut errors = 0;
+    for _ in 0..200 {
+        let set = methods[rng.below(methods.len() as u64) as usize];
+        for stmt in set {
+            ok(&mut s, stmt);
+        }
+        let order = ["SET join_collapse_limit = 1", "SET join_collapse_limit = 8"];
+        ok(&mut s, order[rng.below(2) as usize]);
+        let mut w = vec![joins[rng.below(4) as usize].to_string()];
+        for _ in 0..rng.below(3) {
+            w.push(t_conds[rng.below(t_conds.len() as u64) as usize].into());
+        }
+        if rng.chance(50) {
+            w.push(u_conds[rng.below(4) as usize].into());
+        }
+        let (from, where_) = if rng.chance(50) {
+            ("t, u", w.join(" AND "))
+        } else {
+            ("u, t", w.join(" AND "))
+        };
+        let q = match rng.below(3) {
+            0 => format!("SELECT t.id, u.id, t.x FROM {from} WHERE {where_} ORDER BY t.id, u.id"),
+            1 => format!("SELECT u.w, count(*), sum(t.x) FROM {from} WHERE {where_} GROUP BY u.w ORDER BY u.w"),
+            _ => format!("SELECT t.id, u.y FROM {from} WHERE {where_} LIMIT {}", rng.below(20)),
+        };
+        if same(&mut s, &q, &[]).is_err() {
+            errors += 1;
+        }
+        for name in ["enable_nestloop", "enable_hashjoin", "enable_mergejoin"] {
+            ok(&mut s, &format!("SET {name} = on"));
+        }
+    }
+    assert!(errors > 10 && errors < 190, "{errors} of 200 failed");
+}

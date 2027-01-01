@@ -108,6 +108,17 @@ fn reads_columns(e: &Expr) -> bool {
         } => reads_columns(expr) || reads_columns(low) || reads_columns(high),
         Expr::Like { expr, pattern, .. } => reads_columns(expr) || reads_columns(pattern),
         Expr::Func { args, star, .. } => *star || args.iter().any(reads_columns),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => {
+            operand.as_deref().is_some_and(reads_columns)
+                || whens
+                    .iter()
+                    .any(|(c, t)| reads_columns(c) || reads_columns(t))
+                || otherwise.as_deref().is_some_and(reads_columns)
+        }
         // A subquery reads its tables (and maybe the outer row).
         Expr::InSubquery { .. } | Expr::Exists(_) | Expr::ScalarSubquery(_) => true,
     }
@@ -141,6 +152,21 @@ fn subqueries<'a>(e: &'a Expr, out: &mut Vec<&'a Select>) {
             }
         }
         Expr::Func { args, .. } => args.iter().for_each(|x| subqueries(x, out)),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => {
+            let parts = whens.iter().flat_map(|(c, t)| [c, t]);
+            for x in operand
+                .as_deref()
+                .into_iter()
+                .chain(parts)
+                .chain(otherwise.as_deref())
+            {
+                subqueries(x, out);
+            }
+        }
         Expr::InSubquery { expr, query, .. } => {
             subqueries(expr, out);
             out.push(query);

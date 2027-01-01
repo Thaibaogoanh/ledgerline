@@ -174,6 +174,13 @@ fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<Stri
             "Execution: vectorized (batches of up to {} rows)",
             super::vector::BATCH
         ));
+    } else if s.decode.is_some() && s.sources.len() > 1 {
+        // A join (docs/loopdb/23): the scans that read a table once.
+        out.push(format!(
+            "Execution: batched scans of the first table and of hash/merge build sides \
+             (up to {} rows), joins row by row",
+            super::vector::BATCH
+        ));
     }
 }
 
@@ -448,5 +455,12 @@ fn expr(e: &BExpr, names: &[String]) -> String {
                 .join(", ")
         ),
         BExpr::Cast(x, ty) => format!("{}::{}", expr(x, names), ty.name()),
+        BExpr::Case(branches, otherwise) => {
+            let mut s = "CASE".to_string();
+            for (c, v) in branches {
+                s += &format!(" WHEN {} THEN {}", expr(c, names), expr(v, names));
+            }
+            format!("{s} ELSE {} END", expr(otherwise, names))
+        }
     }
 }

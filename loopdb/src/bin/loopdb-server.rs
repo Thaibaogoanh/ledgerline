@@ -33,6 +33,7 @@ fn main() -> ExitCode {
     let mut listen = "127.0.0.1:5433".to_string();
     let mut max_connections = 64usize;
     let mut idle_secs = loopdb::pgwire::DEFAULT_IDLE_IN_TRANSACTION.as_secs();
+    let mut opts = Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -52,6 +53,14 @@ fn main() -> ExitCode {
                 idle_secs = value("--idle-in-transaction-timeout-secs")
                     .parse()
                     .unwrap_or_else(|_| usage("timeout must be a number of seconds"))
+            }
+            // The page cache, like PostgreSQL's shared_buffers: a scan of a
+            // table larger than it reads the file again (docs/loopdb/23).
+            "--cache-mib" => {
+                let mib: usize = value("--cache-mib")
+                    .parse()
+                    .unwrap_or_else(|_| usage("--cache-mib must be a number"));
+                opts.cache_pages = (mib * 1024 * 1024 / loopdb::page::PAGE_SIZE).max(16);
             }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
@@ -96,7 +105,7 @@ fn main() -> ExitCode {
         );
     }
 
-    let db = match Database::open(&data, Options::default()) {
+    let db = match Database::open(&data, opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("cannot open {data}: {e}");
@@ -137,7 +146,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("error: {msg}");
     }
     eprintln!(
-        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30]"
+        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32]"
     );
     std::process::exit(2)
 }

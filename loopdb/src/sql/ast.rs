@@ -266,4 +266,10 @@ pub enum Expr {
         expr: Box<Expr>,
         ty: DataType,
     },
+    /// `CASE [operand] WHEN a THEN b ... [ELSE c] END`.
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        otherwise: Option<Box<Expr>>,
+    },
 }

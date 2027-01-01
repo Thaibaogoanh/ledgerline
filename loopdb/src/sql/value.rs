@@ -263,6 +263,16 @@ pub fn encode_row(row: &[Value]) -> Vec<u8> {
 }
 
 pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
+    decode_columns(bytes, types, None)
+}
+
+/// `decode_row`, with NULL for the columns `needed` leaves out (their
+/// bytes are checked, not copied).
+pub fn decode_columns(
+    bytes: &[u8],
+    types: &[DataType],
+    needed: Option<&[bool]>,
+) -> Result<Vec<Value>> {
     let mut r = Reader::new(bytes);
     let n = r.u16()? as usize;
     if n != types.len() {
@@ -278,15 +288,24 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>> {
             row.push(Value::Null);
             continue;
         }
-        row.push(match ty {
+        let v = match ty {
             DataType::Int => Value::Int(r.u64()? as i64),
             DataType::Bool => Value::Bool(r.u8()? != 0),
             DataType::Text => {
                 let len = r.u32()? as usize;
                 let s = std::str::from_utf8(r.take(len)?)
                     .map_err(|_| Error::Corrupt("invalid UTF-8 in row".into()))?;
-                Value::Text(s.to_owned())
+                if needed.is_some_and(|n| !n[i]) {
+                    Value::Null
+                } else {
+                    Value::Text(s.to_owned())
+                }
             }
+        };
+        row.push(if needed.is_some_and(|n| !n[i]) {
+            Value::Null
+        } else {
+            v
         });
     }
     Ok(row)

@@ -571,3 +571,95 @@ fn randomized_against_model() {
         }
     }
 }
+
+#[test]
+fn case_expressions() {
+    let dir = TempDir::new("case");
+    let mut s = Session::new(open(&dir));
+    s.query(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT, s TEXT);
+         INSERT INTO t VALUES (1, 5, 'a'), (2, -3, 'b'), (3, NULL, NULL), (4, 0, 'a')",
+    )
+    .unwrap();
+    let col = |s: &mut Session, sql: &str| -> Vec<String> {
+        rows(s, sql).into_iter().map(|r| r.join("|")).collect()
+    };
+    // Searched CASE: first TRUE branch; NULL conditions are not TRUE.
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT CASE WHEN x > 0 THEN 'pos' WHEN x < 0 THEN 'neg' ELSE 'zero or null' END FROM t ORDER BY id"
+        ),
+        ["pos", "neg", "zero or null", "zero or null"]
+    );
+    // No ELSE: NULL.
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT CASE WHEN x > 0 THEN x END FROM t ORDER BY id"
+        ),
+        ["5", "NULL", "NULL", "NULL"]
+    );
+    // Simple CASE compares with `=`: NULL matches nothing.
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT CASE s WHEN 'a' THEN 1 WHEN NULL THEN 2 ELSE 3 END FROM t ORDER BY id"
+        ),
+        ["1", "3", "3", "1"]
+    );
+    // Only the branch taken is evaluated: no division by zero.
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT CASE WHEN x = 0 THEN 0 ELSE 100 / x END FROM t ORDER BY id"
+        ),
+        ["20", "-33", "NULL", "0"]
+    );
+    assert_eq!(err(&mut s, "SELECT CASE WHEN TRUE THEN 1 / 0 END"), "22012");
+    // Inside and around aggregates (TPC-H Q12, Q14).
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT s, sum(CASE WHEN x > 0 THEN 1 ELSE 0 END), count(*) FROM t GROUP BY s ORDER BY s"
+        ),
+        ["a|1|2", "b|0|1", "NULL|0|1"]
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT CASE WHEN sum(x) > 0 THEN 'up' ELSE 'down' END FROM t"
+        ),
+        "up"
+    );
+    assert_eq!(
+        col(
+            &mut s,
+            "SELECT id FROM t WHERE CASE WHEN s = 'a' THEN x >= 0 ELSE FALSE END ORDER BY id"
+        ),
+        ["1", "4"]
+    );
+    // Parameters take the branches' type.
+    let r = s
+        .query_with(
+            "SELECT CASE WHEN x > $1 THEN $2 ELSE x END FROM t ORDER BY id",
+            &[Value::Int(0), Value::Int(99)],
+        )
+        .unwrap();
+    let got: Vec<_> = r[0].rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        got,
+        [Value::Int(99), Value::Int(-3), Value::Null, Value::Int(0)]
+    );
+    // Branches of two types, a missing WHEN or END.
+    assert_eq!(
+        err(&mut s, "SELECT CASE WHEN x > 0 THEN 1 ELSE 'a' END FROM t"),
+        "42804"
+    );
+    assert_eq!(err(&mut s, "SELECT CASE ELSE 1 END"), "42601");
+    assert_eq!(err(&mut s, "SELECT CASE 1 END"), "42601");
+    assert_eq!(err(&mut s, "SELECT CASE WHEN TRUE THEN 1"), "42601");
+    // Folded when the conditions are constants.
+    let plan = col(&mut s, "EXPLAIN SELECT id FROM t WHERE CASE WHEN 1 = 2 THEN x > 0 WHEN TRUE THEN x < 0 ELSE s = 'a' END").join("\n");
+    assert!(plan.contains("x < 0") && !plan.contains("CASE"), "{plan}");
+}

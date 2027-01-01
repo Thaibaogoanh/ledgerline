@@ -293,7 +293,15 @@ fn rewrites_never_change_results() {
         "a.k = a.k",
         "a.c_id = a.k",
     ];
-    let conds_b = ["b.v = 3", "b.v IS NULL", "b.a_id = 9", "b.v = c.tag"];
+    let conds_b = [
+        "b.v = 3",
+        "b.v IS NULL",
+        "b.a_id = 9",
+        "b.v = c.tag",
+        "((b.v = c.tag AND a.k = 1) OR (b.v = c.tag AND b.v IS NULL))",
+        "((b.v = 2 AND a.k < 5) OR (a.k < 5 AND b.v = 2 AND c.tag = 1) OR (b.v = 2 AND a.k < 5 AND c.name LIKE 'c1%'))",
+        "((b.a_id = a.k AND c.tag = 2) OR (b.a_id = a.k AND c.tag = 3))",
+    ];
     for _ in 0..150 {
         let left_c = rng.below(2) == 0;
         let left_b = rng.below(2) == 0;
@@ -337,4 +345,73 @@ fn rewrites_never_change_results() {
         };
         same_rows(&mut s, &format!("SELECT {outputs} FROM {from}{filter}"));
     }
+}
+
+#[test]
+fn common_parts_of_an_or_are_factored_out() {
+    let dir = TempDir::new("rw-or");
+    let mut s = session(&dir);
+    tables(&mut s);
+    // TPC-H Q19's shape: the join condition only inside the branches.
+    let q19 = "SELECT a.id, c.tag FROM a, c WHERE \
+               (c.id = a.c_id AND c.tag = 1 AND a.k < 5) \
+               OR (a.c_id = c.id AND c.tag = 2 AND a.k BETWEEN 5 AND 9) \
+               OR (c.id = a.c_id AND c.tag = 3 AND a.k > 15)";
+    // The second branch writes the join condition the other way round.
+    let plan = explain(&mut s, q19);
+    assert!(
+        plan.contains("Hash Join") || plan.contains("Merge Join") || plan.contains("Index"),
+        "{plan}"
+    );
+    assert!(!plan.contains("(c.id = a.c_id AND"), "{plan}");
+    ok(&mut s, "SET enable_rewrites = off");
+    let before = explain(&mut s, q19);
+    ok(&mut s, "SET enable_rewrites = on");
+    assert!(!before.contains("Hash Join"), "{before}");
+    let r = same_rows(&mut s, q19);
+    assert!(!r.is_empty());
+
+    // Each branch's conditions on c alone, OR-ed, filter c before the
+    // join; the OR itself stays.
+    let c_scan = plan
+        .lines()
+        .skip_while(|l| !l.contains("on c"))
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        c_scan.contains("Filter:") && c_scan.contains(" OR "),
+        "{plan}"
+    );
+    // Not from an OR that can fail: see the last case.
+
+    // `x OR (x AND y)` is `x`.
+    let q = "SELECT id FROM a WHERE k = 3 OR (k = 3 AND c_id = 1)";
+    let plan = explain(&mut s, q);
+    assert!(!plan.contains(" OR "), "{plan}");
+    same_rows(&mut s, q);
+
+    // `x = y` and `y = x` are one condition; `x < y` and `y < x` are not.
+    let q = "SELECT id FROM a WHERE (k < c_id AND id < 300) OR (c_id < k AND id < 300)";
+    let r = same_rows(&mut s, q);
+    assert!(!r.is_empty());
+    assert!(explain(&mut s, q).contains(" OR "));
+
+    // Nothing common: unchanged.
+    let q = "SELECT id FROM a WHERE (k = 3 AND c_id = 1) OR (k = 4 AND c_id = 2)";
+    assert!(explain(&mut s, q).contains(" OR "));
+    same_rows(&mut s, q);
+
+    // Arithmetic could fail: `b.v / a.k` is only reached in a branch
+    // where `a.k = 0` is false, and factoring would run it first.
+    ok(&mut s, "INSERT INTO a VALUES (1000, 5, 0)");
+    ok(&mut s, "INSERT INTO b VALUES (9000, 1000, 1)");
+    let q = "SELECT b.id FROM a JOIN b ON b.a_id = a.id WHERE \
+             (a.k <> 0 AND b.v / a.k > 0) OR (b.v / a.k > 0 AND a.k > 100)";
+    let plan = explain(&mut s, q);
+    assert!(plan.contains(" OR "), "{plan}");
+    let with = s.query(q).map_err(|e| e.sqlstate());
+    ok(&mut s, "SET enable_rewrites = off");
+    let without = s.query(q).map_err(|e| e.sqlstate());
+    ok(&mut s, "SET enable_rewrites = on");
+    assert_eq!(with.map(|_| ()), without.map(|_| ()));
 }

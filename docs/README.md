@@ -62,6 +62,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 52. [loopdb 20 — Viết lại truy vấn: gấp hằng số, LEFT JOIN thành INNER JOIN bằng phân tích NULL, bộ lọc một lần, lớp tương đương có hằng, bỏ LEFT JOIN thừa trên khóa duy nhất](loopdb/20-rewrites.md)
 53. [loopdb 21 — Subquery thành semi-join và anti-join: `EXISTS`, `IN`, `NOT IN` với NULL, phạm vi tên, semi-join trên khóa duy nhất thành inner join](loopdb/21-subqueries.md)
 54. [loopdb 22 — Thực thi theo vector: lô có kiểu, lỗi giống hệt executor từng dòng, GROUP BY theo cột, vì sao chỉ nhanh 2–3,5 lần](loopdb/22-vectorized.md)
+55. [loopdb 23 — TPC-H (một phần): 10/22 câu khớp SQLite, `CASE`, tách phần chung của OR và bộ lọc suy ra (Q19), quét lá theo lô trong join, so với SQLite](loopdb/23-tpch.md)
 
 ## Theo thành phần
 

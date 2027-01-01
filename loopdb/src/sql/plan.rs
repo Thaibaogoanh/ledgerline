@@ -40,6 +40,10 @@ pub enum BExpr {
     Like(Box<BExpr>, Box<BExpr>, bool),
     Func(Scalar, Vec<BExpr>),
     Cast(Box<BExpr>, DataType),
+    /// Searched `CASE`: the value of the first branch whose condition is
+    /// TRUE, else the last expression. A simple `CASE x WHEN v` is bound
+    /// as `CASE WHEN x = v`.
+    Case(Vec<(BExpr, BExpr)>, Box<BExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +170,12 @@ pub struct SelectPlan {
     /// Run by the vectorized executor (`vector.rs`): one table, and
     /// `SET enable_vectorized` on.
     pub vectorized: bool,
+    /// Columns of the combined row that any expression reads; scans
+    /// decode only these (the others stay NULL), and in a join the first
+    /// table and the hash/merge build sides are read in batches
+    /// (docs/loopdb/23-tpch.md). `None` with `SET enable_vectorized =
+    /// off`: every column, row by row.
+    pub decode: Option<Vec<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +299,17 @@ fn contains_aggregate(e: &Expr) -> bool {
             expr, low, high, ..
         } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
         Expr::Like { expr, pattern, .. } => contains_aggregate(expr) || contains_aggregate(pattern),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => {
+            operand.as_deref().is_some_and(contains_aggregate)
+                || whens
+                    .iter()
+                    .any(|(c, t)| contains_aggregate(c) || contains_aggregate(t))
+                || otherwise.as_deref().is_some_and(contains_aggregate)
+        }
         // A subquery's aggregates are its own.
         Expr::Literal(_)
         | Expr::Column { .. }
@@ -522,6 +543,11 @@ impl Binder {
                 BExpr::Like(Box::new(x), Box::new(p), *negated)
             }
             Expr::Cast { expr, ty } => BExpr::Cast(Box::new(self.bind(expr)?), *ty),
+            Expr::Case {
+                operand,
+                whens,
+                otherwise,
+            } => self.bind_case(operand.as_deref(), whens, otherwise.as_deref())?,
             Expr::Func { name, args, star } => {
                 if let Some(func) = agg_func(name, *star) {
                     return self.bind_aggregate(func, args);
@@ -564,6 +590,53 @@ impl Binder {
                 BExpr::Func(f, bound)
             }
         })
+    }
+
+    /// Every branch has one type (as in PostgreSQL, where `CASE WHEN c
+    /// THEN 1 ELSE 'a' END` is an error); NULL and parameters take it.
+    fn bind_case(
+        &mut self,
+        operand: Option<&Expr>,
+        whens: &[(Expr, Expr)],
+        otherwise: Option<&Expr>,
+    ) -> Result<BExpr> {
+        let mut branches = Vec::new();
+        for (cond, then) in whens {
+            let c = match operand {
+                Some(x) => self.bind(&Expr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(x.clone()),
+                    right: Box::new(cond.clone()),
+                })?,
+                None => self.bind(cond)?,
+            };
+            self.note_param(&c, Some(DataType::Bool));
+            branches.push((c, self.bind(then)?));
+        }
+        let otherwise = match otherwise {
+            Some(e) => self.bind(e)?,
+            None => BExpr::Const(Value::Null),
+        };
+        let mut ty: Option<DataType> = None;
+        for v in branches.iter().map(|(_, t)| t).chain([&otherwise]) {
+            if matches!(v, BExpr::Param(_)) {
+                continue;
+            }
+            match (ty, self.bound_type(v)) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(Error::sql(
+                        "42804",
+                        format!("CASE types {} and {} cannot be matched", a.name(), b.name()),
+                    ))
+                }
+                (None, t) => ty = t,
+                _ => {}
+            }
+        }
+        for v in branches.iter().map(|(_, t)| t).chain([&otherwise]) {
+            self.note_param(v, ty);
+        }
+        Ok(BExpr::Case(branches, Box::new(otherwise)))
     }
 
     fn bind_aggregate(&mut self, func: AggFunc, args: &[Expr]) -> Result<BExpr> {
@@ -662,6 +735,14 @@ pub fn expr_type(
             Scalar::Coalesce => args.iter().find_map(|a| expr_type(a, col, params)),
         },
         BExpr::Cast(_, ty) => Some(*ty),
+        BExpr::Case(branches, otherwise) => branches
+            .iter()
+            .map(|(_, t)| t)
+            .chain([&**otherwise])
+            .filter(
+                |v| !matches!(v, BExpr::Param(i) if params.get(*i).copied().flatten().is_none()),
+            )
+            .find_map(|v| expr_type(v, col, params)),
     }
 }
 
@@ -682,6 +763,70 @@ fn split_conjuncts(e: BExpr, out: &mut Vec<BExpr>) {
         }
         other => out.push(other),
     }
+}
+
+/// Columns of the combined row that executing `p` reads: every
+/// condition, access path bound and join key of every table, and the
+/// outputs, sort keys, group keys and aggregate arguments. With
+/// aggregation, the outputs, HAVING and ORDER BY read the grouped rows
+/// (keys, then aggregates), not the combined row.
+pub(super) fn columns_read(p: &SelectPlan) -> Vec<bool> {
+    let mut need = vec![false; p.width];
+    let mut mark = |e: &BExpr| visit_cols(e, &mut |c| need[c] = true);
+    for s in &p.sources {
+        s.on.iter().chain(&s.filters).for_each(&mut mark);
+        if let Access::Key {
+            eq, lower, upper, ..
+        } = &s.access
+        {
+            eq.iter().for_each(&mut mark);
+            lower.iter().chain(upper).for_each(|(_, e)| mark(e));
+        }
+        match &s.method {
+            JoinMethod::NestedLoop => {}
+            JoinMethod::Hash {
+                outer,
+                inner,
+                build_filter,
+            } => {
+                build_filter.iter().for_each(&mut mark);
+                for &o in outer {
+                    mark(&BExpr::Col(o));
+                }
+                for &i in inner {
+                    mark(&BExpr::Col(s.offset + i));
+                }
+            }
+            JoinMethod::Merge {
+                outer,
+                inner,
+                build_filter,
+            } => {
+                build_filter.iter().for_each(&mut mark);
+                mark(&BExpr::Col(*outer));
+                mark(&BExpr::Col(s.offset + inner));
+            }
+        }
+    }
+    match &p.agg {
+        Some(a) => {
+            a.group_by.iter().for_each(&mut mark);
+            a.aggs
+                .iter()
+                .filter_map(|a| a.arg.as_ref())
+                .for_each(&mut mark);
+        }
+        None => {
+            p.outputs.iter().for_each(&mut mark);
+            p.having.iter().for_each(&mut mark);
+            for (k, _) in &p.order {
+                if let SortKey::Expr(e) = k {
+                    mark(e);
+                }
+            }
+        }
+    }
+    need
 }
 
 /// Largest column position referenced by `e`, if any.
@@ -705,6 +850,13 @@ pub(super) fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
             list.iter().for_each(|i| visit_cols(i, f));
         }
         BExpr::Func(_, args) => args.iter().for_each(|a| visit_cols(a, f)),
+        BExpr::Case(branches, otherwise) => {
+            for (c, v) in branches {
+                visit_cols(c, f);
+                visit_cols(v, f);
+            }
+            visit_cols(otherwise, f);
+        }
     }
 }
 
@@ -1852,6 +2004,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         limit,
         offset,
         vectorized: false,
+        decode: None,
     };
 
     // 7. Rewrites (`rewrite.rs`): the same query, cheaper to plan and run.
@@ -1866,6 +2019,9 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
 
     // 9. Which executor (`vector.rs`).
     plan.vectorized = env.settings.enable_vectorized && super::vector::supports(&plan);
+    if env.settings.enable_vectorized {
+        plan.decode = Some(columns_read(&plan));
+    }
     Ok(Plan {
         kind: PlanKind::Select(plan),
         columns,

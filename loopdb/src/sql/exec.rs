@@ -20,7 +20,7 @@ use super::catalog::{self, IndexDef, TableDef};
 use super::plan::*;
 use super::stats::Collector;
 use super::value::{
-    decode_row, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
+    decode_columns, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
 };
 use super::vector::{self, Consumer};
 use crate::btree::BTree;
@@ -106,6 +106,14 @@ pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
             }
         },
         BExpr::Cast(x, ty) => eval(x, row, params)?.coerce(*ty)?,
+        BExpr::Case(branches, otherwise) => {
+            for (c, v) in branches {
+                if truth(eval(c, row, params)?)? == Some(true) {
+                    return eval(v, row, params);
+                }
+            }
+            eval(otherwise, row, params)?
+        }
         BExpr::Func(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -376,10 +384,30 @@ fn iterate<T: PageRead>(
     b: &Bounds,
     f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool>,
 ) -> Result<()> {
+    iterate_cols(tx, table, access, b, None, f)
+}
+
+/// `iterate`, decoding only the columns `needed` marks (the table's own
+/// slice of `SelectPlan::decode`; `None`: all).
+fn iterate_cols<T: PageRead>(
+    tx: &T,
+    table: &TableDef,
+    access: &Access,
+    b: &Bounds,
+    needed: Option<&[bool]>,
+    f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool>,
+) -> Result<()> {
     let types = table.types();
     iterate_raw(tx, table, access, b, &mut |pk, bytes| {
-        f(pk.to_vec(), decode_row(bytes, &types)?)
+        f(pk.to_vec(), decode_columns(bytes, &types, needed)?)
     })
+}
+
+/// This table's slice of the plan's decoded columns.
+fn own_columns<'p>(p: &'p SelectPlan, src: &Source) -> Option<&'p [bool]> {
+    p.decode
+        .as_deref()
+        .map(|d| &d[src.offset..src.offset + src.table.columns.len()])
 }
 
 /// `iterate` without decoding: `f(primary_key_bytes, encoded_row)`. The
@@ -489,6 +517,7 @@ struct MergeState {
 /// merge join reads its table once), minus those `build_filter` rejects.
 fn read_once<T: PageRead>(
     tx: &T,
+    p: &SelectPlan,
     src: &Source,
     build_filter: &[BExpr],
     params: &[Value],
@@ -498,6 +527,15 @@ fn read_once<T: PageRead>(
     // Conditions refer to the combined row; only this table's range of
     // it is filled.
     let own = src.offset..src.offset + src.table.columns.len();
+    if let Some(needed) = p.decode.as_deref() {
+        // In batches (docs/loopdb/23-tpch.md).
+        let mut keep = Keep {
+            own: own.clone(),
+            out: &mut out,
+        };
+        vector::scan(tx, src, &b, build_filter, needed, params, &mut keep)?;
+        return Ok(out);
+    }
     let mut tmp = vec![Value::Null; own.end];
     iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
         if build_filter.is_empty() {
@@ -518,10 +556,76 @@ fn read_once<T: PageRead>(
     Ok(out)
 }
 
+/// Build rows from the batches of `vector::scan`: this table's columns.
+struct Keep<'a> {
+    own: std::ops::Range<usize>,
+    out: &'a mut Vec<Vec<Value>>,
+}
+
+impl Consumer for Keep<'_> {
+    fn row(&mut self, row: &[Value]) -> Result<bool> {
+        self.out.push(row[self.own.clone()].to_vec());
+        Ok(true)
+    }
+
+    fn batch(&mut self, b: &vector::Batch, _width: usize) -> Result<bool> {
+        for i in 0..b.n {
+            self.out
+                .push(self.own.clone().map(|c| b.value(c, i)).collect());
+        }
+        Ok(true)
+    }
+}
+
+/// The levels after the first, for each row of the first table's
+/// batches (`vector::scan`).
+struct JoinRest<'a, T: PageRead> {
+    tx: &'a T,
+    p: &'a SelectPlan,
+    params: &'a [Value],
+    states: &'a mut [LevelState],
+    f: &'a mut dyn FnMut(&[Value]) -> Result<bool>,
+    row: Vec<Value>,
+}
+
+impl<T: PageRead> Consumer for JoinRest<'_, T> {
+    fn row(&mut self, row: &[Value]) -> Result<bool> {
+        self.row.clone_from_slice(row);
+        join_level(
+            self.tx,
+            self.p,
+            1,
+            &mut self.row,
+            self.params,
+            self.states,
+            self.f,
+        )
+    }
+
+    fn batch(&mut self, b: &vector::Batch, _width: usize) -> Result<bool> {
+        for i in 0..b.n {
+            b.row_into(i, &mut self.row);
+            if !join_level(
+                self.tx,
+                self.p,
+                1,
+                &mut self.row,
+                self.params,
+                self.states,
+                self.f,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Rows of the inner table that may join the current outer row, by
 /// method; every one is still checked against all conditions.
 fn candidates<'s, T: PageRead>(
     tx: &T,
+    p: &SelectPlan,
     src: &Source,
     state: &'s mut LevelState,
     row: &[Value],
@@ -540,10 +644,11 @@ fn candidates<'s, T: PageRead>(
                     rows: Vec::new(),
                     groups: HashMap::new(),
                 };
-                let mut hashed: Vec<(u64, Vec<Value>)> = read_once(tx, src, build_filter, params)?
-                    .into_iter()
-                    .filter_map(|r| t.key(&r, inner).map(|h| (h, r)))
-                    .collect();
+                let mut hashed: Vec<(u64, Vec<Value>)> =
+                    read_once(tx, p, src, build_filter, params)?
+                        .into_iter()
+                        .filter_map(|r| t.key(&r, inner).map(|h| (h, r)))
+                        .collect();
                 // Stable: within a key, rows stay in scan order, so the output
                 // order does not depend on the per-query hash seed.
                 hashed.sort_by_key(|p| p.0);
@@ -569,11 +674,12 @@ fn candidates<'s, T: PageRead>(
             build_filter,
         } => {
             if matches!(state, LevelState::Unbuilt) {
-                let mut pairs: Vec<(Value, Vec<Value>)> = read_once(tx, src, build_filter, params)?
-                    .into_iter()
-                    .map(|r| (r[*inner].clone(), r))
-                    .filter(|(k, _)| !k.is_null())
-                    .collect();
+                let mut pairs: Vec<(Value, Vec<Value>)> =
+                    read_once(tx, p, src, build_filter, params)?
+                        .into_iter()
+                        .map(|r| (r[*inner].clone(), r))
+                        .filter(|(k, _)| !k.is_null())
+                        .collect();
                 // Stable, and linear when the scan was already in order.
                 pairs.sort_by(|a, b| a.0.sort_cmp(&b.0));
                 let (keys, rows) = pairs.into_iter().unzip();
@@ -657,15 +763,33 @@ fn join_level<T: PageRead>(
         join_level(tx, p, level + 1, row, params, rest, f)
     };
     match &src.method {
+        // The first table of a join, in batches (docs/loopdb/23-tpch.md):
+        // its conditions over each batch, then the other levels per row.
+        JoinMethod::NestedLoop if level == 0 && p.decode.is_some() => {
+            let b = bounds(&src.table, &src.access, row, params)?;
+            let conds: Vec<BExpr> = src.on.iter().chain(&src.filters).cloned().collect();
+            let mut next = JoinRest {
+                tx,
+                p,
+                params,
+                states: rest,
+                f,
+                row: vec![Value::Null; p.width],
+            };
+            let needed = p.decode.as_deref().unwrap();
+            vector::scan(tx, src, &b, &conds, needed, params, &mut next)?;
+            return Ok(true);
+        }
         JoinMethod::NestedLoop => {
             let b = bounds(&src.table, &src.access, row, params)?;
-            iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+            let needed = own_columns(p, src);
+            iterate_cols(tx, &src.table, &src.access, &b, needed, &mut |_, r| {
                 keep_going = one(&mut r.into_iter(), row, rest, &mut matched)?;
                 Ok(keep_going)
             })?;
         }
         _ => {
-            let cands = candidates(tx, src, state, row, params)?;
+            let cands = candidates(tx, p, src, state, row, params)?;
             for r in cands {
                 keep_going = one(&mut r.iter().cloned(), row, rest, &mut matched)?;
                 if !keep_going {

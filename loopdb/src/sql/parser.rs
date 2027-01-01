@@ -84,6 +84,11 @@ const RESERVED: &[&str] = &[
     "false",
     "on",
     "default",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
 ];
 
 struct Parser {
@@ -959,6 +964,45 @@ impl Parser {
         })
     }
 
+    /// `CASE` after the keyword. The height is the tallest part plus one.
+    #[inline(never)]
+    fn case(&mut self) -> Result<Expr> {
+        let mut h = 0;
+        let operand = if self.is_kw("when") {
+            None
+        } else {
+            let e = self.expr()?;
+            h = self.height;
+            Some(Box::new(e))
+        };
+        let mut whens = Vec::new();
+        while self.eat_kw("when") {
+            let cond = self.expr()?;
+            h = h.max(self.height);
+            self.expect_kw("then")?;
+            let then = self.expr()?;
+            h = h.max(self.height);
+            whens.push((cond, then));
+        }
+        if whens.is_empty() {
+            return Err(self.unexpected("WHEN"));
+        }
+        let otherwise = if self.eat_kw("else") {
+            let e = self.expr()?;
+            h = h.max(self.height);
+            Some(Box::new(e))
+        } else {
+            None
+        };
+        self.expect_kw("end")?;
+        self.height = self.grow(h)?;
+        Ok(Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        })
+    }
+
     fn prefix(&mut self) -> Result<Expr> {
         // Leaves keep this; every branch that recurses sets it from its child.
         self.height = 1;
@@ -1024,6 +1068,10 @@ impl Parser {
                 name,
                 quoted: false,
             } if name == "false" => Ok(Expr::Literal(Value::Bool(false))),
+            Token::Ident {
+                name,
+                quoted: false,
+            } if name == "case" => self.case(),
             Token::Ident {
                 name,
                 quoted: false,

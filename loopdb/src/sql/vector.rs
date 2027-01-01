@@ -28,7 +28,7 @@ use std::hash::{BuildHasher, Hasher};
 
 use super::ast::{BinOp, JoinKind};
 use super::exec::{self, AggState, Sink};
-use super::plan::{visit_cols, AggFunc, AggPlan, BExpr, JoinMethod, SelectPlan, SortKey};
+use super::plan::{visit_cols, AggFunc, AggPlan, BExpr, JoinMethod, SelectPlan, Source};
 use super::value::{DataType, Reader, Value};
 use crate::error::{Error, Result};
 use crate::store::PageRead;
@@ -339,6 +339,11 @@ impl Batch {
         }
     }
 
+    /// Column `c` of row `i`; NULL for a column not decoded.
+    pub fn value(&self, c: usize, i: usize) -> Value {
+        self.cols[c].as_ref().map_or(Value::Null, |col| col.get(i))
+    }
+
     fn col(&self, i: usize) -> &Col {
         self.cols[i]
             .as_ref()
@@ -349,27 +354,28 @@ impl Batch {
 /// Builds a batch while the scan decodes rows into it.
 struct Builder {
     n: usize,
+    /// Position of the table's first column in the combined row.
+    offset: usize,
     cols: Vec<Option<Col>>,
 }
 
 impl Builder {
-    fn new(types: &[DataType], needed: &[bool]) -> Builder {
-        let cols = types
-            .iter()
-            .zip(needed)
-            .map(|(t, &need)| {
-                need.then(|| match t {
-                    DataType::Int => Col::Int(Vec::with_capacity(BATCH), Vec::with_capacity(BATCH)),
-                    DataType::Bool => Col::Bool(Vec::new(), Vec::new()),
-                    DataType::Text => Col::Text(
-                        String::new(),
-                        Vec::with_capacity(BATCH),
-                        Vec::with_capacity(BATCH),
-                    ),
-                })
-            })
-            .collect();
-        Builder { n: 0, cols }
+    /// `needed` covers the combined row (`width` columns); the table's
+    /// columns start at `offset`.
+    fn new(types: &[DataType], needed: &[bool], offset: usize) -> Builder {
+        let mut cols: Vec<Option<Col>> = (0..needed.len()).map(|_| None).collect();
+        for (i, t) in types.iter().enumerate() {
+            cols[offset + i] = needed[offset + i].then(|| match t {
+                DataType::Int => Col::Int(Vec::with_capacity(BATCH), Vec::with_capacity(BATCH)),
+                DataType::Bool => Col::Bool(Vec::new(), Vec::new()),
+                DataType::Text => Col::Text(
+                    String::new(),
+                    Vec::with_capacity(BATCH),
+                    Vec::with_capacity(BATCH),
+                ),
+            });
+        }
+        Builder { n: 0, offset, cols }
     }
 
     /// Decode one encoded row (the format of `value::encode_row`) into the
@@ -386,7 +392,7 @@ impl Builder {
         let bitmap = r.take(n.div_ceil(8))?;
         for (i, ty) in types.iter().enumerate() {
             let null = bitmap[i / 8] & (1 << (i % 8)) != 0;
-            let col = self.cols[i].as_mut();
+            let col = self.cols[self.offset + i].as_mut();
             match ty {
                 DataType::Int => {
                     let x = if null { 0 } else { r.u64()? as i64 };
@@ -985,35 +991,6 @@ impl Consumer for Aggregate<'_> {
 
 // --------------------------------------------------------------------- scan
 
-/// Columns any expression of `p` reads.
-fn needed_columns(p: &SelectPlan) -> Vec<bool> {
-    let mut need = vec![false; p.width];
-    let mut mark = |e: &BExpr| visit_cols(e, &mut |c| need[c] = true);
-    let s = &p.sources[0];
-    s.on.iter().chain(&s.filters).for_each(&mut mark);
-    match &p.agg {
-        // With aggregation, the outputs, HAVING and ORDER BY read the
-        // grouped rows (keys, then aggregates), not the table.
-        Some(a) => {
-            a.group_by.iter().for_each(&mut mark);
-            a.aggs
-                .iter()
-                .filter_map(|a| a.arg.as_ref())
-                .for_each(&mut mark);
-        }
-        None => {
-            p.outputs.iter().for_each(&mut mark);
-            p.having.iter().for_each(&mut mark);
-            for (k, _) in &p.order {
-                if let SortKey::Expr(e) = k {
-                    mark(e);
-                }
-            }
-        }
-    }
-    need
-}
-
 /// Run the scan and WHERE of `p` (one table, `supports`) in batches,
 /// feeding `c`.
 pub(super) fn run<T: PageRead>(
@@ -1023,18 +1000,38 @@ pub(super) fn run<T: PageRead>(
     c: &mut dyn Consumer,
 ) -> Result<()> {
     let src = &p.sources[0];
-    let types = src.table.types();
-    let needed = needed_columns(p);
     let conds: Vec<BExpr> = src.on.iter().chain(&src.filters).cloned().collect();
-    let width = p.width;
     let bounds = exec::bounds(&src.table, &src.access, &[], params)?;
-    let mut builder = Builder::new(&types, &needed);
+    let needed = p
+        .decode
+        .as_deref()
+        .expect("vectorized plans decode by column");
+    scan(tx, src, &bounds, &conds, needed, params, c)
+}
+
+/// Read `src` in `bounds` in batches, keep the rows every one of `conds`
+/// (combined-row positions) passes, and feed them to `c`, as rows of
+/// `needed.len()` columns with this table's at `src.offset` and only the
+/// `needed` ones decoded. The first table of a join and the build side
+/// of a hash or merge join are read this way too (`exec.rs`).
+pub(super) fn scan<T: PageRead>(
+    tx: &T,
+    src: &Source,
+    bounds: &exec::Bounds,
+    conds: &[BExpr],
+    needed: &[bool],
+    params: &[Value],
+    c: &mut dyn Consumer,
+) -> Result<()> {
+    let types = src.table.types();
+    let width = needed.len();
+    let mut builder = Builder::new(&types, needed, src.offset);
     let mut size = FIRST_BATCH;
     let mut keep_going = true;
     // One full batch: WHERE, then the consumer.
     let mut flush = |b: Batch| -> Result<bool> {
         let mut cur = Cow::Borrowed(&b);
-        for cond in &conds {
+        for cond in conds {
             match passing(cond, &cur, params) {
                 Ok(keep) if keep.len() == cur.n => {}
                 Ok(keep) => cur = Cow::Owned(cur.gather(&keep)),
@@ -1045,7 +1042,7 @@ pub(super) fn run<T: PageRead>(
                     let mut row = vec![Value::Null; width];
                     for i in 0..b.n {
                         b.row_into(i, &mut row);
-                        if exec::all_true(&conds, &row, params)? && !c.row(&row)? {
+                        if exec::all_true(conds, &row, params)? && !c.row(&row)? {
                             return Ok(false);
                         }
                     }
@@ -1058,7 +1055,7 @@ pub(super) fn run<T: PageRead>(
         }
         c.batch(&cur, width)
     };
-    exec::iterate_raw(tx, &src.table, &src.access, &bounds, &mut |_, bytes| {
+    exec::iterate_raw(tx, &src.table, &src.access, bounds, &mut |_, bytes| {
         builder.push(bytes, &types)?;
         if builder.n == size {
             size = (size * 2).min(BATCH);

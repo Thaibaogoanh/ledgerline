@@ -19,16 +19,26 @@
 //! 6. **Unique semi-joins**: `x IN (SELECT id FROM t)` on a unique key of
 //!    `t` matches at most one row, so it is an inner join, which the join
 //!    order search may move (docs/loopdb/21-subqueries.md).
+//!
+//! Between 1 and 2, **OR factoring**: `(a AND b) OR (a AND c)` →
+//! `a AND (b OR c)`, so that a join condition or a filter repeated in
+//! every branch of an OR (TPC-H Q19) can drive a hash join or an index;
+//! then **implied filters**: from an OR over several tables, the OR of
+//! each branch's conditions on one table, a filter on that table alone
+//! that the OR implies (PostgreSQL's `extract_restriction_or_clauses`).
+//! The OR stays; the filter only removes rows it would reject anyway,
+//! earlier (docs/loopdb/23-tpch.md).
 
 use std::ops::Range;
 
 use super::ast::{BinOp, JoinKind};
-use super::exec::eval;
+use super::exec::{eval, truth};
 use super::plan::{visit_cols, BExpr, Scalar, SelectPlan, SortKey, Source};
 use super::value::{DataType, Value};
 
 pub(super) fn rewrite(plan: &mut SelectPlan, types: &[DataType]) {
     fold_conditions(plan);
+    factor_ors(plan, types);
     simplify_outer_joins(plan);
     one_time_filters(plan);
     equivalence_classes(plan, types);
@@ -46,6 +56,9 @@ fn has_inputs(e: &BExpr) -> bool {
         BExpr::Bin(_, l, r) | BExpr::Like(l, r, _) => has_inputs(l) || has_inputs(r),
         BExpr::InList(x, list, _) => has_inputs(x) || list.iter().any(has_inputs),
         BExpr::Func(_, args) => args.iter().any(has_inputs),
+        BExpr::Case(branches, otherwise) => {
+            has_inputs(otherwise) || branches.iter().any(|(c, v)| has_inputs(c) || has_inputs(v))
+        }
     }
 }
 
@@ -83,6 +96,29 @@ pub(super) fn fold(e: BExpr) -> BExpr {
                 (BinOp::Or, _, f) if *f == FALSE => return l,
                 _ => BExpr::Bin(op, Box::new(l), Box::new(r)),
             }
+        }
+        BExpr::Case(branches, otherwise) => {
+            let mut kept = Vec::new();
+            for (c, v) in branches {
+                let (c, v) = (fold(c), fold(v));
+                match &c {
+                    BExpr::Const(k) => match truth(k.clone()) {
+                        // Never taken.
+                        Ok(None | Some(false)) => continue,
+                        // Always taken once reached: it is the ELSE, and
+                        // the branches after it are never reached.
+                        Ok(Some(true)) if kept.is_empty() => return v,
+                        Ok(Some(true)) => return BExpr::Case(kept, Box::new(v)),
+                        Err(_) => kept.push((c, v)),
+                    },
+                    _ => kept.push((c, v)),
+                }
+            }
+            let otherwise = fold(*otherwise);
+            if kept.is_empty() {
+                return otherwise;
+            }
+            BExpr::Case(kept, Box::new(otherwise))
         }
         e => e,
     };
@@ -123,6 +159,248 @@ fn fold_conditions(plan: &mut SelectPlan) {
     }
 }
 
+// ------------------------------------------------------- 1b. OR factoring
+
+/// Static type of `e` if evaluating it can never fail: `Some(None)` for
+/// NULL. Only comparisons of two values of one type, AND/OR/NOT on
+/// booleans, IS NULL, IN, LIKE on text, `||`, text functions, COALESCE
+/// and CASE over such parts; no arithmetic (overflow, `/ 0`), casts or
+/// parameters (their type is only known at run time).
+fn never_fails(e: &BExpr, types: &[DataType]) -> Option<Option<DataType>> {
+    use DataType::*;
+    // Two types that compare or combine without a conversion.
+    let same = |a: Option<DataType>, b: Option<DataType>| match (a, b) {
+        (Some(x), Some(y)) if x != y => None,
+        (a, b) => Some(a.or(b)),
+    };
+    let is = |t: Option<DataType>, want: DataType| t.is_none() || t == Some(want);
+    let all_same = |es: &mut dyn Iterator<Item = &BExpr>| {
+        let mut ty = None;
+        for x in es {
+            ty = same(ty, never_fails(x, types)?)?;
+        }
+        Some(ty)
+    };
+    let boolean = Some(Some(Bool));
+    match e {
+        BExpr::Const(v) => Some(v.data_type()),
+        BExpr::Col(i) => Some(Some(*types.get(*i)?)),
+        BExpr::Param(_) | BExpr::Neg(_) | BExpr::Cast(..) => None,
+        BExpr::Not(x) => is(never_fails(x, types)?, Bool).then_some(Some(Bool)),
+        BExpr::Bin(BinOp::And | BinOp::Or, l, r) => (is(never_fails(l, types)?, Bool)
+            && is(never_fails(r, types)?, Bool))
+        .then_some(Some(Bool)),
+        BExpr::Bin(BinOp::Concat, l, r) => {
+            never_fails(l, types)?;
+            never_fails(r, types)?;
+            Some(Some(Text))
+        }
+        BExpr::Bin(op, l, r) if op.is_comparison() => {
+            same(never_fails(l, types)?, never_fails(r, types)?)?;
+            boolean
+        }
+        BExpr::Bin(..) => None,
+        BExpr::IsNull(x, _) => never_fails(x, types).and(boolean),
+        BExpr::InList(x, list, _) => {
+            all_same(&mut std::iter::once(&**x).chain(list))?;
+            boolean
+        }
+        BExpr::Like(x, p, _) => (is(never_fails(x, types)?, Text)
+            && is(never_fails(p, types)?, Text))
+        .then_some(Some(Bool)),
+        BExpr::Func(Scalar::Coalesce, args) => all_same(&mut args.iter()),
+        BExpr::Func(f @ (Scalar::Lower | Scalar::Upper | Scalar::Length), args) => {
+            is(never_fails(&args[0], types)?, Text).then_some(Some(match f {
+                Scalar::Length => Int,
+                _ => Text,
+            }))
+        }
+        BExpr::Func(Scalar::Abs, _) => None,
+        BExpr::Case(branches, otherwise) => {
+            for (c, _) in branches {
+                if !is(never_fails(c, types)?, Bool) {
+                    return None;
+                }
+            }
+            all_same(&mut branches.iter().map(|(_, v)| v).chain([&**otherwise]))
+        }
+    }
+}
+
+fn disjuncts(e: BExpr, out: &mut Vec<BExpr>) {
+    match e {
+        BExpr::Bin(BinOp::Or, l, r) => {
+            disjuncts(*l, out);
+            disjuncts(*r, out);
+        }
+        e => out.push(e),
+    }
+}
+
+/// Same condition, also with the sides of `=` or `<>` swapped.
+fn same_cond(a: &BExpr, b: &BExpr) -> bool {
+    a == b
+        || match (a, b) {
+            (BExpr::Bin(o1, l1, r1), BExpr::Bin(o2, l2, r2)) => {
+                o1 == o2 && matches!(o1, BinOp::Eq | BinOp::NotEq) && l1 == r2 && r1 == l2
+            }
+            _ => false,
+        }
+}
+
+fn has_cond(list: &[BExpr], c: &BExpr) -> bool {
+    list.iter().any(|x| same_cond(x, c))
+}
+
+fn and_all(mut parts: Vec<BExpr>) -> BExpr {
+    let first = parts.remove(0);
+    parts.into_iter().fold(first, |a, b| {
+        BExpr::Bin(BinOp::And, Box::new(a), Box::new(b))
+    })
+}
+
+/// `(a AND b) OR (a AND c)` → `a`, `b OR c`, as conjuncts. Three-valued
+/// logic keeps AND and OR distributive, so the result is the same for
+/// every row, NULLs included. The conjuncts run in another order (and
+/// `a` once), which could change which error a row raises, or whether it
+/// raises one: so only an OR that can never fail is factored.
+fn factor_or(e: BExpr, types: &[DataType], out: &mut Vec<BExpr>) {
+    if !matches!(e, BExpr::Bin(BinOp::Or, ..)) || never_fails(&e, types).is_none() {
+        out.push(e);
+        return;
+    }
+    let mut ds = Vec::new();
+    disjuncts(e.clone(), &mut ds);
+    let branches: Vec<Vec<BExpr>> = ds
+        .into_iter()
+        .map(|d| {
+            let mut c = Vec::new();
+            conjuncts(d, &mut c);
+            c
+        })
+        .collect();
+    let mut common: Vec<BExpr> = Vec::new();
+    for c in &branches[0] {
+        if !has_cond(&common, c) && branches[1..].iter().all(|b| has_cond(b, c)) {
+            common.push(c.clone());
+        }
+    }
+    if common.is_empty() {
+        out.push(e);
+        return;
+    }
+    let rests: Vec<Vec<BExpr>> = branches
+        .into_iter()
+        .map(|b| b.into_iter().filter(|c| !has_cond(&common, c)).collect())
+        .collect();
+    out.extend(common);
+    // `a OR (a AND b)` is `a`: a branch with nothing left is always true
+    // once `a` is.
+    if rests.iter().all(|r| !r.is_empty()) {
+        let mut rests = rests.into_iter().map(and_all);
+        let first = rests.next().unwrap();
+        out.push(rests.fold(first, |a, b| {
+            BExpr::Bin(BinOp::Or, Box::new(a), Box::new(b))
+        }));
+    }
+}
+
+/// For an OR over more than one table: per table `t`, the OR over the
+/// branches of the AND of each branch's conjuncts on `t` alone, when
+/// every branch has one. A row of `t` it rejects fails every branch, so
+/// the OR rejects every combined row made with it. Only from an OR that
+/// can never fail: the filter runs first, and dropping a row before a
+/// part of the OR that fails on it (`a.k = 0` before `b.v / a.k`) would
+/// turn an error into a result.
+fn implied_filters(e: &BExpr, tables: &[Range<usize>], types: &[DataType]) -> Vec<BExpr> {
+    if never_fails(e, types).is_none() {
+        return Vec::new();
+    }
+    let table_of = |c: &BExpr| {
+        let mut ts = Vec::new();
+        visit_cols(c, &mut |i| {
+            if let Some(t) = tables.iter().position(|r| r.contains(&i)) {
+                if !ts.contains(&t) {
+                    ts.push(t);
+                }
+            }
+        });
+        match ts[..] {
+            [t] => Some(t),
+            _ => None,
+        }
+    };
+    let mut ds = Vec::new();
+    disjuncts(e.clone(), &mut ds);
+    let mut all = Vec::new();
+    visit_cols(e, &mut |i| {
+        if let Some(t) = tables.iter().position(|r| r.contains(&i)) {
+            if !all.contains(&t) {
+                all.push(t);
+            }
+        }
+    });
+    if ds.len() < 2 || all.len() < 2 {
+        return Vec::new();
+    }
+    let branches: Vec<Vec<BExpr>> = ds
+        .into_iter()
+        .map(|d| {
+            let mut c = Vec::new();
+            conjuncts(d, &mut c);
+            c
+        })
+        .collect();
+    let mut out = Vec::new();
+    for t in all {
+        let parts: Option<Vec<BExpr>> = branches
+            .iter()
+            .map(|b| {
+                let mine: Vec<BExpr> = b
+                    .iter()
+                    .filter(|c| table_of(c) == Some(t))
+                    .cloned()
+                    .collect();
+                (!mine.is_empty()).then(|| and_all(mine))
+            })
+            .collect();
+        if let Some(parts) = parts {
+            let mut parts = parts.into_iter();
+            let first = parts.next().unwrap();
+            out.push(parts.fold(first, |a, b| {
+                BExpr::Bin(BinOp::Or, Box::new(a), Box::new(b))
+            }));
+        }
+    }
+    out
+}
+
+fn factor_ors(plan: &mut SelectPlan, types: &[DataType]) {
+    let tables: Vec<Range<usize>> = plan
+        .sources
+        .iter()
+        .map(|s| s.offset..s.offset + s.table.columns.len())
+        .collect();
+    for src in &mut plan.sources {
+        // Into the list the OR is in: a filter the OR implies means the
+        // same there, in WHERE or in any join's ON (where it only fails
+        // matches the OR fails too).
+        for list in [&mut src.on, &mut src.filters] {
+            let mut out = Vec::new();
+            for c in std::mem::take(list) {
+                factor_or(c, types, &mut out);
+            }
+            let implied: Vec<BExpr> = out
+                .iter()
+                .filter(|c| matches!(c, BExpr::Bin(BinOp::Or, ..)))
+                .flat_map(|c| implied_filters(c, &tables, types))
+                .collect();
+            out.extend(implied);
+            *list = out;
+        }
+    }
+}
+
 // ----------------------------------------------- 2. outer join simplification
 
 /// True if `e` is NULL whenever every column in `cols` is NULL.
@@ -140,6 +418,10 @@ fn nullish(e: &BExpr, cols: &Range<usize>) -> bool {
         // parser does not accept).
         BExpr::InList(x, _, _) => nullish(x, cols),
         BExpr::Func(Scalar::Coalesce, args) => args.iter().all(|a| nullish(a, cols)),
+        // NULL whatever branch is taken.
+        BExpr::Case(branches, otherwise) => {
+            nullish(otherwise, cols) && branches.iter().all(|(_, v)| nullish(v, cols))
+        }
         BExpr::Func(_, args) => args.iter().any(|a| nullish(a, cols)),
     }
 }

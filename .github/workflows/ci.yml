@@ -65,7 +65,13 @@ jobs:
       - name: Patched debug kernel (download checked against kernel.org's SHA-256 list)
         run: bash kernel/syscall/test/build-kernel.sh ~/kernel-syscall
       - name: Kernel coding style (checkpatch --strict on the patches)
-        run: ~/kernel-syscall/linux-6.12/scripts/checkpatch.pl --strict --quiet --root ~/kernel-syscall/linux-6.12 kernel/syscall/*.patch
+        # On stdin: checkpatch reads a file that git tracks as a source file,
+        # not a patch, and every line of a .patch in this repo is tracked.
+        run: |
+          for p in kernel/syscall/*.patch; do
+            echo "$p"
+            ~/kernel-syscall/linux-6.12/scripts/checkpatch.pl --strict --quiet --root ~/kernel-syscall/linux-6.12 - < "$p"
+          done
       - name: System call tests in QEMU
         run: KDIR=$HOME/kernel-syscall/linux-6.12 bash kernel/syscall/test/run-qemu.sh
 

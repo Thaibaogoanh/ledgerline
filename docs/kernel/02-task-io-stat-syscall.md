@@ -185,7 +185,7 @@ Test `racing_exits` cho 4 thread gọi `task_io_stat` liên tục lên các ti�
 ## 8. Kiểm chứng
 
 Mỗi lần CI chạy (và mỗi lần chạy tay ở §1):
-- `checkpatch.pl --strict` sạch trên cả hai patch;
+- `checkpatch.pl --strict` sạch trên cả hai patch. Patch được đưa qua stdin: checkpatch coi một file mà git đang theo dõi là file mã nguồn chứ không phải patch (`git_is_single_file`), nên chạy thẳng trên `kernel/syscall/*.patch` trong repo này sẽ báo "trailing whitespace" ở mọi dòng ngữ cảnh trống. Lần push đầu CI đỏ vì đúng lỗi đó;
 - `headers_install` nhận header UAPI mới;
 - 9 test trong QEMU, rồi kmemleak quét hai lần và log kernel không có `BUG`, `KASAN`, `WARNING`, cảnh báo lockdep hay RCU.
 

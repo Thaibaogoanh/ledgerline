@@ -12,7 +12,17 @@
 //! - dates are ISO text (`'1994-01-01'`), which compares like a date, and
 //!   each `date '...' + interval` of a query is worked out in its text;
 //! - `avg(x)` is `sum(x) * 100 / count(*)` (two decimals, truncated), the
-//!   same integer arithmetic in loopdb and SQLite.
+//!   same integer arithmetic in loopdb and SQLite; a comparison with a
+//!   fraction is multiplied out (Q17's `l_quantity < 0.2 * avg(..)` is
+//!   `l_quantity * 100 < 20 * sum(..) / count(*)`, Q20's `> 0.5 * sum` is
+//!   `* 2 > sum`);
+//! - `extract(year FROM d)` is `substr(d, 1, 4)` (text, not a number) and
+//!   `substring(x FROM 1 FOR 2)` is `substr(x, 1, 2)`, which SQLite has;
+//! - Q15's view is a WITH, and Q11's fraction is 0.0001 / SF at SF 0.1
+//!   (0.001), the largest scale run here, so that its HAVING keeps groups
+//!   at every scale (29 of 3,529 at SF 0.1; most at SF 0.005);
+//! - a FROM subquery names its columns with AS, not a column list (Q13),
+//!   which SQLite does not have.
 //!
 //! Shared by `tests/tpch.rs` and `examples/tpch.rs` (`#[path]`).
 
@@ -58,7 +68,7 @@ pub mod l {
     pub const SHIPMODE: usize = 14;
 }
 
-/// The queries loopdb runs (10 of 22), as `(name, sql)`. Each keeps the
+/// The 22 queries, as `(name, sql)`. Each keeps the
 /// official query's tables, joins, filters, grouping and order; the
 /// changes are the ones in the module comment, plus a last ORDER BY key
 /// where ties would make the order (and so a LIMIT) undefined.
@@ -77,6 +87,19 @@ pub const QUERIES: &[(&str, &str)] = &[
          WHERE l_shipdate <= '1998-09-02' \
          GROUP BY l_returnflag, l_linestatus \
          ORDER BY l_returnflag, l_linestatus",
+    ),
+    (
+        "Q2",
+        "SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment \
+         FROM part, supplier, partsupp, nation, region \
+         WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey \
+         AND p_size = 15 AND p_type LIKE '%BRASS' \
+         AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE' \
+         AND ps_supplycost = (SELECT min(ps_supplycost) FROM partsupp, supplier, nation, region \
+         WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey \
+         AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE') \
+         ORDER BY s_acctbal DESC, n_name, s_name, p_partkey \
+         LIMIT 100",
     ),
     (
         "Q3",
@@ -120,6 +143,49 @@ pub const QUERIES: &[(&str, &str)] = &[
          AND l_discount BETWEEN 6 - 1 AND 6 + 1 AND l_quantity < 24",
     ),
     (
+        "Q7",
+        "SELECT supp_nation, cust_nation, l_year, sum(volume) AS revenue \
+         FROM (SELECT n1.n_name AS supp_nation, n2.n_name AS cust_nation, \
+         substr(l_shipdate, 1, 4) AS l_year, \
+         l_extendedprice * (100 - l_discount) AS volume \
+         FROM supplier, lineitem, orders, customer, nation n1, nation n2 \
+         WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey AND c_custkey = o_custkey \
+         AND s_nationkey = n1.n_nationkey AND c_nationkey = n2.n_nationkey \
+         AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') \
+         OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')) \
+         AND l_shipdate BETWEEN '1995-01-01' AND '1996-12-31') AS shipping \
+         GROUP BY supp_nation, cust_nation, l_year \
+         ORDER BY supp_nation, cust_nation, l_year",
+    ),
+    (
+        "Q8",
+        "SELECT o_year, \
+         10000 * sum(CASE WHEN nation = 'BRAZIL' THEN volume ELSE 0 END) / sum(volume) AS mkt_share \
+         FROM (SELECT substr(o_orderdate, 1, 4) AS o_year, \
+         l_extendedprice * (100 - l_discount) AS volume, n2.n_name AS nation \
+         FROM part, supplier, lineitem, orders, customer, nation n1, nation n2, region \
+         WHERE p_partkey = l_partkey AND s_suppkey = l_suppkey AND l_orderkey = o_orderkey \
+         AND o_custkey = c_custkey AND c_nationkey = n1.n_nationkey \
+         AND n1.n_regionkey = r_regionkey AND r_name = 'AMERICA' \
+         AND s_nationkey = n2.n_nationkey \
+         AND o_orderdate BETWEEN '1995-01-01' AND '1996-12-31' \
+         AND p_type = 'ECONOMY ANODIZED STEEL') AS all_nations \
+         GROUP BY o_year \
+         ORDER BY o_year",
+    ),
+    (
+        "Q9",
+        "SELECT nation, o_year, sum(amount) AS sum_profit \
+         FROM (SELECT n_name AS nation, substr(o_orderdate, 1, 4) AS o_year, \
+         l_extendedprice * (100 - l_discount) - ps_supplycost * l_quantity * 100 AS amount \
+         FROM part, supplier, lineitem, partsupp, orders, nation \
+         WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey AND ps_partkey = l_partkey \
+         AND p_partkey = l_partkey AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey \
+         AND p_name LIKE '%green%') AS profit \
+         GROUP BY nation, o_year \
+         ORDER BY nation, o_year DESC",
+    ),
+    (
         "Q10",
         "SELECT c_custkey, c_name, sum(l_extendedprice * (100 - l_discount)) AS revenue, \
          c_acctbal, n_name, c_address, c_phone, c_comment \
@@ -130,6 +196,17 @@ pub const QUERIES: &[(&str, &str)] = &[
          GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment \
          ORDER BY revenue DESC, c_custkey \
          LIMIT 20",
+    ),
+    (
+        "Q11",
+        "SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value \
+         FROM partsupp, supplier, nation \
+         WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY' \
+         GROUP BY ps_partkey \
+         HAVING sum(ps_supplycost * ps_availqty) * 1000 > (SELECT sum(ps_supplycost * ps_availqty) \
+         FROM partsupp, supplier, nation \
+         WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'GERMANY') \
+         ORDER BY value DESC, ps_partkey",
     ),
     (
         "Q12",
@@ -146,6 +223,16 @@ pub const QUERIES: &[(&str, &str)] = &[
          ORDER BY l_shipmode",
     ),
     (
+        "Q13",
+        "SELECT c_count, count(*) AS custdist \
+         FROM (SELECT c_custkey, count(o_orderkey) AS c_count \
+         FROM customer LEFT OUTER JOIN orders \
+         ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' \
+         GROUP BY c_custkey) AS c_orders \
+         GROUP BY c_count \
+         ORDER BY custdist DESC, c_count DESC",
+    ),
+    (
         "Q14",
         "SELECT 10000 * sum(CASE WHEN p_type LIKE 'PROMO%' \
                                  THEN l_extendedprice * (100 - l_discount) ELSE 0 END) \
@@ -153,6 +240,48 @@ pub const QUERIES: &[(&str, &str)] = &[
          FROM lineitem, part \
          WHERE l_partkey = p_partkey \
          AND l_shipdate >= '1995-09-01' AND l_shipdate < '1995-10-01'",
+    ),
+    (
+        "Q15",
+        "WITH revenue (supplier_no, total_revenue) AS ( \
+         SELECT l_suppkey, sum(l_extendedprice * (100 - l_discount)) FROM lineitem \
+         WHERE l_shipdate >= '1996-01-01' AND l_shipdate < '1996-04-01' \
+         GROUP BY l_suppkey) \
+         SELECT s_suppkey, s_name, s_address, s_phone, total_revenue \
+         FROM supplier, revenue \
+         WHERE s_suppkey = supplier_no \
+         AND total_revenue = (SELECT max(total_revenue) FROM revenue) \
+         ORDER BY s_suppkey",
+    ),
+    (
+        "Q16",
+        "SELECT p_brand, p_type, p_size, count(DISTINCT ps_suppkey) AS supplier_cnt \
+         FROM partsupp, part \
+         WHERE p_partkey = ps_partkey AND p_brand <> 'Brand#45' \
+         AND p_type NOT LIKE 'MEDIUM POLISHED%' AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9) \
+         AND ps_suppkey NOT IN (SELECT s_suppkey FROM supplier \
+         WHERE s_comment LIKE '%Customer%Complaints%') \
+         GROUP BY p_brand, p_type, p_size \
+         ORDER BY supplier_cnt DESC, p_brand, p_type, p_size",
+    ),
+    (
+        "Q17",
+        "SELECT sum(l_extendedprice) / 7 AS avg_yearly \
+         FROM lineitem, part \
+         WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX' \
+         AND l_quantity * 100 < (SELECT 20 * sum(l_quantity) / count(*) FROM lineitem \
+         WHERE l_partkey = p_partkey)",
+    ),
+    (
+        "Q18",
+        "SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity) \
+         FROM customer, orders, lineitem \
+         WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem \
+         GROUP BY l_orderkey HAVING sum(l_quantity) > 250) \
+         AND c_custkey = o_custkey AND o_orderkey = l_orderkey \
+         GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice \
+         ORDER BY o_totalprice DESC, o_orderdate, o_orderkey \
+         LIMIT 100",
     ),
     (
         "Q19",
@@ -178,6 +307,18 @@ pub const QUERIES: &[(&str, &str)] = &[
                 AND l_shipinstruct = 'DELIVER IN PERSON')",
     ),
     (
+        "Q20",
+        "SELECT s_name, s_address \
+         FROM supplier, nation \
+         WHERE s_suppkey IN (SELECT ps_suppkey FROM partsupp \
+         WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+         AND ps_availqty * 2 > (SELECT sum(l_quantity) FROM lineitem \
+         WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey \
+         AND l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01')) \
+         AND s_nationkey = n_nationkey AND n_name = 'CANADA' \
+         ORDER BY s_name",
+    ),
+    (
         "Q21",
         "SELECT s_name, count(*) AS numwait \
          FROM supplier, lineitem l1, orders, nation \
@@ -194,26 +335,114 @@ pub const QUERIES: &[(&str, &str)] = &[
          ORDER BY numwait DESC, s_name \
          LIMIT 100",
     ),
+    (
+        "Q22",
+        "SELECT cntrycode, count(*) AS numcust, sum(c_acctbal) AS totacctbal \
+         FROM (SELECT substr(c_phone, 1, 2) AS cntrycode, c_acctbal FROM customer \
+         WHERE substr(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17') \
+         AND c_acctbal > (SELECT sum(c_acctbal) / count(*) FROM customer \
+         WHERE c_acctbal > 0 \
+         AND substr(c_phone, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17')) \
+         AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)) AS custsale \
+         GROUP BY cntrycode \
+         ORDER BY cntrycode",
+    ),
 ];
 
-/// The 12 queries loopdb does not run yet, and what each needs.
-pub const NOT_SUPPORTED: &[(&str, &str)] = &[
-    ("Q2", "correlated scalar subquery (min over partsupp)"),
-    ("Q7", "subquery in FROM, extract(year)"),
-    ("Q8", "subquery in FROM, extract(year)"),
-    ("Q9", "subquery in FROM, extract(year)"),
-    ("Q11", "scalar subquery in HAVING"),
+/// Q2, Q17 and Q20 with their correlated scalar subquery written as a
+/// join with a grouped FROM subquery, as SQL Server and Oracle rewrite
+/// them (docs/loopdb/24 §7): one aggregation over every group instead of
+/// one run per outer value. Same rows as the originals: an outer row
+/// whose group is empty compares with NULL there and finds no group here.
+pub const DECORRELATED: &[(&str, &str)] = &[
     (
-        "Q13",
-        "subquery in FROM, LEFT JOIN with a filter in ON, count over it",
+        "Q2",
+        "SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment \
+         FROM part, supplier, partsupp, nation, region, \
+         (SELECT ps_partkey AS k, min(ps_supplycost) AS c FROM partsupp, supplier, nation, region \
+         WHERE s_suppkey = ps_suppkey AND s_nationkey = n_nationkey \
+         AND n_regionkey = r_regionkey AND r_name = 'EUROPE' GROUP BY ps_partkey) AS m \
+         WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey \
+         AND p_size = 15 AND p_type LIKE '%BRASS' \
+         AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE' \
+         AND m.k = p_partkey AND ps_supplycost = m.c \
+         ORDER BY s_acctbal DESC, n_name, s_name, p_partkey \
+         LIMIT 100",
     ),
-    ("Q15", "view (or WITH) and scalar subquery"),
-    ("Q16", "count(DISTINCT), NOT IN over a LIKE subquery"),
-    ("Q17", "correlated scalar subquery (avg)"),
-    ("Q18", "IN (SELECT ... GROUP BY ... HAVING)"),
-    ("Q20", "nested IN subqueries, scalar subquery"),
-    ("Q22", "substring, scalar subquery, NOT EXISTS over it"),
+    (
+        "Q17",
+        "SELECT sum(l_extendedprice) / 7 AS avg_yearly \
+         FROM lineitem, part, \
+         (SELECT l_partkey AS k, 20 * sum(l_quantity) / count(*) AS lim FROM lineitem \
+         GROUP BY l_partkey) AS a \
+         WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX' \
+         AND a.k = p_partkey AND l_quantity * 100 < a.lim",
+    ),
+    (
+        "Q20",
+        "SELECT s_name, s_address \
+         FROM supplier, nation \
+         WHERE s_suppkey IN (SELECT ps_suppkey FROM partsupp, \
+         (SELECT l_partkey AS pk, l_suppkey AS sk, sum(l_quantity) AS q FROM lineitem \
+         WHERE l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01' \
+         GROUP BY l_partkey, l_suppkey) AS agg \
+         WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+         AND agg.pk = ps_partkey AND agg.sk = ps_suppkey AND ps_availqty * 2 > agg.q) \
+         AND s_nationkey = n_nationkey AND n_name = 'CANADA' \
+         ORDER BY s_name",
+    ),
 ];
+
+/// `sql` with the replacements `WIDENED` has for query `name`.
+pub fn widen(name: &str, sql: &str) -> String {
+    let mut sql = sql.to_string();
+    let (_, changes) = WIDENED.iter().find(|(n, _)| *n == name).unwrap();
+    for (from, to) in *changes {
+        assert!(sql.contains(from), "{name}: {from}");
+        sql = sql.replace(from, to);
+    }
+    sql
+}
+
+/// Queries that match (almost) nothing at the tests' scales, and the
+/// replacements that make copies of them match real rows, so that every
+/// check on their answers means something: brand prefixes, larger
+/// ranges, more nations, the shipmode that exists (`'AIR REG'` is not a
+/// generated mode, as in TPC-H itself).
+pub const WIDENED: &[(&str, &[(&str, &str)])] = &[
+    ("Q2", &[("p_size = 15", "p_size BETWEEN 10 AND 20")]),
+    (
+        "Q17",
+        &[
+            ("p_brand = 'Brand#23'", "p_brand LIKE 'Brand#2%'"),
+            ("p_container = 'MED BOX'", "p_container LIKE 'MED%'"),
+        ],
+    ),
+    (
+        "Q19",
+        &[
+            ("p_brand = 'Brand#12'", "p_brand LIKE 'Brand#1%'"),
+            ("p_brand = 'Brand#23'", "p_brand LIKE 'Brand#2%'"),
+            ("p_brand = 'Brand#34'", "p_brand LIKE 'Brand#3%'"),
+            ("p_size BETWEEN 1 AND 5", "p_size BETWEEN 1 AND 25"),
+            ("p_size BETWEEN 1 AND 10", "p_size BETWEEN 1 AND 30"),
+            ("p_size BETWEEN 1 AND 15", "p_size BETWEEN 1 AND 35"),
+            ("'AIR', 'AIR REG'", "'AIR', 'REG AIR'"),
+        ],
+    ),
+    (
+        "Q20",
+        &[
+            ("LIKE 'forest%'", "LIKE '%forest%'"),
+            ("n_name = 'CANADA'", "n_regionkey = 1"),
+        ],
+    ),
+];
+
+/// The widened copy of query `name` (see `WIDENED`).
+pub fn widened(name: &str) -> String {
+    widen(name, QUERIES.iter().find(|(n, _)| *n == name).unwrap().1)
+}
 
 // ------------------------------------------------------------- generator
 
@@ -530,15 +759,20 @@ pub fn generate(sf: f64, seed: u64) -> Vec<(&'static str, Vec<Vec<Value>>)> {
     let supplier = (1..=suppliers)
         .map(|k| {
             let nat = rng.range(0, 24);
-            vec![
-                i(k),
-                t(format!("Supplier#{k:09}")),
-                t(address(&mut rng)),
-                i(nat),
-                t(phone(&mut rng, nat)),
-                i(rng.range(-99_999, 999_999)),
-                t(text(&mut rng, 25, 100)),
-            ]
+            let (name, addr, ph) = (
+                format!("Supplier#{k:09}"),
+                address(&mut rng),
+                phone(&mut rng, nat),
+            );
+            let bal = rng.range(-99_999, 999_999);
+            let mut comment = text(&mut rng, 25, 100);
+            // Some suppliers have complaints, which Q16 leaves out (§4.2.3
+            // has 5 in 10,000; more here, so small scales have some). Fixed,
+            // not drawn: the other rows stay the same.
+            if k % 20 == 7 {
+                comment = format!("{comment} Customer Complaints");
+            }
+            vec![i(k), t(name), t(addr), i(nat), t(ph), i(bal), t(comment)]
         })
         .collect();
     let customer = (1..=customers)

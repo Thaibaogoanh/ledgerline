@@ -52,6 +52,7 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
 /// taken as an alias (`FROM t WHERE ...` must not alias `t` as `where`).
 const RESERVED: &[&str] = &[
     "select",
+    "with",
     "from",
     "where",
     "group",
@@ -300,8 +301,8 @@ impl Parser {
     }
 
     fn statement(&mut self) -> Result<Statement> {
-        if self.eat_kw("select") {
-            return Ok(Statement::Select(Box::new(self.select_body()?)));
+        if self.is_kw("select") || self.is_kw("with") {
+            return Ok(Statement::Select(Box::new(self.query()?)));
         }
         if self.eat_kw("insert") {
             return self.insert();
@@ -667,14 +668,97 @@ impl Parser {
         }
     }
 
+    /// `a, b)` after the opening parenthesis of a column name list.
+    fn name_list(&mut self) -> Result<Vec<String>> {
+        let mut names = vec![self.ident()?];
+        while self.eat_sym(",") {
+            names.push(self.ident()?);
+        }
+        self.expect_sym(")")?;
+        Ok(names)
+    }
+
     fn table_ref(&mut self) -> Result<TableRef> {
+        // `(SELECT ...) [AS] alias [(a, b)]`: a derived table.
+        if self.peek() == &Token::Sym("(")
+            && (self.is_kw_at(1, "select") || self.is_kw_at(1, "with"))
+        {
+            self.pos += 1;
+            let query = self.subquery()?;
+            let alias = if self.eat_kw("as") {
+                Some(self.ident()?)
+            } else {
+                self.optional_alias()
+            };
+            let Some(name) = alias else {
+                return Err(crate::error::Error::sql(
+                    "42601",
+                    "subquery in FROM must have an alias",
+                ));
+            };
+            let columns = if self.eat_sym("(") {
+                self.name_list()?
+            } else {
+                Vec::new()
+            };
+            return Ok(TableRef {
+                name,
+                alias: None,
+                query: Some(query),
+                columns,
+            });
+        }
         let name = self.ident()?;
         let alias = if self.eat_kw("as") {
             Some(self.ident()?)
         } else {
             self.optional_alias()
         };
-        Ok(TableRef { name, alias })
+        Ok(TableRef {
+            name,
+            alias,
+            query: None,
+            columns: Vec::new(),
+        })
+    }
+
+    /// `[WITH ...] SELECT ...`.
+    fn query(&mut self) -> Result<Select> {
+        let mut with = Vec::new();
+        if self.eat_kw("with") {
+            if self.is_kw("recursive") {
+                return Err(crate::error::Error::sql(
+                    "0A000",
+                    "WITH RECURSIVE is not supported",
+                ));
+            }
+            loop {
+                let name = self.ident()?;
+                let columns = if self.eat_sym("(") {
+                    self.name_list()?
+                } else {
+                    Vec::new()
+                };
+                self.expect_kw("as")?;
+                self.expect_sym("(")?;
+                if !self.is_kw("select") && !self.is_kw("with") {
+                    return Err(self.unexpected("SELECT"));
+                }
+                let query = self.subquery()?;
+                with.push(Cte {
+                    name,
+                    columns,
+                    query,
+                });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_kw("select")?;
+        let mut s = self.select_body()?;
+        s.with = with;
+        Ok(s)
     }
 
     fn select_body(&mut self) -> Result<Select> {
@@ -774,6 +858,7 @@ impl Parser {
             self.pos += 2;
         }
         Ok(Select {
+            with: Vec::new(),
             items,
             from,
             filter,
@@ -803,8 +888,7 @@ impl Parser {
         let r = if self.depth > MAX_EXPR_DEPTH {
             Err(too_deep())
         } else {
-            self.expect_kw("select")
-                .and_then(|_| self.select_body())
+            self.query()
                 .and_then(|s| self.expect_sym(")").map(|_| Box::new(s)))
         };
         self.depth -= SUBQUERY_LEVELS;
@@ -860,7 +944,7 @@ impl Parser {
                 let negated = self.eat_kw("not");
                 if self.eat_kw("in") {
                     self.expect_sym("(")?;
-                    if self.is_kw("select") {
+                    if self.is_kw("select") || self.is_kw("with") {
                         let query = self.subquery()?;
                         h = self.grow(h)?;
                         left = Expr::InSubquery {
@@ -1011,7 +1095,7 @@ impl Parser {
             Token::Str(s) => Ok(Expr::Literal(Value::Text(s))),
             Token::Param(n) => Ok(Expr::Param(n)),
             Token::Sym("(") => {
-                if self.is_kw("select") {
+                if self.is_kw("select") || self.is_kw("with") {
                     return Ok(Expr::ScalarSubquery(self.subquery()?));
                 }
                 let e = self.expr()?;
@@ -1023,7 +1107,7 @@ impl Parser {
                 quoted: false,
             } if name == "exists"
                 && self.peek() == &Token::Sym("(")
-                && self.is_kw_at(1, "select") =>
+                && (self.is_kw_at(1, "select") || self.is_kw_at(1, "with")) =>
             {
                 self.pos += 1;
                 Ok(Expr::Exists(self.subquery()?))
@@ -1096,7 +1180,16 @@ impl Parser {
                             name,
                             args: Vec::new(),
                             star: true,
+                            distinct: false,
                         });
+                    }
+                    // `f(DISTINCT x)`; a column named distinct is `f(distinct)`.
+                    let distinct = matches!(
+                        self.peek(),
+                        Token::Ident { name, quoted: false } if name == "distinct"
+                    ) && !matches!(self.peek_at(1), Token::Sym(")" | "," | "."));
+                    if distinct {
+                        self.pos += 1;
                     }
                     let mut args = Vec::new();
                     let mut arg_h = 0;
@@ -1115,6 +1208,7 @@ impl Parser {
                         name,
                         args,
                         star: false,
+                        distinct,
                     });
                 }
                 if !quoted && RESERVED.contains(&name.as_str()) {

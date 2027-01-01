@@ -30,8 +30,8 @@ use std::ops::Range;
 use super::ast::JoinKind;
 use super::cost::{self, Cost, PlanEnv, Stats};
 use super::plan::{
-    access_candidates, join_candidates, load_stats, merges_valid, order_satisfied, prune_dominated,
-    scan_ordered_by, visit_cols, Access, BExpr, JoinMethod, SelectPlan, Source,
+    access_candidates, join_candidates, load_source_stats, merges_valid, order_satisfied,
+    prune_dominated, scan_ordered_by, visit_cols, Access, BExpr, JoinMethod, SelectPlan, Source,
 };
 use super::value::DataType;
 use crate::error::Result;
@@ -84,7 +84,7 @@ fn single(tx: &impl PageRead, env: &PlanEnv, plan: &mut SelectPlan, grouped: boo
         return Ok(());
     }
     let mut stats = Stats::new();
-    load_stats(tx, env, [&plan.sources[0].table], &mut stats)?;
+    load_source_stats(tx, env, &plan.sources[..1], &mut stats)?;
     let mut best: Option<(f64, Access)> = None;
     for a in cands {
         plan.sources[0].access = a.clone();
@@ -215,7 +215,7 @@ fn joins(
     };
 
     let mut stats = Stats::new();
-    load_stats(tx, env, plan.sources.iter().map(|s| &s.table), &mut stats)?;
+    load_source_stats(tx, env, &plan.sources, &mut stats)?;
     let e = cost::estimator_at(
         &stats,
         plan.width,

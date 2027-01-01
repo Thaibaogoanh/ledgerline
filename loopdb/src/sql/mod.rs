@@ -15,6 +15,7 @@
 //! | `explain` | plan → text |
 //! | `session` | transaction state machine (what a connection sees) |
 //! | `stats`   | ANALYZE statistics and row-count estimates |
+//! | `subquery` | running subqueries that are not joins: scalar, EXISTS, IN, FROM |
 //! | `value`   | values, row encoding, memcomparable key encoding |
 
 pub mod ast;
@@ -30,6 +31,7 @@ pub mod plan;
 mod rewrite;
 pub mod session;
 pub mod stats;
+mod subquery;
 pub mod value;
 mod vector;
 

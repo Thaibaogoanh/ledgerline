@@ -1,5 +1,7 @@
-//! Subqueries (docs/loopdb/21-subqueries.md): `[NOT] EXISTS` and
-//! `[NOT] IN (SELECT ...)` as semi- and anti-joins, with SQL's NULL rules.
+//! Subqueries: `[NOT] EXISTS` and `[NOT] IN (SELECT ...)` as semi- and
+//! anti-joins, with SQL's NULL rules (docs/loopdb/21-subqueries.md), and
+//! every other subquery run by the executor: scalar, anywhere in a query,
+//! correlated at any depth, in FROM, and `WITH` (docs/loopdb/24).
 
 mod common;
 
@@ -263,45 +265,61 @@ fn names_resolve_in_the_subquery_first() {
     );
 }
 
+/// What used to be refused (docs/loopdb/21) now runs (docs/loopdb/24);
+/// these are the errors left.
 #[test]
-fn unsupported_subqueries_are_errors() {
-    let dir = TempDir::new("sub-unsupported");
+fn subquery_errors() {
+    let dir = TempDir::new("sub-errors");
     let mut s = session(&dir);
     small(&mut s);
     for (q, state) in [
-        ("SELECT (SELECT 1 FROM q) FROM p", "0A000"),
-        (
-            "SELECT id FROM p WHERE id = 1 OR EXISTS (SELECT 1 FROM q)",
-            "0A000",
-        ),
-        (
-            "SELECT id FROM p WHERE EXISTS (SELECT count(*) FROM q)",
-            "0A000",
-        ),
-        (
-            "SELECT id FROM p WHERE x IN (SELECT y FROM q GROUP BY y)",
-            "0A000",
-        ),
-        (
-            "SELECT id FROM p WHERE x IN (SELECT y FROM q LIMIT 1)",
-            "0A000",
-        ),
-        (
-            "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q JOIN p r ON r.id = q.id)",
-            "0A000",
-        ),
-        (
-            "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE EXISTS (SELECT 1 FROM p))",
-            "0A000",
-        ),
-        ("SELECT 1 WHERE EXISTS (SELECT 1 FROM q)", "0A000"),
+        // A scalar subquery: one column, at most one row.
+        ("SELECT (SELECT y FROM q) FROM p", "21000"),
+        ("SELECT (SELECT y, nn FROM q WHERE id = 10)", "42601"),
         ("SELECT id FROM p WHERE x IN (SELECT y, id FROM q)", "42601"),
         ("SELECT id FROM p WHERE x IN (SELECT * FROM q)", "42601"),
-        ("UPDATE p SET x = 0 WHERE id IN (SELECT y FROM q)", "0A000"),
         ("SELECT id FROM p WHERE x IN (SELECT 'a' FROM q)", "42804"),
+        (
+            "SELECT id FROM p WHERE x IN (SELECT 'a' FROM q GROUP BY y)",
+            "42804",
+        ),
         (
             "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM missing)",
             "42P01",
+        ),
+        // Writes do not run subqueries.
+        ("UPDATE p SET x = 0 WHERE id IN (SELECT y FROM q)", "0A000"),
+        ("DELETE FROM p WHERE x = (SELECT max(y) FROM q)", "0A000"),
+        (
+            "INSERT INTO p VALUES ((SELECT max(id) FROM q), 1, 1)",
+            "0A000",
+        ),
+        // FROM: an alias is required, no LATERAL, at most one name per column.
+        ("SELECT * FROM (SELECT 1)", "42601"),
+        (
+            "SELECT * FROM p, (SELECT q.y FROM q WHERE q.y = p.x) AS d",
+            "42P01",
+        ),
+        ("SELECT * FROM (SELECT y FROM q) AS d (a, b)", "42P10"),
+        ("SELECT * FROM (SELECT y FROM q) AS p, p", "42712"),
+        ("SELECT d.nope FROM (SELECT y FROM q) AS d", "42703"),
+        // WITH
+        (
+            "WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c",
+            "42712",
+        ),
+        ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
+        ("WITH c AS (SELECT * FROM c) SELECT * FROM c", "42P01"),
+        ("WITH c (a, b) AS (SELECT 1) SELECT * FROM c", "42P10"),
+        // An enclosing query's column in a grouped part must be grouped;
+        // a name two queries could mean is ambiguous.
+        (
+            "SELECT x FROM p GROUP BY x HAVING EXISTS (SELECT 1 FROM q WHERE q.nn = p.nn)",
+            "42803",
+        ),
+        (
+            "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q, q AS r WHERE nn = 1)",
+            "42702",
         ),
     ] {
         fails(&mut s, q, state);
@@ -594,6 +612,556 @@ fn semi_and_anti_estimates_split_the_outer_rows() {
         assert!(
             (semi + anti - all).abs() <= 2.0,
             "{from}: {semi} + {anti} vs {all}"
+        );
+    }
+}
+
+// ------------------------------------------ run by the executor (docs/loopdb/24)
+
+/// Every subquery form the executor runs (in an OR, with LIMIT or GROUP BY,
+/// as a scalar, over a FROM subquery or a WITH name) gives the rows the
+/// semi- and anti-joins give, NULLs included.
+#[test]
+fn run_subqueries_match_joins() {
+    let dir = TempDir::new("sub-run-random");
+    let mut s = session(&dir);
+    ok(
+        &mut s,
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, x BIGINT, nn BIGINT NOT NULL)",
+    );
+    ok(
+        &mut s,
+        "CREATE TABLE q (id BIGINT PRIMARY KEY, y BIGINT, nn BIGINT NOT NULL)",
+    );
+    let mut rng = Rng::new(24);
+    for (t, n) in [("p", 60), ("q", 80)] {
+        let vals: Vec<String> = (0..n)
+            .map(|i| {
+                let x = if rng.below(6) == 0 {
+                    "NULL".into()
+                } else {
+                    rng.below(20).to_string()
+                };
+                format!("({i}, {x}, {})", rng.below(20))
+            })
+            .collect();
+        ok(
+            &mut s,
+            &format!("INSERT INTO {t} VALUES {}", vals.join(",")),
+        );
+    }
+    let all = ids(&mut s, "SELECT id FROM p");
+    for _ in 0..40 {
+        let lim = rng.below(22);
+        let col = ["x", "nn"][rng.below(2) as usize];
+        let sub = ["y", "nn"][rng.below(2) as usize];
+        let cond = format!("q.{sub} = p.{col} AND q.nn < {lim}");
+        let exists = ids(
+            &mut s,
+            &format!("SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE {cond})"),
+        );
+        for form in [
+            format!("EXISTS (SELECT 1 FROM q WHERE {cond} LIMIT 1000)"),
+            format!("id < 0 OR EXISTS (SELECT 1 FROM q WHERE {cond})"),
+            format!("(SELECT count(*) FROM q WHERE {cond}) > 0"),
+            format!("EXISTS (SELECT count(*) FROM q WHERE {cond} HAVING count(*) > 0)"),
+            format!("EXISTS (SELECT 1 FROM (SELECT * FROM q) AS q WHERE {cond})"),
+            format!("EXISTS (WITH w AS (SELECT * FROM q) SELECT 1 FROM w AS q WHERE {cond})"),
+            format!("CASE WHEN EXISTS (SELECT 1 FROM q WHERE {cond}) THEN TRUE ELSE FALSE END"),
+        ] {
+            assert_eq!(
+                ids(&mut s, &format!("SELECT id FROM p WHERE {form}")),
+                exists,
+                "{form}"
+            );
+        }
+        let not_exists = ids(
+            &mut s,
+            &format!("SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM q WHERE {cond})"),
+        );
+        assert_eq!(
+            ids(&mut s, &format!("SELECT id FROM p WHERE id < 0 OR NOT EXISTS (SELECT 1 FROM q WHERE {cond} LIMIT 5)")),
+            not_exists
+        );
+        // IN and NOT IN: the flattened result, and the rest is NULL.
+        let list = format!("SELECT {sub} FROM q WHERE nn < {lim}");
+        let in_ = ids(&mut s, &format!("SELECT id FROM p WHERE {col} IN ({list})"));
+        let not_in = ids(
+            &mut s,
+            &format!("SELECT id FROM p WHERE {col} NOT IN ({list})"),
+        );
+        for run in [
+            format!("{list} GROUP BY {sub}"),
+            format!("{list} LIMIT 1000"),
+        ] {
+            assert_eq!(
+                ids(&mut s, &format!("SELECT id FROM p WHERE {col} IN ({run})")),
+                in_,
+                "{run}"
+            );
+            assert_eq!(
+                ids(
+                    &mut s,
+                    &format!("SELECT id FROM p WHERE {col} NOT IN ({run})")
+                ),
+                not_in,
+                "{run}"
+            );
+            let null: Vec<String> = all
+                .iter()
+                .filter(|i| !in_.contains(i) && !not_in.contains(i))
+                .cloned()
+                .collect();
+            assert_eq!(
+                ids(
+                    &mut s,
+                    &format!("SELECT id FROM p WHERE ({col} NOT IN ({run})) IS NULL")
+                ),
+                null,
+                "{run}: NULL"
+            );
+        }
+        // A correlated count is the grouped join's.
+        let counts = rows(
+            &mut s,
+            &format!("SELECT id, (SELECT count(*) FROM q WHERE {cond}) FROM p ORDER BY id"),
+        );
+        let want = rows(
+            &mut s,
+            &format!(
+                "SELECT p.id, count(q.id) FROM p LEFT JOIN q ON {cond} GROUP BY p.id ORDER BY p.id"
+            ),
+        );
+        assert_eq!(counts, want, "count {cond}");
+    }
+}
+
+#[test]
+fn scalar_subqueries() {
+    let dir = TempDir::new("sub-scalar");
+    let mut s = session(&dir);
+    small(&mut s);
+    // No row is NULL; an aggregate over no rows is its own value.
+    assert_eq!(
+        rows(&mut s, "SELECT (SELECT y FROM q WHERE id = 99)"),
+        [["NULL"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT (SELECT count(*) FROM q WHERE id = 99)"),
+        [["0"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT (SELECT y FROM q WHERE id = 13) + 1"),
+        [["8"]]
+    );
+    // In every clause.
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE x >= (SELECT max(y) FROM q WHERE y < 7)"
+        ),
+        ["2", "3", "5"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM p ORDER BY (SELECT count(*) FROM q WHERE q.y = p.x) DESC, id LIMIT 3"
+        ),
+        [["1"], ["6"], ["2"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT x, count(*) FROM p GROUP BY x HAVING count(*) > (SELECT count(*) FROM q WHERE y = 7) ORDER BY x"),
+        [["1", "2"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM p JOIN q ON q.y = p.x AND q.id = (SELECT min(r.id) FROM q AS r WHERE r.y = p.x)"),
+        [["3"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM p ORDER BY id LIMIT (SELECT count(*) FROM q WHERE y = 1)"
+        ),
+        [["1"], ["2"]]
+    );
+    // A grouped query may pass its group columns down.
+    assert_eq!(
+        rows(&mut s, "SELECT x, (SELECT count(*) FROM q WHERE q.y = p.x) FROM p WHERE x IS NOT NULL GROUP BY x ORDER BY x"),
+        [["1", "2"], ["2", "1"], ["3", "0"], ["5", "0"]]
+    );
+    // One row is fine, a second is an error even after LIMIT 5.
+    assert_eq!(
+        rows(&mut s, "SELECT (SELECT y FROM q ORDER BY id LIMIT 1)"),
+        [["1"]]
+    );
+    fails(&mut s, "SELECT (SELECT y FROM q LIMIT 5)", "21000");
+    fails(
+        &mut s,
+        "SELECT id, (SELECT id FROM q WHERE q.y = p.x) FROM p",
+        "21000",
+    );
+}
+
+/// A name resolves in the nearest query that has it, at any depth; a WITH
+/// query's body in the scope where the WITH is.
+#[test]
+fn names_resolve_in_the_nearest_query() {
+    let dir = TempDir::new("sub-names");
+    let mut s = session(&dir);
+    small(&mut s);
+    // Two levels down, to the outermost query.
+    assert_eq!(
+        ids(&mut s, "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE EXISTS (SELECT 1 FROM p AS r WHERE r.x = q.y AND r.id = p.id))"),
+        ["1", "2", "6"]
+    );
+    // An inner table called p hides the outer p.
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q AS p WHERE p.y = 2)"
+        ),
+        ["1", "2", "3", "4", "5", "6"]
+    );
+    // The WITH body's p is the outermost p, also where the inner query
+    // that uses it has a p of its own (id 3, x 3).
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE EXISTS (
+             WITH c AS (SELECT y FROM q WHERE q.y = p.x)
+             SELECT 1 FROM p AS p WHERE p.id = 3 AND EXISTS (SELECT 1 FROM c))"
+        ),
+        ["1", "2", "6"]
+    );
+    // A FROM subquery in a correlated subquery reads the outer row.
+    assert_eq!(
+        rows(&mut s, "SELECT id, (SELECT count(*) FROM (SELECT y FROM q WHERE q.nn <= p.nn) AS d) FROM p ORDER BY id"),
+        [["1", "2"], ["2", "3"], ["3", "3"], ["4", "3"], ["5", "3"], ["6", "3"]]
+    );
+}
+
+#[test]
+fn from_subqueries_and_with() {
+    let dir = TempDir::new("sub-from");
+    let mut s = session(&dir);
+    small(&mut s);
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT g.x, g.n FROM (SELECT x, count(*) FROM p GROUP BY x) AS g (x, n) WHERE g.n > 1"
+        ),
+        [["1", "2"]]
+    );
+    // Fewer names than columns: the rest keep theirs.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a, nn FROM (SELECT id, nn FROM q WHERE id = 12) d (a)"
+        ),
+        [["12", "2"]]
+    );
+    // A WITH name used twice, a chain, one that hides a table.
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH c AS (SELECT y FROM q) SELECT count(*) FROM c, c AS d"
+        ),
+        [["16"]]
+    );
+    assert_eq!(
+        rows(&mut s, "WITH a AS (SELECT y FROM q WHERE y IS NOT NULL), b (v) AS (SELECT y * 10 FROM a) SELECT sum(v) FROM b"),
+        [["110"]]
+    );
+    assert_eq!(
+        rows(&mut s, "WITH q AS (SELECT 100 AS y) SELECT y FROM q"),
+        [["100"]]
+    );
+    assert_eq!(
+        rows(&mut s, "WITH c AS (SELECT y, count(*) AS n FROM q GROUP BY y) SELECT p.id, c.n FROM p JOIN c ON c.y = p.x ORDER BY p.id"),
+        [["1", "2"], ["2", "1"], ["6", "2"]]
+    );
+    // Every join method reads a FROM subquery like a table.
+    for m in ["nestloop", "hashjoin", "mergejoin"] {
+        let off: Vec<String> = ["nestloop", "hashjoin", "mergejoin"]
+            .iter()
+            .filter(|o| **o != m)
+            .map(|o| format!("SET enable_{o} = off"))
+            .collect();
+        for set in &off {
+            ok(&mut s, set);
+        }
+        assert_eq!(
+            rows(&mut s, "SELECT p.id, d.n FROM p JOIN (SELECT y, count(*) AS n FROM q GROUP BY y) AS d ON d.y = p.x ORDER BY p.id"),
+            [["1", "2"], ["2", "1"], ["6", "2"]],
+            "{m}"
+        );
+        for o in ["nestloop", "hashjoin", "mergejoin"] {
+            ok(&mut s, &format!("SET enable_{o} = on"));
+        }
+    }
+    // Vectorized, as the only table.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*), sum(x) FROM (SELECT * FROM p) AS d WHERE d.x > 1"
+        ),
+        [["3", "10"]]
+    );
+    let e = explain(
+        &mut s,
+        "SELECT count(*) FROM (SELECT * FROM p) AS d WHERE d.x > 1",
+    );
+    assert!(
+        e.contains("Subquery Scan on d (SubPlan 1)") && e.contains("SubPlan 1 (FROM d)"),
+        "{e}"
+    );
+}
+
+#[test]
+fn explain_shows_subplans() {
+    let dir = TempDir::new("sub-explain");
+    let mut s = session(&dir);
+    small(&mut s);
+    let e = explain(&mut s, "SELECT id, (SELECT count(*) FROM q WHERE q.y = p.x) FROM p WHERE x IN (SELECT y FROM q GROUP BY y)");
+    // Numbered in binding order: WHERE before the output list.
+    assert!(e.contains("Filter: p.x IN (SubPlan 1)"), "{e}");
+    assert!(e.contains("SubPlan 1 (IN)"), "{e}");
+    assert!(
+        e.contains("SubPlan 2 (scalar, correlated: $o1 = p.x)"),
+        "{e}"
+    );
+    assert!(e.contains("Filter: q.y = $o1"), "{e}");
+}
+
+/// The executor remembers a correlated subquery's value per outer value,
+/// and forgets past `MEMO_LIMIT` values: still right with more of them.
+#[test]
+fn many_outer_values() {
+    let dir = TempDir::new("sub-memo");
+    let mut s = session(&dir);
+    ok(&mut s, "CREATE TABLE a (id BIGINT PRIMARY KEY, k BIGINT)");
+    ok(&mut s, "CREATE TABLE b (id BIGINT PRIMARY KEY, k BIGINT)");
+    let vals: Vec<String> = (0..6000).map(|i| format!("({i}, {})", i % 5000)).collect();
+    ok(&mut s, &format!("INSERT INTO a VALUES {}", vals.join(",")));
+    let vals: Vec<String> = (0..9000)
+        .map(|i| format!("({i}, {})", (i * 7) % 5003))
+        .collect();
+    ok(&mut s, &format!("INSERT INTO b VALUES {}", vals.join(",")));
+    ok(&mut s, "CREATE INDEX b_k ON b (k)");
+    let got = rows(
+        &mut s,
+        "SELECT sum((SELECT count(*) FROM b WHERE b.k = a.k)) FROM a",
+    );
+    let want = rows(&mut s, "SELECT count(*) FROM a JOIN b ON b.k = a.k");
+    assert_eq!(got, want);
+}
+
+/// Outer names through subplans (not flattened: each level binds on its
+/// own and sees the others only as outer values): the depth of each
+/// name, two levels with the same column position, the nearest level
+/// winning, an ambiguous nearest level, WITH bodies and WITH shadowing.
+#[test]
+fn outer_names_through_subplans() {
+    let dir = TempDir::new("sub-outer");
+    let mut s = session(&dir);
+    small(&mut s);
+    // q.id and p.id are both column 0 of their table; `nn` is in q (the
+    // nearest) and in p; the innermost table has neither.
+    let got = rows(
+        &mut s,
+        "SELECT p.id, (SELECT count(*) FROM q WHERE q.nn <= p.nn AND EXISTS (
+           SELECT count(*) FROM (SELECT id, y AS yy FROM q) AS q2
+           WHERE q2.id >= q.id AND q2.yy <= p.id AND q2.yy <> nn HAVING count(*) > 0))
+         FROM p ORDER BY p.id",
+    );
+    let p = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]; // (id, nn)
+    let q = [(10, 1, 1), (11, 1, 1), (12, 2, 2), (13, 7, 7)]; // (id, y, nn)
+    let want: Vec<Vec<String>> = p
+        .iter()
+        .map(|&(pid, pnn)| {
+            let n = q
+                .iter()
+                .filter(|&&(qid, _, qnn)| {
+                    qnn <= pnn
+                        && q.iter()
+                            .any(|&(id2, y2, _)| id2 >= qid && y2 <= pid && y2 != qnn)
+                })
+                .count();
+            vec![pid.to_string(), n.to_string()]
+        })
+        .collect();
+    assert_eq!(got, want);
+    assert!(want.iter().any(|r| r[1] != "0") && want.iter().any(|r| r[1] == "0"));
+    // The nearest level has two `nn`: ambiguous, not the outer p.nn.
+    fails(
+        &mut s,
+        "SELECT id FROM p WHERE EXISTS (SELECT 1 FROM q, q AS q3 WHERE q.id = q3.id AND EXISTS (
+           SELECT count(*) FROM (SELECT 1 AS one) AS z WHERE nn = 1 HAVING count(*) > 0))",
+        "42702",
+    );
+    // A WITH body's p.x is the outermost p, also where the query using
+    // it has a p of its own with x at another position.
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE EXISTS (
+             WITH c AS (SELECT y FROM q WHERE q.y = p.x)
+             SELECT 1 FROM (SELECT 3 AS x, 0 AS pad) AS p WHERE EXISTS (SELECT 1 FROM c))"
+        ),
+        ["1", "2", "6"]
+    );
+    // An inner WITH hides an outer one of the same name.
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH c AS (SELECT 1 AS v) SELECT v, (WITH c AS (SELECT 2 AS v) SELECT v FROM c) FROM c"
+        ),
+        [["1", "2"]]
+    );
+}
+
+/// Subqueries that look like semi-joins but are not: an aggregate has
+/// one row whatever its input; a query without FROM has one row.
+#[test]
+fn aggregate_and_from_less_subqueries_are_not_joins() {
+    let dir = TempDir::new("sub-notjoin");
+    let mut s = session(&dir);
+    small(&mut s);
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE x IN (SELECT max(y) FROM q WHERE q.y < 3)"
+        ),
+        ["2"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM p WHERE EXISTS (SELECT count(*) FROM q WHERE q.y = 99)"
+        ),
+        ["1", "2", "3", "4", "5", "6"]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM q WHERE q.y = 7)"
+        ),
+        [["1"]]
+    );
+    assert!(rows(
+        &mut s,
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM q WHERE q.y = 99)"
+    )
+    .is_empty());
+    assert!(rows(&mut s, "SELECT 1 WHERE 5 IN (SELECT y FROM q)").is_empty());
+    // Two rows match: still one row, and NOT EXISTS none.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM q WHERE q.y = 1)"
+        ),
+        [["1"]]
+    );
+    assert!(rows(
+        &mut s,
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM q WHERE q.y = 1)"
+    )
+    .is_empty());
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) WHERE EXISTS (SELECT 1 FROM q)"),
+        [["1"]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT 7 WHERE 3 NOT IN (SELECT id FROM q)"),
+        [["7"]]
+    );
+    // A subquery's value does not depend on the null-extended columns: a
+    // WHERE over it keeps the LEFT JOIN (p 5 and 6 have no q).
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT p.id FROM p LEFT JOIN q ON q.id = p.id + 9 WHERE coalesce(q.y, (SELECT 5)) = 5"
+        ),
+        ["5", "6"]
+    );
+    // A FROM subquery's values take its columns' types: a parameter the
+    // planner types as text, given as a number.
+    let r = s
+        .query_with(
+            "SELECT d.v FROM (SELECT $1 AS v) AS d",
+            &[loopdb::sql::Value::Int(5)],
+        )
+        .unwrap();
+    assert_eq!(r[0].rows[0][0].to_pg_text().as_deref(), Some("5"));
+}
+
+/// A scan of a FROM subquery stops where its reader stops (LIMIT): the
+/// rows after it are not sent, and their errors never happen. With
+/// both executors.
+#[test]
+fn from_subqueries_stop_at_limit() {
+    let dir = TempDir::new("sub-limit");
+    let mut s = session(&dir);
+    ok(&mut s, "CREATE TABLE t (id BIGINT PRIMARY KEY, y BIGINT)");
+    ok(&mut s, "INSERT INTO t VALUES (1, 1), (2, 0), (3, 5)");
+    for vectorized in ["on", "off"] {
+        ok(&mut s, &format!("SET enable_vectorized = {vectorized}"));
+        assert_eq!(
+            rows(&mut s, "SELECT v FROM (SELECT id AS v FROM t) AS d LIMIT 1"),
+            [["1"]]
+        );
+        assert_eq!(
+            rows(
+                &mut s,
+                "SELECT d.v, 10 / d.y FROM (SELECT id AS v, y FROM t) AS d LIMIT 1"
+            ),
+            [["1", "10"]]
+        );
+        assert_eq!(
+            rows(&mut s, "SELECT a.v FROM (SELECT id AS v FROM t) AS a, (SELECT id AS w FROM t) AS b WHERE a.v = b.w LIMIT 2"),
+            [["1"], ["2"]]
+        );
+    }
+}
+
+/// A semi- or anti-join by nested loop stops at each outer row's first
+/// match: with an index and 20 matches per row, that is one index entry,
+/// cheaper than hashing the whole inner table (loopdb 24 §7.3).
+#[test]
+fn nested_loop_semi_and_anti_joins_stop_at_the_first_match() {
+    let dir = TempDir::new("sub-first");
+    let mut s = session(&dir);
+    ok(
+        &mut s,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, g BIGINT NOT NULL)",
+    );
+    ok(
+        &mut s,
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, c BIGINT NOT NULL)",
+    );
+    let vals: Vec<String> = (0..2000).map(|i| format!("({i}, {})", i % 10)).collect();
+    ok(&mut s, &format!("INSERT INTO c VALUES {}", vals.join(",")));
+    let vals: Vec<String> = (0..40_000)
+        .map(|i| format!("({i}, {})", i % 1990))
+        .collect();
+    ok(&mut s, &format!("INSERT INTO o VALUES {}", vals.join(",")));
+    ok(&mut s, "CREATE INDEX o_c ON o (c)");
+    ok(&mut s, "ANALYZE");
+    for (sql, want) in [
+        (
+            "SELECT count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.c = c.id)",
+            "10",
+        ),
+        (
+            "SELECT count(*) FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.c = c.id)",
+            "1990",
+        ),
+    ] {
+        assert_eq!(rows(&mut s, sql), [[want]], "{sql}");
+        let plan = explain(&mut s, sql);
+        assert!(
+            plan.contains("Nested Loop") && plan.contains("Index Scan using o_c"),
+            "{sql}\n{plan}"
         );
     }
 }

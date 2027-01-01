@@ -175,14 +175,19 @@ fn subqueries<'a>(e: &'a Expr, out: &mut Vec<&'a Select>) {
     }
 }
 
-/// Tables read by the subqueries in `exprs`, at any depth.
-fn subquery_tables<'a>(exprs: impl IntoIterator<Item = &'a Expr>, out: &mut Vec<&'a str>) {
+/// Tables read by the subqueries in `exprs`, at any depth; `ctes` are the
+/// `WITH` names visible there (not tables).
+fn subquery_tables<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    ctes: &[&'a str],
+    out: &mut Vec<&'a str>,
+) {
     let mut subs = Vec::new();
     for e in exprs {
         subqueries(e, &mut subs);
     }
     for q in subs {
-        select_tables(q, out);
+        select_tables(q, ctes, out);
     }
 }
 
@@ -195,11 +200,25 @@ fn item_exprs(items: &[SelectItem]) -> impl Iterator<Item = &Expr> {
 
 /// Every table `s` reads: its FROM clause, and the tables of every
 /// subquery anywhere in it (`WHERE EXISTS (SELECT 1 FROM secret ...)`
-/// reads `secret`, so it needs SELECT on `secret`).
-fn select_tables<'a>(s: &'a Select, out: &mut Vec<&'a str>) {
+/// reads `secret`, so it needs SELECT on `secret`), in FROM and in `WITH`
+/// queries too. A FROM name that is a visible `WITH` name (`ctes`, or
+/// one of `s`'s own) is that query, not a table: its tables count
+/// instead. Every `WITH` query counts, used or not.
+fn select_tables<'a>(s: &'a Select, ctes: &[&'a str], out: &mut Vec<&'a str>) {
+    let mut scope: Vec<&'a str> = ctes.to_vec();
+    for c in &s.with {
+        // Each sees the names before it, not itself (no RECURSIVE).
+        select_tables(&c.query, &scope, out);
+        scope.push(&c.name);
+    }
     if let Some(f) = &s.from {
-        out.push(&f.first.name);
-        out.extend(f.joins.iter().map(|j| j.table.name.as_str()));
+        for t in std::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table)) {
+            match &t.query {
+                Some(q) => select_tables(q, &scope, out),
+                None if scope.contains(&t.name.as_str()) => {}
+                None => out.push(&t.name),
+            }
+        }
     }
     let exprs = item_exprs(&s.items)
         .chain(
@@ -213,7 +232,7 @@ fn select_tables<'a>(s: &'a Select, out: &mut Vec<&'a str>) {
         .chain(s.order_by.iter().map(|o| &o.expr))
         .chain(&s.limit)
         .chain(&s.offset);
-    subquery_tables(exprs, out);
+    subquery_tables(exprs, &scope, out);
 }
 
 /// Refuse `stmt` if `id` may not run it. Called inside the statement's
@@ -230,6 +249,7 @@ pub fn check<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<()>
             rows, returning, ..
         } => subquery_tables(
             rows.iter().flatten().chain(item_exprs(returning)),
+            &[],
             &mut read,
         ),
         Statement::Update {
@@ -243,11 +263,12 @@ pub fn check<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<()>
                 .map(|(_, e)| e)
                 .chain(filter)
                 .chain(item_exprs(returning)),
+            &[],
             &mut read,
         ),
         Statement::Delete {
             filter, returning, ..
-        } => subquery_tables(filter.iter().chain(item_exprs(returning)), &mut read),
+        } => subquery_tables(filter.iter().chain(item_exprs(returning)), &[], &mut read),
         _ => {}
     }
     for t in read {
@@ -256,7 +277,7 @@ pub fn check<T: PageRead>(tx: &T, id: &Identity, stmt: &Statement) -> Result<()>
     match stmt {
         Statement::Select(s) => {
             let mut tables = Vec::new();
-            select_tables(s, &mut tables);
+            select_tables(s, &[], &mut tables);
             for t in tables {
                 need(tx, id, t, SELECT)?;
             }

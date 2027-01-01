@@ -50,7 +50,9 @@ pub(super) fn rewrite(plan: &mut SelectPlan, types: &[DataType]) {
 
 fn has_inputs(e: &BExpr) -> bool {
     match e {
-        BExpr::Col(_) | BExpr::Param(_) => true,
+        // A subquery's result is not known until it runs; an outer value
+        // is known per run, like a parameter.
+        BExpr::Col(_) | BExpr::Param(_) | BExpr::Outer(..) | BExpr::Sub(_) => true,
         BExpr::Const(_) => false,
         BExpr::Neg(x) | BExpr::Not(x) | BExpr::IsNull(x, _) | BExpr::Cast(x, _) => has_inputs(x),
         BExpr::Bin(_, l, r) | BExpr::Like(l, r, _) => has_inputs(l) || has_inputs(r),
@@ -125,7 +127,7 @@ pub(super) fn fold(e: BExpr) -> BExpr {
     if matches!(e, BExpr::Const(_)) || has_inputs(&e) {
         return e;
     }
-    match eval(&e, &[], &[]) {
+    match eval(&e, &[], &super::exec::Env::plain(&[])) {
         Ok(v) => BExpr::Const(v),
         Err(_) => e,
     }
@@ -185,7 +187,9 @@ fn never_fails(e: &BExpr, types: &[DataType]) -> Option<Option<DataType>> {
     match e {
         BExpr::Const(v) => Some(v.data_type()),
         BExpr::Col(i) => Some(Some(*types.get(*i)?)),
-        BExpr::Param(_) | BExpr::Neg(_) | BExpr::Cast(..) => None,
+        BExpr::Outer(_, ty) => Some(Some(*ty)),
+        // A scalar subquery fails on two rows.
+        BExpr::Param(_) | BExpr::Neg(_) | BExpr::Cast(..) | BExpr::Sub(_) => None,
         BExpr::Not(x) => is(never_fails(x, types)?, Bool).then_some(Some(Bool)),
         BExpr::Bin(BinOp::And | BinOp::Or, l, r) => (is(never_fails(l, types)?, Bool)
             && is(never_fails(r, types)?, Bool))
@@ -215,7 +219,7 @@ fn never_fails(e: &BExpr, types: &[DataType]) -> Option<Option<DataType>> {
                 _ => Text,
             }))
         }
-        BExpr::Func(Scalar::Abs, _) => None,
+        BExpr::Func(Scalar::Abs | Scalar::Substr, _) => None,
         BExpr::Case(branches, otherwise) => {
             for (c, _) in branches {
                 if !is(never_fails(c, types)?, Bool) {
@@ -408,7 +412,9 @@ fn nullish(e: &BExpr, cols: &Range<usize>) -> bool {
     match e {
         BExpr::Col(i) => cols.contains(i),
         BExpr::Const(v) => v.is_null(),
-        BExpr::Param(_) | BExpr::IsNull(..) => false,
+        // A subquery may have a value whatever this row holds
+        // (`(SELECT count(*) ...)` is 0).
+        BExpr::Param(_) | BExpr::IsNull(..) | BExpr::Outer(..) | BExpr::Sub(_) => false,
         // NULL AND FALSE is FALSE, NULL OR TRUE is TRUE: both sides.
         BExpr::Bin(BinOp::And | BinOp::Or, l, r) => nullish(l, cols) && nullish(r, cols),
         // Every other operator is NULL if an operand is.

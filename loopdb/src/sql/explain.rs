@@ -60,7 +60,7 @@ fn dml_scan(
     let e = cost::estimator(stats, [t]);
     let rows = cost::scan_rows(&e, stats, t, 0, access, conds);
     let c = cost::scan_cost(&e, stats, settings, t, 0, access, conds);
-    scan_line(&t.name, t, access, conds, rows, c, 1, &[], out);
+    scan_line(&t.name, None, t, access, conds, rows, c, 1, &[], out);
 }
 
 /// PostgreSQL's `clamp_row_est`: a whole number, at least 1 (an estimate of
@@ -97,21 +97,7 @@ fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<Stri
     if let Some((rows, cost)) = c.sort {
         // In a grouped query the sort runs on the aggregated row: the group
         // columns, then one column per aggregate (see `Binder::bind`).
-        let sort_names: Vec<String> = match &s.agg {
-            None => names.clone(),
-            Some(a) => a
-                .group_by
-                .iter()
-                .map(|g| expr(g, &names))
-                .chain(a.aggs.iter().map(|g| {
-                    let f = format!("{:?}", g.func).to_lowercase();
-                    match &g.arg {
-                        None => "count(*)".to_string(),
-                        Some(x) => format!("{f}({})", expr(x, &names)),
-                    }
-                }))
-                .collect(),
-        };
+        let sort_names = post_names(s, &names);
         let keys: Vec<String> = s
             .order
             .iter()
@@ -182,6 +168,141 @@ fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<Stri
             super::vector::BATCH
         ));
     }
+    subplans(s, &names, stats, settings, out);
+}
+
+/// Each subquery the executor runs (docs/loopdb/24), after the plan that
+/// uses it: what it is for, the outer values it reads (`$oN` inside it),
+/// and its own plan.
+fn subplans(
+    s: &SelectPlan,
+    names: &[String],
+    stats: &Stats,
+    settings: &Settings,
+    out: &mut Vec<String>,
+) {
+    let post = post_names(s, names);
+    let mut args: Vec<Option<(&Vec<BExpr>, &[String])>> = vec![None; s.subplans.len()];
+    for src in &s.sources {
+        if let Some(d) = &src.derived {
+            args[d.id] = Some((&d.args, names));
+        }
+    }
+    let (before, after) = plan_exprs(s);
+    for e in before {
+        find_subs(e, &mut |x| args[x.id] = Some((&x.args, names)));
+    }
+    for e in after {
+        find_subs(e, &mut |x| args[x.id] = Some((&x.args, &post[..])));
+    }
+    for (i, sp) in s.subplans.iter().enumerate() {
+        let what = match sp.kind {
+            SubKind::Scalar => "scalar".to_string(),
+            SubKind::Exists => "EXISTS".to_string(),
+            SubKind::In => "IN".to_string(),
+            SubKind::Rows => format!("FROM {}", sp.name),
+        };
+        let reads: Vec<String> = match args[i] {
+            None => Vec::new(),
+            Some((a, n)) => a
+                .iter()
+                .enumerate()
+                .map(|(k, a)| format!("$o{} = {}", k + 1, expr(a, n)))
+                .collect(),
+        };
+        let reads = if reads.is_empty() {
+            String::new()
+        } else {
+            format!(", correlated: {}", reads.join(", "))
+        };
+        out.push(format!("SubPlan {} ({what}{reads})", i + 1));
+        let mut inner = Vec::new();
+        select(&sp.plan, stats, settings, &mut inner);
+        out.extend(inner.into_iter().map(|l| format!("  {l}")));
+    }
+}
+
+/// Every expression of `s` outside its subplans: those on the FROM row,
+/// and those after aggregation.
+fn plan_exprs(s: &SelectPlan) -> (Vec<&BExpr>, Vec<&BExpr>) {
+    let mut v: Vec<&BExpr> = Vec::new();
+    for src in &s.sources {
+        v.extend(src.on.iter().chain(&src.filters));
+        if let Access::Key {
+            eq, lower, upper, ..
+        } = &src.access
+        {
+            v.extend(eq.iter());
+            v.extend(lower.iter().chain(upper).map(|(_, e)| e));
+        }
+        if let JoinMethod::Hash { build_filter, .. } | JoinMethod::Merge { build_filter, .. } =
+            &src.method
+        {
+            v.extend(build_filter.iter());
+        }
+    }
+    if let Some(a) = &s.agg {
+        v.extend(a.group_by.iter());
+        v.extend(a.aggs.iter().filter_map(|g| g.arg.as_ref()));
+    }
+    v.extend(s.const_filter.iter().chain(&s.limit).chain(&s.offset));
+    let mut after: Vec<&BExpr> = s.having.iter().chain(&s.outputs).collect();
+    after.extend(s.order.iter().filter_map(|(k, _)| match k {
+        SortKey::Expr(e) => Some(e),
+        SortKey::Output(_) => None,
+    }));
+    (v, after)
+}
+
+fn find_subs<'a>(e: &'a BExpr, f: &mut dyn FnMut(&'a SubExpr)) {
+    match e {
+        BExpr::Sub(x) => {
+            f(x);
+            x.args.iter().chain(&x.test).for_each(|a| find_subs(a, f));
+        }
+        BExpr::Const(_) | BExpr::Col(_) | BExpr::Param(_) | BExpr::Outer(..) => {}
+        BExpr::Neg(x) | BExpr::Not(x) | BExpr::IsNull(x, _) | BExpr::Cast(x, _) => find_subs(x, f),
+        BExpr::Bin(_, l, r) | BExpr::Like(l, r, _) => {
+            find_subs(l, f);
+            find_subs(r, f);
+        }
+        BExpr::InList(x, l, _) => {
+            find_subs(x, f);
+            l.iter().for_each(|i| find_subs(i, f));
+        }
+        BExpr::Func(_, args) => args.iter().for_each(|a| find_subs(a, f)),
+        BExpr::Case(b, o) => {
+            for (c, v) in b {
+                find_subs(c, f);
+                find_subs(v, f);
+            }
+            find_subs(o, f);
+        }
+    }
+}
+
+/// Names of the row the expressions after aggregation see (HAVING, the
+/// output list, ORDER BY): the group columns, then one per aggregate (see
+/// `Binder::bind`). Without aggregation, the FROM row's.
+fn post_names(s: &SelectPlan, names: &[String]) -> Vec<String> {
+    match &s.agg {
+        None => names.to_vec(),
+        Some(a) => a
+            .group_by
+            .iter()
+            .map(|g| expr(g, names))
+            .chain(a.aggs.iter().map(|g| {
+                let f = format!("{:?}", g.func).to_lowercase();
+                match &g.arg {
+                    None => "count(*)".to_string(),
+                    Some(x) if g.func == AggFunc::CountDistinct => {
+                        format!("count(DISTINCT {})", expr(x, names))
+                    }
+                    Some(x) => format!("{f}({})", expr(x, names)),
+                }
+            }))
+            .collect(),
+    }
 }
 
 /// Left-deep join tree: Nested Loop(sources[..k], sources[k]).
@@ -200,6 +321,7 @@ fn sources(
         let (rows, cost) = (c.per_loop_rows[0], c.per_loop_cost[0]);
         scan_line(
             &src.alias,
+            src.derived.as_ref(),
             &src.table,
             &src.access,
             &conds,
@@ -311,6 +433,7 @@ fn sources(
     let (rows, cost) = (c.per_loop_rows[k], c.per_loop_cost[k]);
     scan_line(
         &src.alias,
+        src.derived.as_ref(),
         &src.table,
         &src.access,
         read_with,
@@ -334,6 +457,7 @@ fn pad(depth: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn scan_line(
     alias: &str,
+    derived: Option<&Derived>,
     t: &TableDef,
     access: &Access,
     conds: &[BExpr],
@@ -356,6 +480,11 @@ fn scan_line(
         format!("{} {}", t.name, alias)
     };
     match access {
+        Access::FullScan if derived.is_some() => out.push(format!(
+            "{pad}Subquery Scan on {alias} (SubPlan {}){}",
+            derived.unwrap().id + 1,
+            shown(cost, rows)
+        )),
         Access::FullScan => out.push(format!("{pad}Seq Scan on {label}{}", shown(cost, rows))),
         Access::Key {
             index,
@@ -416,6 +545,11 @@ fn expr(e: &BExpr, names: &[String]) -> String {
         },
         BExpr::Col(i) => names.get(*i).cloned().unwrap_or_else(|| format!("#{i}")),
         BExpr::Param(i) => format!("${}", i + 1),
+        BExpr::Outer(k, _) => format!("$o{}", k + 1),
+        BExpr::Sub(s) => match &s.test {
+            Some(t) => format!("{} IN (SubPlan {})", expr(t, names), s.id + 1),
+            None => format!("(SubPlan {})", s.id + 1),
+        },
         BExpr::Neg(x) => format!("-{}", expr(x, names)),
         BExpr::Not(x) => format!("NOT {}", expr(x, names)),
         BExpr::Bin(op, l, r) => {

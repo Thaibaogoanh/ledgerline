@@ -341,7 +341,6 @@ fn subqueries_need_select_on_their_tables() {
         "SELECT id FROM pub WHERE EXISTS (SELECT 1 FROM secret WHERE secret.v = 42)",
         "SELECT id FROM pub WHERE id NOT IN (SELECT id FROM secret)",
         "SELECT id FROM pub WHERE n IN (SELECT id FROM secret WHERE v > 40) AND id > 0",
-        // Not runnable (a subquery in the output list), still checked.
         "SELECT (SELECT v FROM secret) FROM pub",
         "UPDATE pub SET n = 0 WHERE EXISTS (SELECT 1 FROM secret WHERE v = 42)",
         "DELETE FROM pub WHERE id IN (SELECT id FROM secret)",
@@ -354,4 +353,47 @@ fn subqueries_need_select_on_their_tables() {
         &mut eve,
         "SELECT id FROM pub WHERE EXISTS (SELECT 1 FROM secret WHERE secret.v = 42)",
     );
+}
+
+/// Subqueries in FROM and WITH queries read their tables too (docs/loopdb/24);
+/// a WITH name is not a table, and hides the table of that name only
+/// where it is visible.
+#[test]
+fn from_and_with_subqueries_need_select_on_their_tables() {
+    let dir = TempDir::new("priv-with");
+    let db = open(&dir);
+    let mut a = admin(&db);
+    ok(&mut a, "CREATE TABLE pub (id BIGINT PRIMARY KEY, n BIGINT)");
+    ok(
+        &mut a,
+        "CREATE TABLE secret (id BIGINT PRIMARY KEY, v BIGINT)",
+    );
+    ok(&mut a, "INSERT INTO pub VALUES (1, 1), (2, 2)");
+    ok(&mut a, "INSERT INTO secret VALUES (1, 42)");
+    ok(&mut a, "GRANT SELECT ON pub TO eve");
+    let mut eve = user(&db, "eve");
+    for q in [
+        "SELECT * FROM (SELECT v FROM secret) AS d",
+        "SELECT * FROM pub JOIN (SELECT id FROM secret) AS d ON d.id = pub.id",
+        "WITH c AS (SELECT v FROM secret) SELECT * FROM c",
+        // Unused, still checked.
+        "WITH c AS (SELECT v FROM secret) SELECT * FROM pub",
+        "WITH c AS (SELECT 1 AS v), d AS (SELECT v FROM secret) SELECT * FROM c",
+        "SELECT id FROM pub WHERE n IN (WITH c AS (SELECT id FROM secret) SELECT id FROM c)",
+        "SELECT (SELECT count(*) FROM (SELECT * FROM secret) AS d) FROM pub",
+        // A WITH name inside a subquery does not hide the outer FROM's table.
+        "SELECT * FROM secret WHERE EXISTS (WITH secret AS (SELECT 1 AS v) SELECT 1 FROM secret)",
+        // Nor does a later name hide an earlier one's table.
+        "WITH c AS (SELECT v FROM secret), secret AS (SELECT 1 AS v) SELECT * FROM c",
+    ] {
+        denied(&mut eve, q);
+    }
+    // A WITH name called like a table reads no table.
+    for q in [
+        "WITH secret AS (SELECT n FROM pub) SELECT * FROM secret",
+        "WITH secret AS (SELECT n FROM pub) SELECT * FROM pub WHERE EXISTS (SELECT 1 FROM secret)",
+        "WITH secret AS (SELECT n FROM pub), c AS (SELECT * FROM secret) SELECT * FROM c",
+    ] {
+        ok(&mut eve, q);
+    }
 }

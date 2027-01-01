@@ -64,6 +64,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 54. [loopdb 22 — Thực thi theo vector: lô có kiểu, lỗi giống hệt executor từng dòng, GROUP BY theo cột, vì sao chỉ nhanh 2–3,5 lần](loopdb/22-vectorized.md)
 55. [loopdb 23 — TPC-H (một phần): 10/22 câu khớp SQLite, `CASE`, tách phần chung của OR và bộ lọc suy ra (Q19), quét lá theo lô trong join, so với SQLite](loopdb/23-tpch.md)
 56. [kernel 02 — task_io_stat: một system call mới cho Linux 6.12 (bảng syscall, `SYSCALL_DEFINE` và `pt_regs`, tra PID dưới RCU, `ptrace_may_access`, seqlock khi cộng các thread, struct mở rộng được kiểu `clone3`/`openat2`), bộ đếm fsync theo tiến trình](kernel/02-task-io-stat-syscall.md)
+57. [loopdb 24 — subquery tổng quát: SubPlan cho scalar/`IN`/`EXISTS` ở mọi chỗ, tương quan mọi độ sâu, nhớ kết quả theo giá trị ngoài, subquery trong FROM, `WITH`, `count(DISTINCT)`, `substr`, TPC-H 22/22 khớp SQLite, SubPlan so với khử tương quan](loopdb/24-subqueries.md)
 
 ## Theo thành phần
 

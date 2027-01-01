@@ -175,6 +175,8 @@ Lần đầu chạy, test fuzz `deeply_nested_input_is_rejected_not_a_stack_over
 
 ## 10. Giới hạn (cố ý)
 
+> Sau M8 ([loopdb 24](24-subqueries.md)): các subquery không làm phẳng được không còn báo lỗi mà chạy bằng SubPlan; phép làm phẳng ở đây vẫn giữ cho những subquery thỏa các điều kiện dưới.
+
 - Subquery chỉ có một bảng, không lồng, không GROUP BY, không LIMIT, không hàm gộp.
 - Chỉ trong `WHERE` của `SELECT`, ở cấp AND cao nhất; câu ngoài phải có FROM.
 - Không có SubPlan dự phòng. Thứ không làm phẳng được thì báo lỗi, không chạy chậm.

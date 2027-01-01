@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use super::ast::{BinOp, JoinKind};
-use super::exec::{self, AggState, Sink};
+use super::exec::{self, AggState, Env, Sink};
 use super::plan::{visit_cols, AggFunc, AggPlan, BExpr, JoinMethod, SelectPlan, Source};
 use super::value::{DataType, Reader, Value};
 use crate::error::{Error, Result};
@@ -459,7 +459,7 @@ fn has_cols(e: &BExpr) -> bool {
 
 /// `e` over every row of `b`. Fails where the row executor would fail on
 /// some row (the caller then runs the batch row by row).
-fn eval<'a>(e: &BExpr, b: &'a Batch, params: &[Value]) -> Result<V<'a>> {
+fn eval<'a>(e: &BExpr, b: &'a Batch, params: &Env) -> Result<V<'a>> {
     if !has_cols(e) {
         return Ok(V::S(exec::eval(e, &[], params)?));
     }
@@ -703,7 +703,7 @@ fn int_binary<'a>(op: BinOp, n: usize, l: &Ints, r: &Ints) -> Result<V<'a>> {
 }
 
 /// The rows of `b` for which `c` is TRUE.
-fn passing(c: &BExpr, b: &Batch, params: &[Value]) -> Result<Vec<usize>> {
+fn passing(c: &BExpr, b: &Batch, params: &Env) -> Result<Vec<usize>> {
     let v = eval(c, b, params)?;
     if let Some(bs) = v.bools() {
         return Ok((0..b.n).filter(|&i| bs.at(i) == Some(true)).collect());
@@ -745,7 +745,7 @@ fn rows<C: Consumer + ?Sized>(c: &mut C, b: &Batch, width: usize) -> Result<bool
 /// Rows straight to the client (no aggregate, no sort): OFFSET, LIMIT.
 pub(super) struct Stream<'a, 'b> {
     pub p: &'a SelectPlan,
-    pub params: &'a [Value],
+    pub params: &'a Env<'a>,
     pub sink: Sink<'b>,
     pub offset: u64,
     pub limit: Option<u64>,
@@ -821,7 +821,7 @@ impl Consumer for Collect {
 /// row arrives, as in the row executor.
 pub(super) struct Aggregate<'a> {
     pub agg: &'a AggPlan,
-    pub params: &'a [Value],
+    pub params: &'a Env<'a>,
     pub groups: Vec<(Vec<Value>, Vec<AggState>)>,
     index: HashMap<Vec<Value>, usize>,
     /// Group ids by key hash, for batches: looked up without building a
@@ -831,7 +831,7 @@ pub(super) struct Aggregate<'a> {
 }
 
 impl<'a> Aggregate<'a> {
-    pub fn new(agg: &'a AggPlan, params: &'a [Value]) -> Aggregate<'a> {
+    pub fn new(agg: &'a AggPlan, params: &'a Env<'a>) -> Aggregate<'a> {
         Aggregate {
             agg,
             params,
@@ -996,7 +996,7 @@ impl Consumer for Aggregate<'_> {
 pub(super) fn run<T: PageRead>(
     tx: &T,
     p: &SelectPlan,
-    params: &[Value],
+    params: &Env,
     c: &mut dyn Consumer,
 ) -> Result<()> {
     let src = &p.sources[0];
@@ -1020,7 +1020,7 @@ pub(super) fn scan<T: PageRead>(
     bounds: &exec::Bounds,
     conds: &[BExpr],
     needed: &[bool],
-    params: &[Value],
+    params: &Env,
     c: &mut dyn Consumer,
 ) -> Result<()> {
     let types = src.table.types();
@@ -1055,7 +1055,7 @@ pub(super) fn scan<T: PageRead>(
         }
         c.batch(&cur, width)
     };
-    exec::iterate_raw(tx, &src.table, &src.access, bounds, &mut |_, bytes| {
+    exec::scan_raw(tx, src, bounds, params, &mut |_, bytes| {
         builder.push(bytes, &types)?;
         if builder.n == size {
             size = (size * 2).min(BATCH);

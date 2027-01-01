@@ -79,6 +79,9 @@ fn main() {
             for (name, sql) in QUERIES {
                 println!("{name}\t{sql}");
             }
+            for (name, _) in tpch_data::WIDENED {
+                println!("{name} widened\t{}", tpch_data::widened(name));
+            }
         }
         "explain" => {
             let (mut s, dir) = load(sf);
@@ -123,6 +126,14 @@ fn main() {
                     "(minutes)".into()
                 };
                 println!("| {name} | {n} | {ms:.2} | {row:.2} | {rw} |");
+            }
+            // Correlated subqueries as SubPlans (per outer value) and
+            // decorrelated by hand (docs/loopdb/24 §7).
+            for (name, sql) in tpch_data::DECORRELATED {
+                let orig = QUERIES.iter().find(|(n, _)| n == name).unwrap().1;
+                assert_eq!(s.query(orig).unwrap(), s.query(sql).unwrap(), "{name}");
+                let (ms, _) = time(&mut s, sql, runs);
+                println!("| {name}, decorrelated | | {ms:.2} | | |");
             }
             // Hash joins, on the queries that use them.
             for name in ["Q3", "Q5", "Q10"] {

@@ -90,6 +90,9 @@ pub struct ColumnSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    /// `WITH name [(a, b)] AS (SELECT ...), ...`: names the FROM clauses of
+    /// this query and of its subqueries can use like tables.
+    pub with: Vec<Cte>,
     pub items: Vec<SelectItem>,
     pub from: Option<From>,
     pub filter: Option<Expr>,
@@ -98,6 +101,15 @@ pub struct Select {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+/// One `name (columns) AS (query)` of a `WITH` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    /// Column names; empty means the query's own output names.
+    pub columns: Vec<String>,
+    pub query: Box<Select>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,8 +133,13 @@ pub struct From {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
+    /// The table (or `WITH` name); for a subquery in FROM, its alias.
     pub name: String,
     pub alias: Option<String>,
+    /// `(SELECT ...) AS name`: a derived table.
+    pub query: Option<Box<Select>>,
+    /// `AS name (a, b)`: new names for the columns, first to last.
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,11 +273,13 @@ pub enum Expr {
         pattern: Box<Expr>,
         negated: bool,
     },
-    /// Function call; `star` is true for `count(*)`.
+    /// Function call; `star` is true for `count(*)`, `distinct` for
+    /// `count(DISTINCT x)`.
     Func {
         name: String,
         args: Vec<Expr>,
         star: bool,
+        distinct: bool,
     },
     Cast {
         expr: Box<Expr>,

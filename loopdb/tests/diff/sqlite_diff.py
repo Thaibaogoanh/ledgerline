@@ -114,8 +114,10 @@ class Gen:
     def query(self):
         """Returns (sql, ordered). Unordered results are compared as multisets."""
         r = self.r
-        k = r.randint(0, 25)
+        k = r.randint(0, 29)
         p = self.pred()
+        if k >= 26:
+            return self.general_subquery_query(k, p)
         if k >= 24:
             return self.or_query(k, p)
         if k >= 20:
@@ -130,11 +132,12 @@ class Gen:
             return f"SELECT a.id, a.g, a.x, a.s FROM a WHERE {p}", False
         if k == 1:
             return (
-                f"SELECT a.g, count(*), count(a.x), sum(a.x), min(a.s), max(a.x) FROM a WHERE {p} GROUP BY a.g",
+                f"SELECT a.g, count(*), count(a.x), sum(a.x), min(a.s), max(a.x), count(DISTINCT a.x) "
+                f"FROM a WHERE {p} GROUP BY a.g",
                 False,
             )
         if k == 2:
-            return f"SELECT count(*), sum(a.x), min(a.id), max(a.s) FROM a WHERE {p}", False
+            return f"SELECT count(*), sum(a.x), min(a.id), max(a.s), count(DISTINCT a.s) FROM a WHERE {p}", False
         if k == 3:
             return f"SELECT a.id, b.id, b.y FROM a JOIN b ON b.a_id = a.id WHERE {p}", False
         if k == 4:
@@ -148,7 +151,8 @@ class Gen:
         if k == 6:
             return (
                 f"SELECT a.id, a.x + a.g * 2, a.x - 3, coalesce(a.s, 'none'), length(a.s), abs(a.x), "
-                f"a.s || '-' || a.g FROM a WHERE {p}",
+                f"a.s || '-' || a.g, substr(a.s, {r.randint(1, 3)}), "
+                f"substr(a.s, {r.randint(1, 3)}, {r.randint(0, 3)}) FROM a WHERE {p}",
                 False,
             )
         return (
@@ -297,6 +301,76 @@ class Gen:
             return f"SELECT a.id, b.id FROM a {join} b ON b.a_id = a.id WHERE {w} AND {p}", False
         return f"SELECT a.id FROM a WHERE {w} AND {p}", False
 
+    def general_subquery_query(self, k, p):
+        """Subqueries the executor runs (docs/loopdb/24): scalar ones
+        anywhere, correlated or not; IN and EXISTS that are not joins (in
+        an OR, over GROUP BY); subqueries in FROM; WITH. Scalar subqueries
+        are aggregates without GROUP BY, one row each: SQLite takes the
+        first row of a longer one where PostgreSQL fails. No column lists
+        on FROM subqueries (SQLite has none)."""
+        r = self.r
+        neg = r.choice(["", "NOT "])
+        pb = self.pred("b")
+        if k == 26:
+            sub = r.choice([
+                f"(SELECT count(*) FROM b WHERE b.a_id = a.id AND {pb})",
+                f"(SELECT max(b.y) FROM b WHERE b.y < a.x)",
+                f"(SELECT sum(b.y) FROM b WHERE b.a_id = a.g)",
+                f"(SELECT min(c.x) FROM a c WHERE c.g = a.g AND c.id > a.id)",
+                f"(SELECT count(*) FROM b WHERE {pb})",
+            ])
+            if r.random() < 0.5:
+                return f"SELECT a.id, {sub} FROM a WHERE {p}", False
+            op = r.choice(["=", "<", ">", "<>"])
+            left = r.choice(["a.x", "a.g", "a.id"])
+            return f"SELECT a.id, a.x FROM a WHERE {left} {op} {sub} AND {p}", False
+        if k == 27:
+            w = r.choice([
+                # Over a grouped subquery: a hash set, NULLs from b.a_id.
+                f"a.g {neg}IN (SELECT b.a_id FROM b WHERE {pb} GROUP BY b.a_id)",
+                f"a.x {neg}IN (SELECT b.y FROM b GROUP BY b.y HAVING count(*) > {r.randint(0, 2)})",
+                # In an OR: not a join, correlated or not.
+                f"(a.g = {r.randint(0, 6)} OR {neg}EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND {pb}))",
+                f"(a.x IS NULL OR a.id {neg}IN (SELECT b.a_id FROM b WHERE b.y > a.g))",
+                f"(a.g < 2 OR a.x {neg}IN (SELECT b.y FROM b WHERE {pb}))",
+                f"{neg}EXISTS (SELECT count(*) FROM b WHERE b.a_id = a.id HAVING count(*) > 1)",
+            ])
+            return f"SELECT a.id FROM a WHERE {w} AND {p}", False
+        if k == 28:
+            q = r.randint(0, 2)
+            if q == 0:
+                return (
+                    f"SELECT d.g, d.n, d.sx FROM (SELECT a.g, count(*) AS n, sum(a.x) AS sx FROM a WHERE {p} "
+                    f"GROUP BY a.g) AS d WHERE d.n > {r.randint(0, 3)}",
+                    False,
+                )
+            if q == 1:
+                return (
+                    f"SELECT a.id, d.c FROM a JOIN (SELECT b.a_id, count(*) AS c FROM b WHERE {pb} "
+                    f"GROUP BY b.a_id) AS d ON d.a_id = a.id WHERE {p}",
+                    False,
+                )
+            return (
+                f"SELECT a.id, d.m FROM a LEFT JOIN (SELECT b.a_id, max(b.y) AS m FROM b WHERE {pb} "
+                f"GROUP BY b.a_id) AS d ON d.a_id = a.g WHERE {p}",
+                False,
+            )
+        q = r.randint(0, 2)
+        if q == 0:
+            return (
+                f"WITH t AS (SELECT a.g, count(*) AS n FROM a WHERE {p} GROUP BY a.g) "
+                f"SELECT t.g, t.n, u.n FROM t JOIN t AS u ON u.g = t.g + 1",
+                False,
+            )
+        if q == 1:
+            return f"WITH m AS (SELECT max(b.y) AS v FROM b WHERE {pb}) SELECT a.id FROM a, m WHERE a.x < m.v AND {p}", False
+        # TPC-H Q15's shape: the rows with the largest total.
+        return (
+            f"WITH r (k, t) AS (SELECT b.a_id, sum(b.y) FROM b WHERE {pb} GROUP BY b.a_id) "
+            f"SELECT a.id, r.t FROM a JOIN r ON r.k = a.id WHERE r.t = (SELECT max(t) FROM r)",
+            False,
+        )
+
     def planner_switch(self):
         """loopdb only: change which plans the planner may pick."""
         r = self.r
@@ -332,6 +406,9 @@ METHODS = ("Nested Loop", "Hash Join", "Hash Left Join", "Merge Join", "Merge Le
 methods = {m: 0 for m in METHODS}
 SUBLINKS = ("Semi Join", "Anti Join")
 sublinks = {m: 0 for m in SUBLINKS}
+# Subqueries the executor ran (docs/loopdb/24), by EXPLAIN's SubPlan kind.
+SUBPLANS = ("(scalar", "(EXISTS", "(IN", "(FROM")
+subplans = {m: 0 for m in SUBPLANS}
 reordered = 0
 rewritten = 0
 vectorized = 0
@@ -400,8 +477,15 @@ def run_seed(server_bin, seed, steps, workdir):
                 continue
             sql, ordered = gen.query()
             queries += 1
-            # Which executor ran it (docs/loopdb/22): the EXPLAIN footer.
-            footer = pg.query("EXPLAIN " + sql)[0].rows[-1][0]
+            # Which executor ran it (docs/loopdb/22): the EXPLAIN footer of
+            # the query (its subplans' come after, indented).
+            explained = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
+            footer = next((x for x in explained if x.startswith("Execution:")), "")
+            for line in explained:
+                if line.startswith("SubPlan ") or line.lstrip().startswith("SubPlan "):
+                    for m in SUBPLANS:
+                        if m in line:
+                            subplans[m] += 1
             if footer.startswith("Execution: vectorized"):
                 vectorized += 1
             elif footer.startswith("Execution: batched scans"):
@@ -473,6 +557,7 @@ def main():
     print(f"differential OK: {a.seeds} seeds, {total_q} queries and {total_m} statements matched SQLite {sqlite3.sqlite_version}")
     print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
     print("subqueries run as: " + ", ".join(f"{m} {n}" for m, n in sublinks.items()))
+    print("subplans run by the executor: " + ", ".join(f"{m[1:]} {n}" for m, n in subplans.items()))
     print(f"joins run in another order than written: {reordered}")
     print(f"join plans changed by the rewrites: {rewritten}")
     print(f"queries run by the vectorized executor: {vectorized}")
@@ -482,6 +567,9 @@ def main():
         sys.exit(1)
     if a.require_all_joins and not all(sublinks.values()):
         print("no semi- or no anti-join ran: the subqueries above prove nothing about it")
+        sys.exit(1)
+    if a.require_all_joins and not all(subplans.values()):
+        print("some kind of subplan never ran: the subqueries above prove nothing about it")
         sys.exit(1)
     if a.require_all_joins and not reordered:
         print("no join was reordered: the joins above prove nothing about join order")

@@ -1,9 +1,10 @@
-//! TPC-H (docs/loopdb/23-tpch.md): 10 of the 22 queries on generated
-//! data. Each query must give the same answer under every planner and
-//! executor setting; Q1, Q6 and Q12 are also checked against answers
-//! worked out in Rust from the generated rows; the plans must use what
-//! the earlier milestones built (hash joins, semi/anti joins, OR
-//! factoring, the vectorized executor, the join order search).
+//! TPC-H (docs/loopdb/23-tpch.md, 24-subqueries.md): the 22 queries on
+//! generated data. Each query must give the same answer under every
+//! planner and executor setting; Q1, Q6, Q12, Q13, Q15, Q19 and a widened
+//! Q17 are also checked against answers worked out in Rust from the
+//! generated rows; the plans must use what the earlier milestones built
+//! (hash joins, semi/anti joins, OR factoring, the vectorized executor,
+//! the join order search, subplans).
 
 mod common;
 mod tpch_data;
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use common::TempDir;
 use loopdb::sql::{Session, Value};
 use loopdb::{Database, Options};
-use tpch_data::{l, QUERIES};
+use tpch_data::{l, widened, QUERIES, WIDENED};
 
 const SF: f64 = 0.005;
 
@@ -109,23 +110,37 @@ fn tpch() {
         &["SET join_collapse_limit = 1"],
     ];
     let mut answers = BTreeMap::new();
-    for (name, sql) in QUERIES {
-        let want = rows(&mut s, sql);
-        assert!(!want.is_empty(), "{name} has no rows");
+    let wide: Vec<(String, String)> = WIDENED
+        .iter()
+        .map(|(n, _)| (format!("{n} widened"), widened(n)))
+        .collect();
+    let all = QUERIES
+        .iter()
+        .map(|(n, q)| (n.to_string(), q.to_string()))
+        .chain(wide);
+    for (name, sql) in all {
+        let name = name.as_str();
+        let want = rows(&mut s, &sql);
+        // The ones with widened copies may match nothing here.
+        let empty = want.is_empty() || want.iter().flatten().all(Value::is_null);
+        assert!(
+            !empty || WIDENED.iter().any(|(n, _)| *n == name),
+            "{name} has no rows"
+        );
         for set in settings {
             // Unfactored, Q19 is a nested loop over lineitem × part: 77 s
             // here (docs/loopdb/23 §5). Its answer is checked below.
-            if *name == "Q19" && set[0] == "SET enable_rewrites = off" {
+            if name.starts_with("Q19") && set[0] == "SET enable_rewrites = off" {
                 continue;
             }
             for stmt in *set {
                 ok(&mut s, stmt);
             }
-            let got = rows(&mut s, sql);
+            let got = rows(&mut s, &sql);
             reset(&mut s);
             assert_eq!(got, want, "{name} with {set:?}");
         }
-        answers.insert(*name, want);
+        answers.insert(name.to_string(), want);
     }
 
     // 2. Answers worked out from the generated rows.
@@ -217,16 +232,8 @@ fn tpch() {
         .iter()
         .map(|p| (int(&p[0]), p.as_slice()))
         .collect();
-    let wide = query("Q19")
-        .replace("p_brand = 'Brand#12'", "p_brand LIKE 'Brand#1%'")
-        .replace("p_brand = 'Brand#23'", "p_brand LIKE 'Brand#2%'")
-        .replace("p_brand = 'Brand#34'", "p_brand LIKE 'Brand#3%'")
-        .replace("p_size BETWEEN 1 AND 5", "p_size BETWEEN 1 AND 25")
-        .replace("p_size BETWEEN 1 AND 10", "p_size BETWEEN 1 AND 30")
-        .replace("p_size BETWEEN 1 AND 15", "p_size BETWEEN 1 AND 35")
-        .replace("'AIR', 'AIR REG'", "'AIR', 'REG AIR'");
-    assert_ne!(wide, query("Q19"));
-    let got_wide = rows(&mut s, &wide);
+    let wide = widened("Q19");
+    let got_wide = answers["Q19 widened"].clone();
     let containers = [
         ["SM CASE", "SM BOX", "SM PACK", "SM PKG"],
         ["MED BAG", "MED BOX", "MED PKG", "MED PACK"],
@@ -279,7 +286,84 @@ fn tpch() {
         "widened Q19\n{plan}"
     );
 
-    // 3. The plans use what M1–M7 built.
+    // Q13: customers by their number of orders whose comment does not
+    // have "special" and then "requests" (LEFT JOIN: 0 counts too).
+    let special = |c: &str| {
+        c.find("special")
+            .is_some_and(|i| c[i + "special".len()..].contains("requests"))
+    };
+    let mut per_cust: BTreeMap<i64, i64> = table(&data, "customer")
+        .iter()
+        .map(|c| (int(&c[0]), 0))
+        .collect();
+    for o in table(&data, "orders") {
+        if !special(text(&o[8])) {
+            *per_cust.get_mut(&int(&o[1])).unwrap() += 1;
+        }
+    }
+    let mut dist: BTreeMap<i64, i64> = BTreeMap::new();
+    for n in per_cust.values() {
+        *dist.entry(*n).or_default() += 1;
+    }
+    let mut want: Vec<(i64, i64)> = dist.into_iter().collect();
+    want.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    let got: Vec<(i64, i64)> = answers["Q13"]
+        .iter()
+        .map(|r| (int(&r[0]), int(&r[1])))
+        .collect();
+    assert_eq!(got, want);
+    // Q15: the suppliers with the largest revenue in 1996's first quarter.
+    let mut revenue: BTreeMap<i64, i64> = BTreeMap::new();
+    for r in lineitem {
+        if ("1996-01-01".."1996-04-01").contains(&text(&r[l::SHIPDATE])) {
+            *revenue.entry(int(&r[2])).or_default() +=
+                int(&r[l::EXTENDEDPRICE]) * (100 - int(&r[l::DISCOUNT]));
+        }
+    }
+    let top = *revenue.values().max().unwrap();
+    let want: Vec<(i64, i64)> = revenue.into_iter().filter(|(_, v)| *v == top).collect();
+    let got: Vec<(i64, i64)> = answers["Q15"]
+        .iter()
+        .map(|r| (int(&r[0]), int(&r[4])))
+        .collect();
+    assert_eq!(got, want);
+    // Q17: one brand and container match no part at this scale (the
+    // answer is NULL); a widened copy checks the correlated average on
+    // real matches: the lines under 20% of their part's average quantity.
+    let got_wide = &answers["Q17 widened"];
+    let mut per_part: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    for r in lineitem {
+        let e = per_part.entry(int(&r[l::PARTKEY])).or_default();
+        e.0 += int(&r[l::QUANTITY]);
+        e.1 += 1;
+    }
+    let (mut sum, mut matched) = (0, 0);
+    for r in lineitem {
+        let p = part[&int(&r[l::PARTKEY])];
+        let (qs, n) = per_part[&int(&r[l::PARTKEY])];
+        if text(&p[3]).starts_with("Brand#2")
+            && text(&p[6]).starts_with("MED")
+            && int(&r[l::QUANTITY]) * 100 < 20 * qs / n
+        {
+            sum += int(&r[l::EXTENDEDPRICE]);
+            matched += 1;
+        }
+    }
+    assert!(matched >= 5, "widened Q17 matches {matched} lines");
+    assert_eq!(*got_wide, vec![vec![Value::Int(sum / 7)]]);
+
+    // The decorrelated Q2, Q17 and Q20 give the same rows, widened too.
+    for (name, sql) in tpch_data::DECORRELATED {
+        assert_eq!(rows(&mut s, sql), answers[*name], "{name} decorrelated");
+        let wide = tpch_data::widen(name, sql);
+        assert_eq!(
+            rows(&mut s, &wide),
+            answers[format!("{name} widened").as_str()],
+            "{name} decorrelated, widened"
+        );
+    }
+
+    // 3. The plans use what M1–M8 built.
     let plan = explain(&mut s, query("Q1"));
     assert!(plan.contains("vectorized"), "Q1\n{plan}");
     let plan = explain(&mut s, query("Q6"));
@@ -320,4 +404,34 @@ fn tpch() {
         .unwrap_or_default();
     assert!(!first.contains("customer"), "Q5\n{plan}");
     assert!(plan.contains("Hash Join"), "Q5\n{plan}");
+    // Correlated scalar subqueries run per outer row (their inputs found
+    // through an index on the outer value), FROM subqueries and WITH as
+    // Subquery Scans; NOT IN over a key is still an anti join (Q16).
+    let plan = explain(&mut s, query("Q2"));
+    assert!(
+        plan.contains("SubPlan 1 (scalar, correlated: $o1 = part.p_partkey)")
+            && plan.contains("(cond: ps_partkey = $o1)"),
+        "Q2\n{plan}"
+    );
+    let plan = explain(&mut s, query("Q17"));
+    assert!(plan.contains("(cond: l_partkey = $o1)"), "Q17\n{plan}");
+    for q in ["Q7", "Q8", "Q9", "Q13", "Q15", "Q22"] {
+        let plan = explain(&mut s, query(q));
+        assert!(plan.contains("Subquery Scan on "), "{q}\n{plan}");
+    }
+    // Q11: supplier joins on its key, not on s_nationkey (one value: every
+    // supplier of the nation is a candidate of every partsupp row, with
+    // ps_suppkey = s_suppkey checked on each; loopdb 24 §7.3).
+    let plan = explain(&mut s, query("Q11"));
+    assert!(
+        !plan.contains("Join Filter: partsupp.ps_suppkey = supplier.s_suppkey"),
+        "Q11\n{plan}"
+    );
+    let plan = explain(&mut s, query("Q16"));
+    assert!(plan.contains("Anti Join"), "Q16\n{plan}");
+    let plan = explain(&mut s, query("Q20"));
+    assert!(
+        plan.contains("Semi Join") && plan.contains("(IN)") && plan.contains("correlated"),
+        "Q20\n{plan}"
+    );
 }

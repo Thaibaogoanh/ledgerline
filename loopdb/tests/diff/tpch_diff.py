@@ -1,8 +1,9 @@
 """TPC-H answers: loopdb (over the PostgreSQL wire protocol) vs SQLite.
 
 The same generated rows (examples/tpch.rs, scale factor --sf) go into
-both; every query of tests/tpch_data/mod.rs, and a widened Q19 that
-matches lines at small scale, must give the same rows in the same order.
+both; every query of tests/tpch_data/mod.rs, and the widened copies
+(WIDENED there) of those that match almost nothing at small scale, must
+give the same rows in the same order.
 With --runs N it also times each query in both (median of N).
 
     cargo build --release --bin loopdb-server --example tpch
@@ -38,23 +39,6 @@ def norm(rows):
     return [tuple(None if v is None else str(v) for v in row) for row in rows]
 
 
-def widened_q19(q):
-    """Q19 with brand prefixes, larger sizes and the shipmode that exists
-    ('AIR REG' is not one of the generated modes, as in TPC-H itself)."""
-    for a, b in [
-        ("p_brand = 'Brand#12'", "p_brand LIKE 'Brand#1%'"),
-        ("p_brand = 'Brand#23'", "p_brand LIKE 'Brand#2%'"),
-        ("p_brand = 'Brand#34'", "p_brand LIKE 'Brand#3%'"),
-        ("p_size BETWEEN 1 AND 5", "p_size BETWEEN 1 AND 25"),
-        ("p_size BETWEEN 1 AND 10", "p_size BETWEEN 1 AND 30"),
-        ("p_size BETWEEN 1 AND 15", "p_size BETWEEN 1 AND 35"),
-        ("'AIR', 'AIR REG'", "'AIR', 'REG AIR'"),
-    ]:
-        assert a in q, a
-        q = q.replace(a, b)
-    return q
-
-
 def timed(f, runs):
     times, out = [], None
     for _ in range(runs):
@@ -78,7 +62,6 @@ def main():
     statements = [s for s in sql.split(";\n") if s.strip()]
     lines = subprocess.run([args.tpch, "queries"], check=True, capture_output=True, text=True).stdout
     queries = [tuple(l.split("\t", 1)) for l in lines.splitlines() if l]
-    queries.append(("Q19 widened", widened_q19(dict(queries)["Q19"])))
 
     lite = sqlite3.connect(":memory:", isolation_level=None)
     lite.execute("PRAGMA case_sensitive_like = ON")
@@ -116,8 +99,9 @@ def main():
                 print(f"\nMISMATCH {name}\n  query : {q}\n  loopdb: {got[:5]}\n  sqlite: {want[:5]}")
                 failed = True
                 continue
+            # The ones with widened copies may match nothing.
             nulls = all(v is None for row in got for v in row)
-            if not got or (nulls and name != "Q19"):
+            if (not got or nulls) and name + " widened" not in dict(queries):
                 print(f"\n{name} has no rows (or only NULL): the check means nothing")
                 failed = True
             print(f"| {name} | {len(got)} | {pg_ms:.1f} | {lite_ms:.1f} |")

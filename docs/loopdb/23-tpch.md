@@ -82,6 +82,8 @@ Bộ sinh còn tìm ra một chỗ của spec. Công thức `ps_suppkey = (ps_pa
 
 ### 1.3. 10 câu chạy được, 12 câu chưa
 
+> Sau M8 ([loopdb 24](24-subqueries.md) §7): cả 22 câu chạy được và khớp SQLite.
+
 10 câu chạy được: Q1, Q3, Q4, Q5, Q6, Q10, Q12, Q14, Q19, Q21. Tham số là bộ "validation" của spec: Q1 `DELTA = 90`, Q3 `BUILDING` / `1995-03-15`, Q5 `ASIA` / 1994, Q19 `Brand#12/23/34`, Q21 `SAUDI ARABIA`, v.v.
 
 Ngoài việc đổi kiểu, câu truy vấn chỉ thay đổi ở một chỗ: thêm một khóa cuối vào `ORDER BY` khi có thể hòa. Ví dụ Q3 thêm `l_orderkey` sau `revenue DESC, o_orderdate`. Khi hòa, thứ tự (và do đó `LIMIT`) không xác định, nên hai hệ thống đúng cả hai vẫn có thể cho khác nhau.

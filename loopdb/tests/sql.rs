@@ -178,6 +178,108 @@ fn aggregates_group_by_having() {
 }
 
 #[test]
+fn count_distinct_and_substr() {
+    let dir = TempDir::new("sql-distinct");
+    let mut s = Session::new(open(&dir));
+    ledger(&mut s);
+    ok_all(
+        &mut s,
+        "INSERT INTO entries VALUES (3, 1, 100, 'buy'), (3, 2, 7, NULL)",
+    );
+    // NULLs are not counted; equal values once; per group too.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(DISTINCT amount), count(DISTINCT memo), count(memo) FROM entries"
+        ),
+        vec![vec!["6", "4", "5"]]
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT account_id, count(DISTINCT memo) FROM entries GROUP BY account_id ORDER BY 1"
+        ),
+        vec![vec!["1", "2"], vec!["2", "2"], vec!["3", "1"]]
+    );
+    assert_eq!(
+        one(
+            &mut s,
+            "SELECT count(DISTINCT amount) FROM entries WHERE amount > 1000"
+        ),
+        "0"
+    );
+    // The same rows with the vectorized executor off.
+    s.query("SET enable_vectorized = off").unwrap();
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT memo) FROM entries"), "4");
+    s.query("SET enable_vectorized = on").unwrap();
+    // A column named distinct is still a column.
+    ok_all(
+        &mut s,
+        "CREATE TABLE d (\"distinct\" BIGINT); INSERT INTO d VALUES (1), (1)",
+    );
+    assert_eq!(one(&mut s, "SELECT count(distinct) FROM d"), "2");
+    assert_eq!(
+        err(&mut s, "SELECT sum(DISTINCT amount) FROM entries"),
+        "0A000"
+    );
+    assert_eq!(
+        err(&mut s, "SELECT lower(DISTINCT memo) FROM entries"),
+        "42809"
+    );
+
+    // substr as in PostgreSQL: from 1; a start before 1 counts toward the
+    // length; past the end is empty; characters, not bytes.
+    for (sql, want) in [
+        ("substr('hello', 2, 3)", "ell"),
+        ("substr('hello', 2)", "ello"),
+        ("substr('hello', 0, 3)", "he"),
+        ("substr('hello', -5, 7)", "h"),
+        ("substr('hello', -5, 2)", ""),
+        ("substr('hello', 9)", ""),
+        ("substr('hello', 1, 0)", ""),
+        ("substring('1994-01-01', 1, 4)", "1994"),
+        ("substr('héllo', 2, 2)", "él"),
+        ("substr(NULL, 1, 2) IS NULL", "t"),
+        ("substr('abc', NULL) IS NULL", "t"),
+    ] {
+        assert_eq!(one(&mut s, &format!("SELECT {sql}")), want, "{sql}");
+    }
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT substr(memo, 1, 1), count(*) FROM entries WHERE memo IS NOT NULL
+             GROUP BY substr(memo, 1, 1) ORDER BY 1"
+        ),
+        vec![
+            vec!["b", "2"],
+            vec!["d", "1"],
+            vec!["f", "1"],
+            vec!["s", "1"]
+        ]
+    );
+    assert_eq!(err(&mut s, "SELECT substr('abc', 1, -1)"), "22011");
+    assert_eq!(err(&mut s, "SELECT substr('abc')"), "42883");
+    assert_eq!(err(&mut s, "SELECT substr('abc', 'x')"), "22P02");
+    // Parameters take the argument types: text, then integers.
+    let d = s
+        .describe(&Session::parse_one("SELECT substr($1, $2, $3)").unwrap())
+        .unwrap();
+    use loopdb::sql::DataType::{Int, Text};
+    assert_eq!(d.params, vec![Some(Text), Some(Int), Some(Int)]);
+    let r = s
+        .query_with(
+            "SELECT substr($1, $2, $3)",
+            &[Value::Text("abcdef".into()), Value::Int(3), Value::Int(2)],
+        )
+        .unwrap();
+    assert_eq!(r[0].rows, vec![vec![Value::Text("cd".into())]]);
+}
+
+fn ok_all(s: &mut Session, sql: &str) {
+    s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+#[test]
 fn joins() {
     let dir = TempDir::new("sql-join");
     let mut s = Session::new(open(&dir));

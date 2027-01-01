@@ -510,16 +510,28 @@ pub fn join_step(
                 &src.access,
                 &conds,
             );
+            // A semi- or anti-join stops at an outer row's first match
+            // (loopdb 21 §5): with `r` matches spread over the scan, about
+            // 1/r of it is read; without a match, all of it. PostgreSQL's
+            // `final_cost_nestloop` has the same split.
+            let per_outer = match src.kind {
+                JoinKind::Semi | JoinKind::Anti => {
+                    let matched = r.min(1.0);
+                    let run = one.total - one.startup;
+                    one.startup + run * (matched / r.max(1.0) + (1.0 - matched))
+                }
+                _ => one.total,
+            };
             let cost = Cost {
                 startup: oc.startup + one.startup,
-                total: oc.total + outer * one.total,
+                total: oc.total + outer * per_outer,
             };
             (r, one, None, cost, settings.enable_nestloop)
         }
         JoinMethod::Hash {
             outer: keys,
+            inner,
             build_filter,
-            ..
         } => {
             let once = scan_cost(
                 e,
@@ -537,7 +549,8 @@ pub fn join_step(
                 startup: built,
                 total: built,
             };
-            let probe = HASH_PROBE * keys.len() as f64 + r * per_match;
+            let c = candidates(e, stats, src, build_filter, keys, inner);
+            let probe = HASH_PROBE * keys.len() as f64 + c * per_match;
             let cost = Cost {
                 startup: oc.startup + built,
                 total: oc.total + built + outer * probe,
@@ -545,9 +558,9 @@ pub fn join_step(
             (n, once, Some((n, hash)), cost, settings.enable_hashjoin)
         }
         JoinMethod::Merge {
+            outer: key,
             inner,
             build_filter,
-            ..
         } => {
             let once = scan_cost(
                 e,
@@ -578,7 +591,13 @@ pub fn join_step(
             // row, then the matches.
             let cost = Cost {
                 startup: oc.startup + ready,
-                total: oc.total + ready + n * MERGE_STEP + outer * (MERGE_STEP + r * per_match),
+                total: oc.total
+                    + ready
+                    + n * MERGE_STEP
+                    + outer
+                        * (MERGE_STEP
+                            + candidates(e, stats, src, build_filter, &[*key], &[*inner])
+                                * per_match),
             };
             (n, once, sort, cost, settings.enable_mergejoin)
         }
@@ -594,6 +613,30 @@ pub fn join_step(
         rows,
         cost,
     }
+}
+
+/// Inner rows a hash or merge join checks per outer row: those with the
+/// outer row's key, whatever the other conditions say. Every one is
+/// copied into the combined row and checked, so a key with many rows
+/// each (`n_nationkey = s_nationkey`) is expensive even when another
+/// condition (`ps_suppkey = s_suppkey`) leaves one match.
+fn candidates(
+    e: &Estimator,
+    stats: &Stats,
+    src: &Source,
+    build_filter: &[BExpr],
+    outer: &[usize],
+    inner: &[usize],
+) -> f64 {
+    let mut conds = build_filter.to_vec();
+    for (&o, &i) in outer.iter().zip(inner) {
+        conds.push(BExpr::Bin(
+            BinOp::Eq,
+            Box::new(BExpr::Col(o)),
+            Box::new(BExpr::Col(src.offset + i)),
+        ));
+    }
+    scan_rows(e, stats, &src.table, src.offset, &Access::FullScan, &conds)
 }
 
 pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> SelectCosts {

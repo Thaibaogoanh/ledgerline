@@ -19,6 +19,8 @@ use super::ast::{BinOp, JoinKind};
 use super::catalog::{self, IndexDef, TableDef};
 use super::plan::*;
 use super::stats::Collector;
+pub use super::subquery::Env;
+use super::subquery::Runner;
 use super::value::{
     decode_columns, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
 };
@@ -31,7 +33,7 @@ pub type Sink<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 
 // ---------------------------------------------------------------- expressions
 
-pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+pub fn eval(e: &BExpr, row: &[Value], params: &Env) -> Result<Value> {
     Ok(match e {
         BExpr::Const(v) => v.clone(),
         BExpr::Col(i) => row[*i].clone(),
@@ -41,6 +43,23 @@ pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
                 format!("no value supplied for parameter ${}", i + 1),
             )
         })?,
+        BExpr::Outer(k, _) => params
+            .outer
+            .get(*k)
+            .cloned()
+            .ok_or_else(|| Error::sql("XX000", "outer reference out of range"))?,
+        BExpr::Sub(s) => {
+            let args = s
+                .args
+                .iter()
+                .map(|a| eval(a, row, params))
+                .collect::<Result<Vec<_>>>()?;
+            let test = match &s.test {
+                Some(t) => Some(eval(t, row, params)?),
+                None => None,
+            };
+            params.run.subquery(s.id, args, test, params)?
+        }
         BExpr::Neg(x) => match eval(x, row, params)? {
             Value::Null => Value::Null,
             v => Value::Int(as_int(v)?.checked_neg().ok_or_else(overflow)?),
@@ -124,6 +143,7 @@ pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
                     .into_iter()
                     .find(|v| !v.is_null())
                     .unwrap_or(Value::Null),
+                Scalar::Substr => substr(vals)?,
                 _ => match vals.pop().unwrap() {
                     Value::Null => Value::Null,
                     v => match f {
@@ -131,12 +151,40 @@ pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
                         Scalar::Upper => Value::Text(as_text(v).to_uppercase()),
                         Scalar::Length => Value::Int(as_text(v).chars().count() as i64),
                         Scalar::Abs => Value::Int(as_int(v)?.checked_abs().ok_or_else(overflow)?),
-                        Scalar::Coalesce => unreachable!(),
+                        Scalar::Coalesce | Scalar::Substr => unreachable!(),
                     },
                 },
             }
         }
     })
+}
+
+/// `substr(s, from[, count])` as in PostgreSQL: the characters at
+/// positions `from .. from + count` (counted from 1) that exist, so a
+/// start before 1 takes fewer; a negative count is an error.
+fn substr(vals: Vec<Value>) -> Result<Value> {
+    if vals.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let mut it = vals.into_iter();
+    let s = as_text(it.next().unwrap());
+    let from = as_int(it.next().unwrap())?;
+    let end = match it.next() {
+        None => i64::MAX,
+        Some(n) => {
+            let n = as_int(n)?;
+            if n < 0 {
+                return Err(Error::sql("22011", "negative substring length not allowed"));
+            }
+            from.saturating_add(n)
+        }
+    };
+    // Positions from..end, as 0-based character offsets.
+    let skip = from.max(1) - 1;
+    let take = (end.max(1) - 1).saturating_sub(skip);
+    Ok(Value::Text(
+        s.chars().skip(skip as usize).take(take as usize).collect(),
+    ))
 }
 
 pub(super) fn overflow() -> Error {
@@ -172,7 +220,7 @@ pub fn truth(v: Value) -> Result<Option<bool>> {
     }
 }
 
-pub(super) fn all_true(conds: &[BExpr], row: &[Value], params: &[Value]) -> Result<bool> {
+pub(super) fn all_true(conds: &[BExpr], row: &[Value], params: &Env) -> Result<bool> {
     for c in conds {
         if truth(eval(c, row, params)?)? != Some(true) {
             return Ok(false);
@@ -311,7 +359,7 @@ pub(super) fn bounds(
     table: &TableDef,
     access: &Access,
     row: &[Value],
-    params: &[Value],
+    params: &Env,
 ) -> Result<Bounds> {
     let Access::Key {
         index,
@@ -387,6 +435,49 @@ fn iterate<T: PageRead>(
     iterate_cols(tx, table, access, b, None, f)
 }
 
+/// `iterate_raw` over a source: its table's B-tree, or the rows of a
+/// subquery in FROM (run once per argument values, `Runtime::rows`).
+pub(super) fn scan_raw<T: PageRead>(
+    tx: &T,
+    src: &Source,
+    b: &Bounds,
+    params: &Env,
+    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    let Some(d) = &src.derived else {
+        return iterate_raw(tx, &src.table, &src.access, b, f);
+    };
+    // A FROM subquery has no index, so no bounds: it is read whole.
+    let args = d
+        .args
+        .iter()
+        .map(|a| eval(a, &[], params))
+        .collect::<Result<Vec<_>>>()?;
+    let rows = params.run.rows(d.id, args, params)?;
+    for r in rows.iter() {
+        if !f(&[], r)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `scan_raw`, decoding only the columns `needed` marks (the source's
+/// own slice of `SelectPlan::decode`; `None`: all).
+fn scan_cols<T: PageRead>(
+    tx: &T,
+    src: &Source,
+    b: &Bounds,
+    needed: Option<&[bool]>,
+    params: &Env,
+    f: &mut dyn FnMut(Vec<Value>) -> Result<bool>,
+) -> Result<()> {
+    let types = src.table.types();
+    scan_raw(tx, src, b, params, &mut |_, bytes| {
+        f(decode_columns(bytes, &types, needed)?)
+    })
+}
+
 /// `iterate`, decoding only the columns `needed` marks (the table's own
 /// slice of `SelectPlan::decode`; `None`: all).
 fn iterate_cols<T: PageRead>(
@@ -450,7 +541,7 @@ pub(super) fn iterate_raw<T: PageRead>(
 
 // --------------------------------------------------------------------- SELECT
 
-fn count_arg(e: &Option<BExpr>, params: &[Value], what: &str) -> Result<Option<u64>> {
+fn count_arg(e: &Option<BExpr>, params: &Env, what: &str) -> Result<Option<u64>> {
     let Some(e) = e else { return Ok(None) };
     match eval(e, &[], params)?.coerce(DataType::Int)? {
         Value::Null => Ok(None),
@@ -520,7 +611,7 @@ fn read_once<T: PageRead>(
     p: &SelectPlan,
     src: &Source,
     build_filter: &[BExpr],
-    params: &[Value],
+    params: &Env,
 ) -> Result<Vec<Vec<Value>>> {
     let b = bounds(&src.table, &src.access, &[], params)?;
     let mut out = Vec::new();
@@ -537,7 +628,7 @@ fn read_once<T: PageRead>(
         return Ok(out);
     }
     let mut tmp = vec![Value::Null; own.end];
-    iterate(tx, &src.table, &src.access, &b, &mut |_, r| {
+    scan_cols(tx, src, &b, None, params, &mut |r| {
         if build_filter.is_empty() {
             out.push(r);
             return Ok(true);
@@ -582,7 +673,7 @@ impl Consumer for Keep<'_> {
 struct JoinRest<'a, T: PageRead> {
     tx: &'a T,
     p: &'a SelectPlan,
-    params: &'a [Value],
+    params: &'a Env<'a>,
     states: &'a mut [LevelState],
     f: &'a mut dyn FnMut(&[Value]) -> Result<bool>,
     row: Vec<Value>,
@@ -629,7 +720,7 @@ fn candidates<'s, T: PageRead>(
     src: &Source,
     state: &'s mut LevelState,
     row: &[Value],
-    params: &[Value],
+    params: &Env,
 ) -> Result<&'s [Vec<Value>]> {
     match &src.method {
         JoinMethod::NestedLoop => unreachable!("nested loops read per row"),
@@ -731,7 +822,7 @@ fn join_level<T: PageRead>(
     p: &SelectPlan,
     level: usize,
     row: &mut [Value],
-    params: &[Value],
+    params: &Env,
     states: &mut [LevelState],
     f: &mut dyn FnMut(&[Value]) -> Result<bool>,
 ) -> Result<bool> {
@@ -783,7 +874,7 @@ fn join_level<T: PageRead>(
         JoinMethod::NestedLoop => {
             let b = bounds(&src.table, &src.access, row, params)?;
             let needed = own_columns(p, src);
-            iterate_cols(tx, &src.table, &src.access, &b, needed, &mut |_, r| {
+            scan_cols(tx, src, &b, needed, params, &mut |r| {
                 keep_going = one(&mut r.into_iter(), row, rest, &mut matched)?;
                 Ok(keep_going)
             })?;
@@ -827,7 +918,7 @@ fn join_level<T: PageRead>(
 fn for_each_input<T: PageRead>(
     tx: &T,
     p: &SelectPlan,
-    params: &[Value],
+    params: &Env,
     f: &mut dyn FnMut(&[Value]) -> Result<bool>,
 ) -> Result<()> {
     if let Some(c) = &p.const_filter {
@@ -848,6 +939,8 @@ fn for_each_input<T: PageRead>(
 
 pub(super) enum AggState {
     Count(i64),
+    /// `count(DISTINCT x)`: the values seen, as keys.
+    Distinct(std::collections::HashSet<Vec<u8>>),
     Sum(Option<i64>),
     Min(Option<Value>),
     Max(Option<Value>),
@@ -857,13 +950,14 @@ impl AggState {
     pub(super) fn new(f: AggFunc) -> AggState {
         match f {
             AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
+            AggFunc::CountDistinct => AggState::Distinct(Default::default()),
             AggFunc::Sum => AggState::Sum(None),
             AggFunc::Min => AggState::Min(None),
             AggFunc::Max => AggState::Max(None),
         }
     }
 
-    pub(super) fn update(&mut self, agg: &Agg, row: &[Value], params: &[Value]) -> Result<()> {
+    pub(super) fn update(&mut self, agg: &Agg, row: &[Value], params: &Env) -> Result<()> {
         let v = match &agg.arg {
             Some(e) => eval(e, row, params)?,
             None => Value::Bool(true), // count(*)
@@ -878,6 +972,9 @@ impl AggState {
         }
         match self {
             AggState::Count(n) => *n += 1,
+            AggState::Distinct(seen) => {
+                seen.insert(super::value::encode_key([&v]));
+            }
             AggState::Sum(s) => {
                 let x = as_int(v)?;
                 *s = Some(s.unwrap_or(0).checked_add(x).ok_or_else(overflow)?);
@@ -899,6 +996,7 @@ impl AggState {
     pub(super) fn finish(self) -> Value {
         match self {
             AggState::Count(n) => Value::Int(n),
+            AggState::Distinct(seen) => Value::Int(seen.len() as i64),
             AggState::Sum(s) => s.map_or(Value::Null, Value::Int),
             AggState::Min(m) | AggState::Max(m) => m.unwrap_or(Value::Null),
         }
@@ -910,6 +1008,23 @@ pub fn execute_select<T: PageRead>(
     tx: &T,
     p: &SelectPlan,
     params: &[Value],
+    sink: Sink,
+) -> Result<u64> {
+    let run = Runner::new(tx, p);
+    let env = Env {
+        params,
+        outer: &[],
+        run: &run,
+    };
+    execute_select_env(tx, p, &env, sink)
+}
+
+/// `execute_select` in a given environment: a subquery's, with its
+/// outer values and the runtime of its own subqueries.
+pub(super) fn execute_select_env<T: PageRead>(
+    tx: &T,
+    p: &SelectPlan,
+    params: &Env,
     sink: Sink,
 ) -> Result<u64> {
     let limit = count_arg(&p.limit, params, "LIMIT")?;
@@ -1102,7 +1217,7 @@ fn primary_key(t: &mut TableDef, row: &[Value]) -> Vec<u8> {
     }
 }
 
-fn returning(exprs: &[BExpr], row: &[Value], params: &[Value], sink: &mut Sink) -> Result<()> {
+fn returning(exprs: &[BExpr], row: &[Value], params: &Env, sink: &mut Sink) -> Result<()> {
     if !exprs.is_empty() {
         let out = exprs
             .iter()
@@ -1119,6 +1234,7 @@ pub fn execute_insert<T: PageWrite>(
     params: &[Value],
     mut sink: Sink,
 ) -> Result<u64> {
+    let params = &Env::plain(params);
     let mut t = p.table.clone();
     let data = BTree::open(t.root);
     let mut count = 0;
@@ -1172,7 +1288,7 @@ fn collect_targets<T: PageRead>(
     t: &TableDef,
     access: &Access,
     filter: &Option<BExpr>,
-    params: &[Value],
+    params: &Env,
 ) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
     let b = bounds(t, access, &[], params)?;
     let mut out = Vec::new();
@@ -1195,6 +1311,7 @@ pub fn execute_update<T: PageWrite>(
     params: &[Value],
     mut sink: Sink,
 ) -> Result<u64> {
+    let params = &Env::plain(params);
     let t = &p.table;
     let data = BTree::open(t.root);
     let targets = collect_targets(tx, t, &p.access, &p.filter, params)?;
@@ -1246,6 +1363,7 @@ pub fn execute_delete<T: PageWrite>(
     params: &[Value],
     mut sink: Sink,
 ) -> Result<u64> {
+    let params = &Env::plain(params);
     let t = &p.table;
     let data = BTree::open(t.root);
     let targets = collect_targets(tx, t, &p.access, &p.filter, params)?;
@@ -1303,7 +1421,7 @@ pub fn create_index<T: PageWrite>(
     };
     // Backfill from existing rows (collected first: we cannot write to the
     // transaction while iterating over it).
-    let rows = collect_targets(tx, &t, &Access::FullScan, &None, &[])?;
+    let rows = collect_targets(tx, &t, &Access::FullScan, &None, &Env::plain(&[]))?;
     let tree = BTree::open(ix.root);
     for (pk, row) in rows {
         if unique_conflict(tx, &ix, &row)? {
@@ -1328,7 +1446,7 @@ pub fn create_index<T: PageWrite>(
 /// same statistics on every run.
 pub fn analyze<T: PageWrite>(tx: &mut T, t: &TableDef) -> Result<()> {
     let mut c = Collector::new(t.columns.len(), t.root as u64);
-    let b = bounds(t, &Access::FullScan, &[], &[])?;
+    let b = bounds(t, &Access::FullScan, &[], &Env::plain(&[]))?;
     iterate(tx, t, &Access::FullScan, &b, &mut |_, row| {
         c.add(row);
         Ok(true)

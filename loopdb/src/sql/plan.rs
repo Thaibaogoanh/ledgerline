@@ -14,6 +14,7 @@
 //! See docs/loopdb/07-sql-layer.md §4–5.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use super::ast::*;
 use super::catalog::{self, TableDef};
@@ -44,6 +45,58 @@ pub enum BExpr {
     /// TRUE, else the last expression. A simple `CASE x WHEN v` is bound
     /// as `CASE WHEN x = v`.
     Case(Vec<(BExpr, BExpr)>, Box<BExpr>),
+    /// In a correlated subquery: the k-th value it reads from the
+    /// enclosing query (`SubExpr::args`), of that column's type. Constant
+    /// for one run of the subquery, like a parameter.
+    Outer(usize, DataType),
+    /// A subquery the planner did not turn into a join, run by the
+    /// executor (docs/loopdb/24-subqueries.md).
+    Sub(Box<SubExpr>),
+}
+
+/// A use of `SelectPlan::subplans[id]` in an expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubExpr {
+    pub id: usize,
+    /// The enclosing query's values the subquery reads, in this query's
+    /// row: `BExpr::Outer(k)` in the subquery is `args[k]` here.
+    pub args: Vec<BExpr>,
+    /// `x` of `x IN (SELECT ...)`.
+    pub test: Option<BExpr>,
+    /// Bool for EXISTS and IN, the output column's for a scalar subquery.
+    pub ty: Option<DataType>,
+}
+
+/// What a subplan's rows are used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubKind {
+    /// `(SELECT ...)`: no row is NULL, two rows are an error.
+    Scalar,
+    /// `EXISTS (SELECT ...)`.
+    Exists,
+    /// `x IN (SELECT ...)`: the rows, as a hash set.
+    In,
+    /// A subquery in FROM (or a `WITH` name): its rows, as a table.
+    Rows,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubPlan {
+    pub plan: SelectPlan,
+    pub kind: SubKind,
+    /// Its alias, for EXPLAIN: the FROM name, or empty.
+    pub name: String,
+}
+
+/// A source that is a subquery in FROM: `SelectPlan::subplans[id]`, run
+/// with `args` (values of the enclosing query, if this query is itself a
+/// correlated subquery).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Derived {
+    pub id: usize,
+    pub args: Vec<BExpr>,
+    /// Estimated rows, the statistics of its made-up table.
+    pub rows: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +106,9 @@ pub enum Scalar {
     Upper,
     Length,
     Abs,
+    /// `substr(s, from[, count])`, PostgreSQL's: characters counted from
+    /// 1, a start before 1 still counts toward `count`.
+    Substr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +118,8 @@ pub enum AggFunc {
     Sum,
     Min,
     Max,
+    /// `count(DISTINCT x)`.
+    CountDistinct,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,8 +152,11 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
+    /// For a subquery in FROM, a table made up of its output columns: no
+    /// primary key, no index, no root.
     pub table: TableDef,
     pub alias: String,
+    pub derived: Option<Derived>,
     /// Position of this table's first column in the combined row.
     pub offset: usize,
     pub kind: JoinKind,
@@ -176,6 +237,8 @@ pub struct SelectPlan {
     /// (docs/loopdb/23-tpch.md). `None` with `SET enable_vectorized =
     /// off`: every column, row by row.
     pub decode: Option<Vec<bool>>,
+    /// Subqueries the expressions and sources refer to by position.
+    pub subplans: Vec<SubPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,13 +320,82 @@ struct ScopeCol {
 }
 
 /// Binds AST expressions against a row layout.
-struct Binder {
+struct Binder<'p> {
     cols: Vec<ScopeCol>,
     /// The scopes names resolve in, innermost last.
     visible: Vec<usize>,
     params: Vec<Option<DataType>>,
     /// Set while binding the post-aggregation part of a grouped query.
     agg: Option<AggScope>,
+    /// The enclosing queries' names, nearest first: a name not found here
+    /// is looked up there, making this query a correlated subquery.
+    outer: Vec<Level>,
+    /// The enclosing queries' columns this query reads, as (depth,
+    /// position, type); `BExpr::Outer(k)` is `captures[k]`.
+    captures: Vec<(usize, usize, DataType)>,
+    subplans: Vec<SubPlan>,
+    /// Plans subqueries; `None` in INSERT, UPDATE and DELETE.
+    planner: Option<&'p dyn SubPlanner>,
+}
+
+/// The names one enclosing query level resolves (its row layout and the
+/// scopes visible where the subquery appears).
+#[derive(Clone)]
+struct Level {
+    cols: Vec<ScopeCol>,
+    visible: Vec<usize>,
+}
+
+/// A planned subquery, before it becomes a `SubPlan` of its parent.
+struct SubOut {
+    plan: SelectPlan,
+    params: Vec<Option<DataType>>,
+    /// (depth, position, type) relative to the subquery's `outer` levels.
+    captures: Vec<(usize, usize, DataType)>,
+}
+
+/// Plans a subquery in the scope it appears in.
+trait SubPlanner {
+    /// `q` with `outer` as its enclosing levels; `params` are the
+    /// statement's parameter types so far, returned with the subquery's.
+    fn plan_sub(
+        &self,
+        q: &Select,
+        outer: Vec<Level>,
+        params: Vec<Option<DataType>>,
+    ) -> Result<SubOut>;
+    /// The `WITH` query a FROM name refers to, if any.
+    fn cte(&self, name: &str) -> Option<Rc<CteDef>>;
+    /// Planning statistics: the estimated output rows of a plan.
+    fn rows(&self, p: &SelectPlan) -> Result<f64>;
+}
+
+/// A `WITH` query and the names visible where it was defined.
+struct CteDef {
+    name: String,
+    columns: Vec<String>,
+    query: Select,
+    scope: Vec<Rc<CteDef>>,
+    /// How many enclosing levels the query with the `WITH` had: the
+    /// body resolves names in those, wherever it is referenced from.
+    outer_len: usize,
+}
+
+/// Limits on planning one statement. Nesting in the text is bounded by
+/// the parser (`MAX_EXPR_DEPTH`), but a `WITH` name is planned where it is
+/// used: a chain of names nests deeper than the text, and names used twice
+/// each multiply the work.
+const MAX_QUERY_DEPTH: usize = 128;
+const MAX_QUERY_LEVELS: usize = 1000;
+
+/// Per statement: how many query levels have been planned.
+struct PlanCount(std::cell::Cell<usize>);
+
+fn too_complex() -> Error {
+    Error::sql(
+        "54001",
+        "statement too complex: too many or too deeply nested subqueries",
+    )
 }
 
 struct AggScope {
@@ -285,9 +417,9 @@ fn agg_func(name: &str, star: bool) -> Option<AggFunc> {
 
 fn contains_aggregate(e: &Expr) -> bool {
     match e {
-        Expr::Func { name, star, args } => {
-            agg_func(name, *star).is_some() || args.iter().any(contains_aggregate)
-        }
+        Expr::Func {
+            name, star, args, ..
+        } => agg_func(name, *star).is_some() || args.iter().any(contains_aggregate),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
             contains_aggregate(expr)
         }
@@ -320,60 +452,208 @@ fn contains_aggregate(e: &Expr) -> bool {
     }
 }
 
-impl Binder {
-    fn new(cols: Vec<ScopeCol>) -> Binder {
+impl<'p> Binder<'p> {
+    fn new(cols: Vec<ScopeCol>) -> Binder<'p> {
         Binder {
             cols,
             visible: vec![0],
             params: Vec::new(),
             agg: None,
+            outer: Vec::new(),
+            captures: Vec::new(),
+            subplans: Vec::new(),
+            planner: None,
         }
     }
 
     fn resolve(&self, table: Option<&str>, name: &str) -> Result<usize> {
-        // Innermost scope first: a subquery's own table shadows an outer
-        // table of the same name, as in SQL.
-        for &scope in self.visible.iter().rev() {
-            let here = |c: &ScopeCol| c.scope == scope;
-            if let Some(t) = table {
-                if !self.cols.iter().any(|c| here(c) && c.table == t) {
-                    continue;
-                }
-            }
-            let mut found = None;
-            for (i, c) in self.cols.iter().enumerate() {
-                if here(c) && c.name == name && table.is_none_or(|t| c.table == t) {
-                    if found.is_some() {
-                        return Err(Error::sql(
-                            "42702",
-                            format!("column reference \"{name}\" is ambiguous"),
-                        ));
-                    }
-                    found = Some(i);
-                }
-            }
-            if let Some(i) = found {
-                return Ok(i);
-            }
-            if table.is_some() {
-                break; // the table is here, the column is not
-            }
-        }
-        if let Some(t) = table {
-            let visible = |c: &ScopeCol| self.visible.contains(&c.scope);
-            if !self.cols.iter().any(|c| visible(c) && c.table == t) {
-                return Err(Error::sql(
-                    "42P01",
-                    format!("missing FROM-clause entry for table \"{t}\""),
-                ));
-            }
-        }
-        Err(Error::sql(
-            "42703",
-            format!("column \"{name}\" does not exist"),
-        ))
+        resolve_in(&self.cols, &self.visible, table, name)
     }
 
+    /// `BExpr::Outer` for column `col` of the enclosing level `depth`
+    /// (1 = the nearest), reusing an earlier capture of it.
+    fn capture(&mut self, depth: usize, col: usize, ty: DataType) -> BExpr {
+        let k = match self
+            .captures
+            .iter()
+            .position(|c| c.0 == depth && c.1 == col)
+        {
+            Some(k) => k,
+            None => {
+                self.captures.push((depth, col, ty));
+                self.captures.len() - 1
+            }
+        };
+        BExpr::Outer(k, ty)
+    }
+
+    /// A name this query does not have, in the enclosing queries: the
+    /// nearest level that has it wins, as in SQL.
+    fn resolve_outer(&mut self, table: Option<&str>, name: &str) -> Result<Option<BExpr>> {
+        for d in 0..self.outer.len() {
+            let level = &self.outer[d];
+            match resolve_in(&level.cols, &level.visible, table, name) {
+                Ok(i) => {
+                    let ty = level.cols[i].ty;
+                    return Ok(Some(self.capture(d + 1, i, ty)));
+                }
+                Err(e) if is_not_found(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Column `i` of this query's row as an expression: in the
+    /// post-aggregation part of a grouped query, the group column it is.
+    fn col_expr(&self, i: usize) -> Result<BExpr> {
+        match &self.agg {
+            None => Ok(BExpr::Col(i)),
+            Some(scope) => match scope.group_bound.iter().position(|g| *g == BExpr::Col(i)) {
+                Some(g) => Ok(BExpr::Col(g)),
+                None => Err(Error::sql(
+                    "42803",
+                    format!(
+                        "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                        self.cols[i].name
+                    ),
+                )),
+            },
+        }
+    }
+
+    /// Plan `q` as a subquery of this query, used as `kind`.
+    fn subquery(&mut self, q: &Select, kind: SubKind, test: Option<BExpr>) -> Result<BExpr> {
+        let Some(planner) = self.planner else {
+            return Err(not_supported_subquery());
+        };
+        let mut outer = vec![Level {
+            cols: self.cols.clone(),
+            visible: self.visible.clone(),
+        }];
+        outer.extend(self.outer.iter().cloned());
+        let params = std::mem::take(&mut self.params);
+        let mut out = planner.plan_sub(q, outer, params)?;
+        self.params = out.params;
+        let p = &mut out.plan;
+        if kind != SubKind::Exists && p.columns.len() != 1 {
+            return Err(Error::sql("42601", "subquery must return only one column"));
+        }
+        let col_ty = p.columns[0].ty;
+        let ty = match kind {
+            SubKind::Scalar => col_ty,
+            _ => Some(DataType::Bool),
+        };
+        if let Some(x) = &test {
+            let x_ty = self.bound_type(x);
+            if let (Some(a), Some(c)) = (x_ty, col_ty) {
+                if a != c {
+                    return Err(Error::sql(
+                        "42804",
+                        format!("operator does not exist: {a:?} = {c:?} (IN subquery)"),
+                    ));
+                }
+            }
+            self.note_param(x, col_ty);
+        }
+        // A scalar subquery needs its first two rows (the second is an
+        // error), EXISTS its first.
+        let enough = match kind {
+            SubKind::Scalar => Some(2),
+            SubKind::Exists => Some(1),
+            _ => None,
+        };
+        // An aggregate without GROUP BY has one row already.
+        let one_row = p.agg.as_ref().is_some_and(|a| a.group_by.is_empty());
+        if let (Some(n), false) = (enough, one_row) {
+            match &p.limit {
+                None => p.limit = Some(BExpr::Const(Value::Int(n))),
+                Some(BExpr::Const(Value::Int(l))) if *l > n => {
+                    p.limit = Some(BExpr::Const(Value::Int(n)))
+                }
+                _ => {}
+            }
+        }
+        let args = self.args(&out.captures)?;
+        let id = self.subplans.len();
+        self.subplans.push(SubPlan {
+            plan: out.plan,
+            kind,
+            name: String::new(),
+        });
+        Ok(BExpr::Sub(Box::new(SubExpr { id, args, test, ty })))
+    }
+
+    /// The expressions, in this query, of what a subquery captured: this
+    /// query's own columns at depth 1, captures of its own beyond.
+    fn args(&mut self, captures: &[(usize, usize, DataType)]) -> Result<Vec<BExpr>> {
+        captures
+            .iter()
+            .map(|&(d, i, ty)| {
+                if d == 1 {
+                    self.col_expr(i)
+                } else {
+                    Ok(self.capture(d - 1, i, ty))
+                }
+            })
+            .collect()
+    }
+}
+
+fn is_not_found(e: &Error) -> bool {
+    matches!(e.sqlstate(), "42703" | "42P01")
+}
+
+fn resolve_in(
+    cols: &[ScopeCol],
+    visible: &[usize],
+    table: Option<&str>,
+    name: &str,
+) -> Result<usize> {
+    // Innermost scope first: a subquery's own table shadows an outer
+    // table of the same name, as in SQL.
+    for &scope in visible.iter().rev() {
+        let here = |c: &ScopeCol| c.scope == scope;
+        if let Some(t) = table {
+            if !cols.iter().any(|c| here(c) && c.table == t) {
+                continue;
+            }
+        }
+        let mut found = None;
+        for (i, c) in cols.iter().enumerate() {
+            if here(c) && c.name == name && table.is_none_or(|t| c.table == t) {
+                if found.is_some() {
+                    return Err(Error::sql(
+                        "42702",
+                        format!("column reference \"{name}\" is ambiguous"),
+                    ));
+                }
+                found = Some(i);
+            }
+        }
+        if let Some(i) = found {
+            return Ok(i);
+        }
+        if table.is_some() {
+            break; // the table is here, the column is not
+        }
+    }
+    if let Some(t) = table {
+        let shown = |c: &ScopeCol| visible.contains(&c.scope);
+        if !cols.iter().any(|c| shown(c) && c.table == t) {
+            return Err(Error::sql(
+                "42P01",
+                format!("missing FROM-clause entry for table \"{t}\""),
+            ));
+        }
+    }
+    Err(Error::sql(
+        "42703",
+        format!("column \"{name}\" does not exist"),
+    ))
+}
+
+impl Binder<'_> {
     fn note_param(&mut self, e: &BExpr, ty: Option<DataType>) {
         if let (BExpr::Param(i), Some(ty)) = (e, ty) {
             if self.params[*i].is_none() {
@@ -417,11 +697,23 @@ impl Binder {
             }
         }
         Ok(match e {
-            // Flattened into semi- and anti-joins before binding when they
-            // are conditions of WHERE (`subquery_joins`); anywhere else
-            // they are not supported.
-            Expr::InSubquery { .. } | Expr::Exists(_) | Expr::ScalarSubquery(_) => {
-                return Err(not_supported_subquery());
+            // AND-ed conditions of WHERE that can be joins are flattened
+            // into semi- and anti-joins before binding (docs/loopdb/21);
+            // every other subquery is run by the executor (docs/loopdb/24).
+            Expr::ScalarSubquery(q) => self.subquery(q, SubKind::Scalar, None)?,
+            Expr::Exists(q) => self.subquery(q, SubKind::Exists, None)?,
+            Expr::InSubquery {
+                expr,
+                query,
+                negated,
+            } => {
+                let x = self.bind(expr)?;
+                let sub = self.subquery(query, SubKind::In, Some(x))?;
+                if *negated {
+                    BExpr::Not(Box::new(sub))
+                } else {
+                    sub
+                }
             }
             Expr::Literal(v) => BExpr::Const(v.clone()),
             Expr::Param(n) => {
@@ -430,23 +722,15 @@ impl Binder {
                 }
                 BExpr::Param(n - 1)
             }
-            Expr::Column { table, name } => {
-                let i = self.resolve(table.as_deref(), name)?;
-                match &self.agg {
-                    None => BExpr::Col(i),
-                    Some(scope) => match scope.group_bound.iter().position(|g| *g == BExpr::Col(i)) {
-                        Some(g) => BExpr::Col(g),
-                        None => {
-                            return Err(Error::sql(
-                                "42803",
-                                format!(
-                                    "column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"
-                                ),
-                            ))
-                        }
-                    },
-                }
-            }
+            Expr::Column { table, name } => match self.resolve(table.as_deref(), name) {
+                Ok(i) => self.col_expr(i)?,
+                // Not here: an enclosing query's column (correlation).
+                Err(e) if is_not_found(&e) => match self.resolve_outer(table.as_deref(), name)? {
+                    Some(x) => x,
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
+            },
             Expr::Unary { op, expr } => {
                 let inner = self.bind(expr)?;
                 match op {
@@ -548,9 +832,30 @@ impl Binder {
                 whens,
                 otherwise,
             } => self.bind_case(operand.as_deref(), whens, otherwise.as_deref())?,
-            Expr::Func { name, args, star } => {
+            Expr::Func {
+                name,
+                args,
+                star,
+                distinct,
+            } => {
                 if let Some(func) = agg_func(name, *star) {
+                    let func = match (func, distinct) {
+                        (_, false) => func,
+                        (AggFunc::Count, true) => AggFunc::CountDistinct,
+                        (_, true) => {
+                            return Err(Error::sql(
+                                "0A000",
+                                format!("{name}(DISTINCT) is not supported, only count(DISTINCT)"),
+                            ))
+                        }
+                    };
                     return self.bind_aggregate(func, args);
+                }
+                if *distinct {
+                    return Err(Error::sql(
+                        "42809",
+                        format!("DISTINCT specified, but {name} is not an aggregate function"),
+                    ));
                 }
                 let f = match name.as_str() {
                     "coalesce" => Scalar::Coalesce,
@@ -558,6 +863,7 @@ impl Binder {
                     "upper" => Scalar::Upper,
                     "length" | "char_length" => Scalar::Length,
                     "abs" => Scalar::Abs,
+                    "substr" | "substring" => Scalar::Substr,
                     _ => {
                         return Err(Error::sql(
                             "42883",
@@ -567,6 +873,7 @@ impl Binder {
                 };
                 let want = match f {
                     Scalar::Coalesce => 1..=usize::MAX,
+                    Scalar::Substr => 2..=3,
                     _ => 1..=1,
                 };
                 if !want.contains(&args.len()) {
@@ -580,12 +887,20 @@ impl Binder {
                     bound.push(self.bind(a)?);
                 }
                 let arg_ty = match f {
-                    Scalar::Lower | Scalar::Upper | Scalar::Length => Some(DataType::Text),
+                    Scalar::Lower | Scalar::Upper | Scalar::Length | Scalar::Substr => {
+                        Some(DataType::Text)
+                    }
                     Scalar::Abs => Some(DataType::Int),
                     Scalar::Coalesce => bound.iter().find_map(|b| self.bound_type(b)),
                 };
-                for b in &bound {
-                    self.note_param(b, arg_ty);
+                for (k, b) in bound.iter().enumerate() {
+                    // substr's start and count are integers.
+                    let ty = if f == Scalar::Substr && k > 0 {
+                        Some(DataType::Int)
+                    } else {
+                        arg_ty
+                    };
+                    self.note_param(b, ty);
                 }
                 BExpr::Func(f, bound)
             }
@@ -706,7 +1021,9 @@ fn agg_type(
     params: &[Option<DataType>],
 ) -> Option<DataType> {
     match a.func {
-        AggFunc::CountStar | AggFunc::Count | AggFunc::Sum => Some(DataType::Int),
+        AggFunc::CountStar | AggFunc::Count | AggFunc::CountDistinct | AggFunc::Sum => {
+            Some(DataType::Int)
+        }
         AggFunc::Min | AggFunc::Max => a.arg.as_ref().and_then(|e| expr_type(e, col, params)),
     }
 }
@@ -730,11 +1047,13 @@ pub fn expr_type(
             _ => DataType::Bool,
         }),
         BExpr::Func(f, args) => match f {
-            Scalar::Lower | Scalar::Upper => Some(DataType::Text),
+            Scalar::Lower | Scalar::Upper | Scalar::Substr => Some(DataType::Text),
             Scalar::Length | Scalar::Abs => Some(DataType::Int),
             Scalar::Coalesce => args.iter().find_map(|a| expr_type(a, col, params)),
         },
         BExpr::Cast(_, ty) => Some(*ty),
+        BExpr::Outer(_, ty) => Some(*ty),
+        BExpr::Sub(s) => s.ty,
         BExpr::Case(branches, otherwise) => branches
             .iter()
             .map(|(_, t)| t)
@@ -839,7 +1158,9 @@ fn max_col(e: &BExpr) -> Option<usize> {
 pub(super) fn visit_cols(e: &BExpr, f: &mut dyn FnMut(usize)) {
     match e {
         BExpr::Col(i) => f(*i),
-        BExpr::Const(_) | BExpr::Param(_) => {}
+        BExpr::Const(_) | BExpr::Param(_) | BExpr::Outer(..) => {}
+        // A subquery reads this row through its arguments.
+        BExpr::Sub(s) => s.args.iter().chain(&s.test).for_each(|a| visit_cols(a, f)),
         BExpr::Neg(x) | BExpr::Not(x) | BExpr::IsNull(x, _) | BExpr::Cast(x, _) => visit_cols(x, f),
         BExpr::Bin(_, l, r) | BExpr::Like(l, r, _) => {
             visit_cols(l, f);
@@ -1395,14 +1716,13 @@ pub fn plan_with(tx: &impl PageRead, stmt: &Statement, env: &PlanEnv) -> Result<
         Statement::Explain(inner) => {
             let p = plan_with(tx, inner, env)?;
             // Statistics of every table the plan reads, for the estimates.
-            let tables: Vec<&TableDef> = match &p.kind {
-                PlanKind::Select(s) => s.sources.iter().map(|s| &s.table).collect(),
-                PlanKind::Update(u) => vec![&u.table],
-                PlanKind::Delete(d) => vec![&d.table],
-                _ => Vec::new(),
-            };
             let mut stats = cost::Stats::new();
-            load_stats(tx, env, tables, &mut stats)?;
+            match &p.kind {
+                PlanKind::Select(s) => plan_stats(tx, env, s, &mut stats)?,
+                PlanKind::Update(u) => load_stats(tx, env, [&u.table], &mut stats)?,
+                PlanKind::Delete(d) => load_stats(tx, env, [&d.table], &mut stats)?,
+                _ => {}
+            }
             Ok(Plan {
                 kind: PlanKind::Explain(super::explain::render(&p, &stats, &env.settings)),
                 columns: vec![ColumnInfo {
@@ -1553,8 +1873,7 @@ fn plan_insert(
 fn not_supported_subquery() -> Error {
     Error::sql(
         "0A000",
-        "subqueries are supported only as AND-ed conditions of WHERE: \
-         [NOT] EXISTS (SELECT ... FROM t ...) and x [NOT] IN (SELECT y FROM t ...)",
+        "subqueries are not supported in INSERT, UPDATE or DELETE",
     )
 }
 
@@ -1612,55 +1931,189 @@ fn sublink(mut e: &Expr) -> Option<SubLink<'_>> {
     }
 }
 
-/// The subqueries a semi- or anti-join can run: one table, no grouping,
-/// no aggregate (`EXISTS (SELECT count(*) ...)` is always TRUE), no
-/// LIMIT; for IN, one output column.
-fn check_flattenable(l: &SubLink) -> Result<()> {
+/// The subqueries a semi- or anti-join can run: one table (not a
+/// subquery or a `WITH` name), no grouping, no aggregate (`EXISTS (SELECT
+/// count(*) ...)` is always TRUE), no LIMIT, no WITH; for IN, one output
+/// column. The others are run by the executor.
+fn flattenable(l: &SubLink, ctes: &dyn SubPlanner) -> bool {
     let q = l.query;
-    let unsupported = |what: &str| {
-        Err(Error::sql(
-            "0A000",
-            format!("subqueries with {what} are not supported"),
-        ))
-    };
     let Some(from) = &q.from else {
-        return unsupported("no FROM");
+        return false;
     };
-    if !from.joins.is_empty() {
-        return unsupported("more than one table");
-    }
-    if !q.group_by.is_empty() || q.having.is_some() {
-        return unsupported("GROUP BY or HAVING");
-    }
-    if q.limit.is_some() || q.offset.is_some() {
-        return unsupported("LIMIT or OFFSET");
-    }
     let aggregate = q
         .items
         .iter()
         .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_aggregate(expr)));
-    if aggregate {
-        return unsupported("aggregates");
+    from.joins.is_empty()
+        && from.first.query.is_none()
+        && ctes.cte(&from.first.name).is_none()
+        && q.with.is_empty()
+        && q.group_by.is_empty()
+        && q.having.is_none()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && !aggregate
+        && (l.test.is_none()
+            || (q.items.len() == 1 && matches!(q.items[0], SelectItem::Expr { .. })))
+}
+
+/// Plans the subqueries of one query level: with the statement's
+/// planning context and the `WITH` names visible at this level (the
+/// innermost first).
+struct Planner<'a, T: PageRead> {
+    tx: &'a T,
+    env: &'a PlanEnv,
+    ctes: Vec<Rc<CteDef>>,
+    count: &'a PlanCount,
+    /// Of the query this plans subqueries for.
+    depth: usize,
+}
+
+impl<T: PageRead> SubPlanner for Planner<'_, T> {
+    fn plan_sub(
+        &self,
+        q: &Select,
+        outer: Vec<Level>,
+        params: Vec<Option<DataType>>,
+    ) -> Result<SubOut> {
+        plan_query(
+            self.tx,
+            q,
+            self.env,
+            outer,
+            params,
+            &self.ctes,
+            self.count,
+            self.depth + 1,
+        )
     }
-    if l.test.is_some() && !(q.items.len() == 1 && matches!(q.items[0], SelectItem::Expr { .. })) {
-        return Err(Error::sql(
-            "42601",
-            "subquery of IN must return exactly one column",
-        ));
+
+    fn cte(&self, name: &str) -> Option<Rc<CteDef>> {
+        self.ctes.iter().find(|c| c.name == name).cloned()
+    }
+
+    fn rows(&self, p: &SelectPlan) -> Result<f64> {
+        let mut stats = cost::Stats::new();
+        load_source_stats(self.tx, self.env, &p.sources, &mut stats)?;
+        Ok(cost::select_costs(p, &stats, &self.env.settings).top_rows)
+    }
+}
+
+/// The statistics of `sources`' tables; a subquery in FROM gets made-up
+/// ones with its estimated row count (and no column statistics).
+pub(super) fn load_source_stats(
+    tx: &impl PageRead,
+    env: &PlanEnv,
+    sources: &[Source],
+    stats: &mut cost::Stats,
+) -> Result<()> {
+    for s in sources {
+        match &s.derived {
+            None => load_stats(tx, env, [&s.table], stats)?,
+            Some(d) => {
+                stats.insert(
+                    s.table.name.clone(),
+                    std::sync::Arc::new(super::stats::TableStats {
+                        rows: d.rows.max(1.0).round() as u64,
+                        pages: 0,
+                        columns: Vec::new(),
+                    }),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `load_source_stats` for `p` and all its subplans.
+fn plan_stats(
+    tx: &impl PageRead,
+    env: &PlanEnv,
+    p: &SelectPlan,
+    stats: &mut cost::Stats,
+) -> Result<()> {
+    load_source_stats(tx, env, &p.sources, stats)?;
+    for sp in &p.subplans {
+        plan_stats(tx, env, &sp.plan, stats)?;
     }
     Ok(())
 }
 
 fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
-    // 1. FROM: load tables, build the combined row layout.
+    let count = PlanCount(std::cell::Cell::new(0));
+    let out = plan_query(tx, s, env, Vec::new(), Vec::new(), &[], &count, 0)?;
+    debug_assert!(out.captures.is_empty(), "a top-level query has no outer");
+    let columns = out.plan.columns.clone();
+    Ok(Plan {
+        kind: PlanKind::Select(out.plan),
+        columns,
+        params: out.params,
+    })
+}
+
+/// A subquery in FROM, planned; its source is filled in once the binder
+/// of the query it is in exists.
+struct PendingDerived {
+    source: usize,
+    sub: SubOut,
+    rows: f64,
+}
+
+/// Plan `s`, a query whose enclosing queries are `outer` (nearest first;
+/// empty at the top), with the statement's parameter types so far and the
+/// `WITH` names of the enclosing queries; `depth` query levels deep.
+#[allow(clippy::too_many_arguments)]
+fn plan_query<T: PageRead>(
+    tx: &T,
+    s: &Select,
+    env: &PlanEnv,
+    outer: Vec<Level>,
+    params: Vec<Option<DataType>>,
+    ctes: &[Rc<CteDef>],
+    count: &PlanCount,
+    depth: usize,
+) -> Result<SubOut> {
+    count.0.set(count.0.get() + 1);
+    if depth > MAX_QUERY_DEPTH || count.0.get() > MAX_QUERY_LEVELS {
+        return Err(too_complex());
+    }
+    // 0. WITH: each name is visible in the later ones and in the query.
+    let mut visible_ctes: Vec<Rc<CteDef>> = ctes.to_vec();
+    let mut own = HashSet::new();
+    for c in &s.with {
+        if !own.insert(c.name.clone()) {
+            return Err(Error::sql(
+                "42712",
+                format!("WITH query name \"{}\" specified more than once", c.name),
+            ));
+        }
+        let def = Rc::new(CteDef {
+            name: c.name.clone(),
+            columns: c.columns.clone(),
+            query: (*c.query).clone(),
+            scope: visible_ctes.clone(),
+            outer_len: outer.len(),
+        });
+        visible_ctes.insert(0, def);
+    }
+    let planner = Planner {
+        tx,
+        env,
+        ctes: visible_ctes,
+        count,
+        depth,
+    };
+    let mut params = params;
+
+    // 1. FROM: load tables (or plan subqueries), build the combined row layout.
     let mut sources = Vec::new();
     let mut scope = Vec::new();
     let mut aliases = HashSet::new();
+    let mut pending: Vec<PendingDerived> = Vec::new();
     if let Some(from) = &s.from {
         let refs = std::iter::once((JoinKind::Inner, &from.first, None))
             .chain(from.joins.iter().map(|j| (j.kind, &j.table, j.on.as_ref())));
         for (kind, tref, on) in refs {
-            let def = catalog::require_table(tx, &tref.name)?;
             let alias = tref.alias.clone().unwrap_or_else(|| tref.name.clone());
             if !aliases.insert(alias.clone()) {
                 return Err(Error::sql(
@@ -1668,14 +2121,66 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
                     format!("table name \"{alias}\" specified more than once"),
                 ));
             }
+            // A subquery in FROM, or a WITH name: planned with this
+            // query's enclosing queries, not with this query's other FROM
+            // tables (no LATERAL).
+            let cte = if tref.query.is_none() {
+                planner.cte(&tref.name)
+            } else {
+                None
+            };
+            // A WITH query sees the enclosing levels of the query that has
+            // the WITH, which are the last `outer_len` of this query's.
+            let derived = match (&tref.query, &cte) {
+                (Some(q), _) => Some((&**q, &tref.columns, &planner.ctes, 0)),
+                (None, Some(c)) => {
+                    Some((&c.query, &c.columns, &c.scope, outer.len() - c.outer_len))
+                }
+                (None, None) => None,
+            };
+            let def = match derived {
+                None => catalog::require_table(tx, &tref.name)?,
+                Some((q, names, scope_ctes, skip)) => {
+                    let mut sub = plan_query(
+                        tx,
+                        q,
+                        env,
+                        outer[skip..].to_vec(),
+                        params,
+                        scope_ctes,
+                        count,
+                        depth + 1,
+                    )?;
+                    params = sub.params.clone();
+                    for c in &mut sub.captures {
+                        c.0 += skip;
+                    }
+                    let def = derived_table(&alias, &sub.plan, names)?;
+                    // A WITH name renamed by the reference: `FROM c AS x (a)`.
+                    let def = if cte.is_some() && !tref.columns.is_empty() {
+                        rename_columns(def, &tref.columns, &alias)?
+                    } else {
+                        def
+                    };
+                    let rows = planner.rows(&sub.plan)?;
+                    pending.push(PendingDerived {
+                        source: sources.len(),
+                        sub,
+                        rows,
+                    });
+                    def
+                }
+            };
             let offset = scope.len();
             scope.extend(table_scope(&def, &alias));
             sources.push((def, alias, offset, kind, on));
         }
     }
     // 1b. Subqueries that are AND-ed conditions of WHERE become semi- and
-    //     anti-joins after the FROM tables (docs/loopdb/21): their table
-    //     gets columns in the row like any other, in its own scope.
+    //     anti-joins after the FROM tables (docs/loopdb/21) when they are
+    //     simple enough: their table gets columns in the row like any
+    //     other, in its own scope. The others stay in WHERE, run by the
+    //     executor (docs/loopdb/24).
     let mut where_rest: Vec<&Expr> = Vec::new();
     let mut links: Vec<SubLink> = Vec::new();
     if let Some(f) = &s.filter {
@@ -1683,19 +2188,10 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         ast_conjuncts(f, &mut conj);
         for c in conj {
             match sublink(c) {
-                Some(l) => {
-                    check_flattenable(&l)?;
-                    links.push(l);
-                }
-                None => where_rest.push(c),
+                Some(l) if s.from.is_some() && flattenable(&l, &planner) => links.push(l),
+                _ => where_rest.push(c),
             }
         }
-    }
-    if !links.is_empty() && s.from.is_none() {
-        return Err(Error::sql(
-            "0A000",
-            "a subquery in a SELECT without FROM is not supported",
-        ));
     }
     let mut sub_sources = Vec::new();
     for (k, l) in links.iter().enumerate() {
@@ -1711,10 +2207,35 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     }
     let width = scope.len();
     let mut b = Binder::new(scope);
+    b.outer = outer;
+    b.planner = Some(&planner);
+    b.params = params;
+    // The subqueries in FROM become subplans of this query; what they read
+    // of the enclosing queries, this query reads too.
+    let mut derived_of: Vec<Option<Derived>> = vec![None; sources.len()];
+    for p in pending {
+        let args = p
+            .sub
+            .captures
+            .iter()
+            .map(|&(d, i, ty)| b.capture(d, i, ty))
+            .collect();
+        let id = b.subplans.len();
+        b.subplans.push(SubPlan {
+            plan: p.sub.plan,
+            kind: SubKind::Rows,
+            name: sources[p.source].1.clone(),
+        });
+        derived_of[p.source] = Some(Derived {
+            id,
+            args,
+            rows: p.rows,
+        });
+    }
 
     // 2. ON clauses (bound against all columns up to and including their table).
     let mut planned: Vec<Source> = Vec::new();
-    for (def, alias, offset, kind, on) in sources {
+    for ((def, alias, offset, kind, on), derived) in sources.into_iter().zip(derived_of) {
         let mut on_conj = Vec::new();
         if let Some(on) = on {
             let e = b.bind(on)?;
@@ -1731,6 +2252,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         planned.push(Source {
             table: def,
             alias,
+            derived,
             offset,
             kind,
             method: JoinMethod::NestedLoop,
@@ -1810,6 +2332,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         planned.push(Source {
             table: def,
             alias,
+            derived: None,
             offset,
             kind: if l.anti {
                 JoinKind::Anti
@@ -2005,6 +2528,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         offset,
         vectorized: false,
         decode: None,
+        subplans: std::mem::take(&mut b.subplans),
     };
 
     // 7. Rewrites (`rewrite.rs`): the same query, cheaper to plan and run.
@@ -2022,11 +2546,57 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     if env.settings.enable_vectorized {
         plan.decode = Some(columns_read(&plan));
     }
-    Ok(Plan {
-        kind: PlanKind::Select(plan),
-        columns,
+    Ok(SubOut {
+        plan,
         params: b.params,
+        captures: b.captures,
     })
+}
+
+/// The table a subquery in FROM is read as: its output columns, named by
+/// `names` first to last (the others keep theirs). Its name cannot be a
+/// catalog table's, so its made-up statistics never mix with a table's.
+fn derived_table(alias: &str, p: &SelectPlan, names: &[String]) -> Result<TableDef> {
+    // Unique across a statement's query levels too (EXPLAIN keeps all
+    // their statistics in one map).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let columns = p
+        .columns
+        .iter()
+        .map(|c| catalog::Column {
+            name: c.name.clone(),
+            ty: c.ty.unwrap_or(DataType::Text),
+            not_null: false,
+        })
+        .collect();
+    let def = TableDef {
+        name: format!("{alias}\0{n}"),
+        columns,
+        pk: Vec::new(),
+        root: 0,
+        indexes: Vec::new(),
+        next_rowid: 0,
+        owner: String::new(),
+    };
+    rename_columns(def, names, alias)
+}
+
+fn rename_columns(mut def: TableDef, names: &[String], alias: &str) -> Result<TableDef> {
+    if names.len() > def.columns.len() {
+        return Err(Error::sql(
+            "42P10",
+            format!(
+                "table \"{alias}\" has {} columns available but {} columns specified",
+                def.columns.len(),
+                names.len()
+            ),
+        ));
+    }
+    for (c, n) in def.columns.iter_mut().zip(names) {
+        c.name = n.clone();
+    }
+    Ok(def)
 }
 
 fn and_all(mut v: Vec<BExpr>) -> BExpr {

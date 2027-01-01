@@ -532,9 +532,11 @@ fn wire_protocol_survives_mutated_messages() {
     println!("wire fuzz: {iters} connections of mutated messages, server healthy, {max_conns} slots free");
 }
 
-/// Subqueries nest whole statements (docs/loopdb/21): too deep is 54001
-/// from the parser, and the deepest accepted nesting must get through
-/// privilege checks and the binder (which rejects it) on a 2 MiB stack.
+/// Subqueries nest whole statements (docs/loopdb/21, 24): too deep is
+/// 54001 from the parser, and the deepest accepted nesting must get
+/// through privilege checks, planning and execution on a 2 MiB stack (a
+/// server session thread's). WITH names nest deeper than the text, and
+/// multiply: the planner bounds both.
 #[test]
 fn nested_subqueries_are_bounded() {
     let wrap = |n: usize| {
@@ -566,6 +568,7 @@ fn nested_subqueries_are_bounded() {
             let db = Database::open(dir.path().join("d.db"), Options::default()).unwrap();
             let mut s = Session::new(db.clone());
             s.query("CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap();
+            s.query("INSERT INTO t VALUES (1)").unwrap();
             s.query("GRANT SELECT ON t TO eve").unwrap();
             let su = s.query(&sql).map(|_| ()).map_err(|e| e.sqlstate());
             // A superuser skips the privilege check, which walks every
@@ -585,5 +588,41 @@ fn nested_subqueries_are_bounded() {
         .unwrap()
         .join()
         .expect("deepest accepted subqueries: overflowed or panicked");
-    assert_eq!(state, Err("0A000"), "nested subqueries are not supported");
+    assert_eq!(state, Ok(()), "the deepest accepted nesting runs");
+
+    // WITH: a chain longer than any nesting, and names used twice each
+    // (2^n plans), are refused quickly, not a stack overflow or a hang.
+    let chain = |n: usize, uses: &str| {
+        let mut w = vec!["c0 AS (SELECT id FROM t)".to_string()];
+        for i in 1..n {
+            w.push(format!(
+                "c{i} AS (SELECT a.id FROM {})",
+                uses.replace('#', &format!("c{}", i - 1))
+            ));
+        }
+        format!("WITH {} SELECT count(*) FROM c{}", w.join(", "), n - 1)
+    };
+    let states = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let dir = TempDir::new("fuzz-cte");
+            let db = Database::open(dir.path().join("d.db"), Options::default()).unwrap();
+            let mut s = Session::new(db);
+            s.query("CREATE TABLE t (id BIGINT PRIMARY KEY)").unwrap();
+            let mut run = |sql: String| {
+                let t = std::time::Instant::now();
+                let r = s.query(&sql).map(|_| ()).map_err(|e| e.sqlstate());
+                assert!(t.elapsed().as_secs() < 10, "took {:?}", t.elapsed());
+                r
+            };
+            [
+                run(chain(100, "# AS a")),
+                run(chain(5_000, "# AS a")),
+                run(chain(40, "# AS a, # AS b")),
+            ]
+        })
+        .unwrap()
+        .join()
+        .expect("WITH chains: overflowed or panicked");
+    assert_eq!(states, [Ok(()), Err("54001"), Err("54001")]);
 }

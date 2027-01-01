@@ -269,6 +269,8 @@ class Gen:
             return f"SET join_collapse_limit = {r.choice([1, 2, 8])}"
         if r.random() < 0.15:
             return f"SET enable_rewrites = {r.choice(['on', 'off'])}"
+        if r.random() < 0.2:
+            return f"SET enable_vectorized = {r.choice(['on', 'off'])}"
         flag = r.choice(["enable_nestloop", "enable_hashjoin", "enable_mergejoin", "enable_seqscan", "enable_indexscan", "enable_sort"])
         return f"SET {flag} = {r.choice(['on', 'off'])}"
 
@@ -295,6 +297,7 @@ SUBLINKS = ("Semi Join", "Anti Join")
 sublinks = {m: 0 for m in SUBLINKS}
 reordered = 0
 rewritten = 0
+vectorized = 0
 
 WRITTEN = re.compile(r"\b(?:FROM|JOIN) (\w+)(?: (?!ON\b|JOIN\b|LEFT\b|WHERE\b)(\w+))?")
 
@@ -311,7 +314,7 @@ def scan_order(plan_lines):
 
 
 def run_seed(server_bin, seed, steps, workdir):
-    global reordered, rewritten
+    global reordered, rewritten, vectorized
     rng = random.Random(seed)
     gen = Gen(rng)
     data = os.path.join(workdir, f"diff-{seed}.db")
@@ -359,6 +362,9 @@ def run_seed(server_bin, seed, steps, workdir):
                 continue
             sql, ordered = gen.query()
             queries += 1
+            # Which executor ran it (docs/loopdb/22): the EXPLAIN footer.
+            if any("vectorized" in line for (line,) in pg.query("EXPLAIN " + sql)[0].rows):
+                vectorized += 1
             if " JOIN " in sql or "(SELECT" in sql:
                 # Which join methods ran: a pass means little if one never did.
                 plan = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
@@ -428,6 +434,7 @@ def main():
     print("subqueries run as: " + ", ".join(f"{m} {n}" for m, n in sublinks.items()))
     print(f"joins run in another order than written: {reordered}")
     print(f"join plans changed by the rewrites: {rewritten}")
+    print(f"queries run by the vectorized executor: {vectorized}")
     if a.require_all_joins and not all(methods.values()):
         print("some join method was never used: the joins above prove nothing about it")
         sys.exit(1)
@@ -436,6 +443,9 @@ def main():
         sys.exit(1)
     if a.require_all_joins and not reordered:
         print("no join was reordered: the joins above prove nothing about join order")
+        sys.exit(1)
+    if a.require_all_joins and not vectorized:
+        print("no query ran vectorized: the results above prove nothing about it")
         sys.exit(1)
     if a.require_all_joins and not rewritten:
         print("no plan was rewritten: the joins above prove nothing about the rewrites")

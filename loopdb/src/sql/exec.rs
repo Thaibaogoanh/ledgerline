@@ -22,6 +22,7 @@ use super::stats::Collector;
 use super::value::{
     decode_row, encode_key, encode_key_value, encode_row, prefix_successor, DataType, Value,
 };
+use super::vector::{self, Consumer};
 use crate::btree::BTree;
 use crate::error::{Error, Result};
 use crate::store::{PageRead, PageWrite};
@@ -130,18 +131,18 @@ pub fn eval(e: &BExpr, row: &[Value], params: &[Value]) -> Result<Value> {
     })
 }
 
-fn overflow() -> Error {
+pub(super) fn overflow() -> Error {
     Error::sql("22003", "bigint out of range")
 }
 
-fn as_int(v: Value) -> Result<i64> {
+pub(super) fn as_int(v: Value) -> Result<i64> {
     match v.coerce(DataType::Int)? {
         Value::Int(i) => Ok(i),
         _ => unreachable!(),
     }
 }
 
-fn as_text(v: Value) -> String {
+pub(super) fn as_text(v: Value) -> String {
     match v {
         Value::Text(s) => s,
         other => other.to_pg_text().unwrap_or_default(),
@@ -163,7 +164,7 @@ pub fn truth(v: Value) -> Result<Option<bool>> {
     }
 }
 
-fn all_true(conds: &[BExpr], row: &[Value], params: &[Value]) -> Result<bool> {
+pub(super) fn all_true(conds: &[BExpr], row: &[Value], params: &[Value]) -> Result<bool> {
     for c in conds {
         if truth(eval(c, row, params)?)? != Some(true) {
             return Ok(false);
@@ -174,7 +175,7 @@ fn all_true(conds: &[BExpr], row: &[Value], params: &[Value]) -> Result<bool> {
 
 /// Compare two values; `None` if either is NULL. A text value compared with
 /// a typed value is converted first (PostgreSQL's "unknown literal" rule).
-fn compare(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>> {
+pub(super) fn compare(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>> {
     Ok(match (a, b) {
         (Value::Null, _) | (_, Value::Null) => None,
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
@@ -201,7 +202,7 @@ fn compare(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>> {
     })
 }
 
-fn binary(op: BinOp, a: Value, b: Value) -> Result<Value> {
+pub(super) fn binary(op: BinOp, a: Value, b: Value) -> Result<Value> {
     use std::cmp::Ordering::*;
     if op.is_comparison() {
         let Some(ord) = compare(&a, &b)? else {
@@ -285,7 +286,7 @@ pub fn like(s: &[u8], p: &[u8]) -> bool {
 
 // ---------------------------------------------------------------- key ranges
 
-enum Bounds {
+pub(super) enum Bounds {
     /// A predicate compared a key column with NULL: no row can match.
     Empty,
     Range(Bound<Vec<u8>>, Bound<Vec<u8>>),
@@ -298,7 +299,12 @@ fn key_columns<'a>(table: &'a TableDef, access_index: Option<usize>) -> &'a [usi
     }
 }
 
-fn bounds(table: &TableDef, access: &Access, row: &[Value], params: &[Value]) -> Result<Bounds> {
+pub(super) fn bounds(
+    table: &TableDef,
+    access: &Access,
+    row: &[Value],
+    params: &[Value],
+) -> Result<Bounds> {
     let Access::Key {
         index,
         eq,
@@ -370,10 +376,24 @@ fn iterate<T: PageRead>(
     b: &Bounds,
     f: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> Result<bool>,
 ) -> Result<()> {
+    let types = table.types();
+    iterate_raw(tx, table, access, b, &mut |pk, bytes| {
+        f(pk.to_vec(), decode_row(bytes, &types)?)
+    })
+}
+
+/// `iterate` without decoding: `f(primary_key_bytes, encoded_row)`. The
+/// vectorized executor decodes straight into columns (`vector.rs`).
+pub(super) fn iterate_raw<T: PageRead>(
+    tx: &T,
+    table: &TableDef,
+    access: &Access,
+    b: &Bounds,
+    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
     let Bounds::Range(lo, hi) = b else {
         return Ok(());
     };
-    let types = table.types();
     let data = BTree::open(table.root);
     match access {
         Access::Key { index: Some(i), .. } => {
@@ -386,18 +406,15 @@ fn iterate<T: PageRead>(
                         table.indexes[*i].name
                     ))
                 })?;
-                if !f(pk, decode_row(&bytes, &types)?)? {
+                if !f(&pk, &bytes)? {
                     return Ok(());
                 }
             }
         }
         _ => {
-            for item in data.range(tx, as_ref_bound(lo), as_ref_bound(hi))? {
-                let (k, v) = item?;
-                if !f(k, decode_row(&v, &types)?)? {
-                    return Ok(());
-                }
-            }
+            // In place: the scan copies nothing out of the page.
+            data.range(tx, as_ref_bound(lo), as_ref_bound(hi))?
+                .visit(f)?;
         }
     }
     Ok(())
@@ -705,7 +722,7 @@ fn for_each_input<T: PageRead>(
     Ok(())
 }
 
-enum AggState {
+pub(super) enum AggState {
     Count(i64),
     Sum(Option<i64>),
     Min(Option<Value>),
@@ -713,7 +730,7 @@ enum AggState {
 }
 
 impl AggState {
-    fn new(f: AggFunc) -> AggState {
+    pub(super) fn new(f: AggFunc) -> AggState {
         match f {
             AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
             AggFunc::Sum => AggState::Sum(None),
@@ -722,11 +739,16 @@ impl AggState {
         }
     }
 
-    fn update(&mut self, agg: &Agg, row: &[Value], params: &[Value]) -> Result<()> {
+    pub(super) fn update(&mut self, agg: &Agg, row: &[Value], params: &[Value]) -> Result<()> {
         let v = match &agg.arg {
             Some(e) => eval(e, row, params)?,
             None => Value::Bool(true), // count(*)
         };
+        self.add(v)
+    }
+
+    /// One argument value (`count(*)` passes any non-NULL value).
+    pub(super) fn add(&mut self, v: Value) -> Result<()> {
         if v.is_null() {
             return Ok(()); // aggregates skip NULLs
         }
@@ -750,7 +772,7 @@ impl AggState {
         Ok(())
     }
 
-    fn finish(self) -> Value {
+    pub(super) fn finish(self) -> Value {
         match self {
             AggState::Count(n) => Value::Int(n),
             AggState::Sum(s) => s.map_or(Value::Null, Value::Int),
@@ -785,66 +807,49 @@ pub fn execute_select<T: PageRead>(
             .collect()
     };
 
-    // Fast path: no aggregation, no sort → stream rows straight to the sink.
-    if p.agg.is_none() && !p.sort_needed {
-        let mut skipped = 0u64;
-        let mut sent = 0u64;
-        let mut err = None;
-        for_each_input(tx, p, params, &mut |row| {
-            if let Some(h) = &p.having {
-                if truth(eval(h, row, params)?)? != Some(true) {
-                    return Ok(true);
+    // The rows WHERE lets through go to a consumer (`vector.rs`): the
+    // same code for the row executor and the vectorized one, which hands
+    // it whole batches and falls back to its rows on any failure.
+    let input = |c: &mut dyn Consumer| -> Result<()> {
+        if p.vectorized {
+            if let Some(cf) = &p.const_filter {
+                if truth(eval(cf, &[], params)?)? != Some(true) {
+                    return Ok(());
                 }
             }
-            if skipped < offset {
-                skipped += 1;
-                return Ok(true);
-            }
-            if let Err(e) = sink(project(row)?) {
-                err = Some(e);
-                return Ok(false);
-            }
-            sent += 1;
-            Ok(limit.is_none_or(|l| sent < l))
-        })?;
-        if let Some(e) = err {
-            return Err(e);
+            vector::run(tx, p, params, c)
+        } else {
+            for_each_input(tx, p, params, &mut |row| c.row(row))
         }
-        return Ok(sent);
+    };
+
+    // Fast path: no aggregation, no sort → stream rows straight to the sink.
+    if p.agg.is_none() && !p.sort_needed {
+        let mut c = vector::Stream {
+            p,
+            params,
+            sink,
+            offset,
+            limit,
+            skipped: 0,
+            sent: 0,
+        };
+        input(&mut c)?;
+        return Ok(c.sent);
     }
 
     // Materialize the rows that feed the sort (post-aggregation if grouped).
     let mut rows: Vec<Vec<Value>> = Vec::new();
     match &p.agg {
-        None => for_each_input(tx, p, params, &mut |row| {
-            rows.push(row.to_vec());
-            Ok(true)
-        })?,
+        None => {
+            let mut c = vector::Collect(Vec::new());
+            input(&mut c)?;
+            rows = c.0;
+        }
         Some(agg) => {
-            let mut index: HashMap<Vec<Value>, usize> = HashMap::new();
-            let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
-            for_each_input(tx, p, params, &mut |row| {
-                let key = agg
-                    .group_by
-                    .iter()
-                    .map(|g| eval(g, row, params))
-                    .collect::<Result<Vec<_>>>()?;
-                let gi = match index.get(&key) {
-                    Some(&i) => i,
-                    None => {
-                        groups.push((
-                            key.clone(),
-                            agg.aggs.iter().map(|a| AggState::new(a.func)).collect(),
-                        ));
-                        index.insert(key, groups.len() - 1);
-                        groups.len() - 1
-                    }
-                };
-                for (st, a) in groups[gi].1.iter_mut().zip(&agg.aggs) {
-                    st.update(a, row, params)?;
-                }
-                Ok(true)
-            })?;
+            let mut c = vector::Aggregate::new(agg, params);
+            input(&mut c)?;
+            let mut groups = c.groups;
             // An aggregate without GROUP BY always yields one row.
             if groups.is_empty() && agg.group_by.is_empty() {
                 groups.push((

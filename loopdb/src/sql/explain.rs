@@ -167,6 +167,14 @@ fn select(s: &SelectPlan, stats: &Stats, settings: &Settings, out: &mut Vec<Stri
         ));
     }
     sources(s, s.sources.len() - 1, depth, &names, &c, out);
+    // Which executor runs the plan (docs/loopdb/22): a footer, like
+    // PostgreSQL's "Planning Time", so the plan lines above are the same.
+    if s.vectorized {
+        out.push(format!(
+            "Execution: vectorized (batches of up to {} rows)",
+            super::vector::BATCH
+        ));
+    }
 }
 
 /// Left-deep join tree: Nested Loop(sources[..k], sources[k]).

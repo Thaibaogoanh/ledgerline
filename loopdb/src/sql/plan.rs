@@ -163,6 +163,9 @@ pub struct SelectPlan {
     pub sort_needed: bool,
     pub limit: Option<BExpr>,
     pub offset: Option<BExpr>,
+    /// Run by the vectorized executor (`vector.rs`): one table, and
+    /// `SET enable_vectorized` on.
+    pub vectorized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1848,6 +1851,7 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
         sort_needed: false,
         limit,
         offset,
+        vectorized: false,
     };
 
     // 7. Rewrites (`rewrite.rs`): the same query, cheaper to plan and run.
@@ -1859,6 +1863,9 @@ fn plan_select(tx: &impl PageRead, s: &Select, env: &PlanEnv) -> Result<Plan> {
     //    (`join_order.rs`): ORDER BY and LIMIT are known now, and they
     //    change which choice is cheapest.
     super::join_order::choose(tx, env, &mut plan, grouped, &input_types)?;
+
+    // 9. Which executor (`vector.rs`).
+    plan.vectorized = env.settings.enable_vectorized && super::vector::supports(&plan);
     Ok(Plan {
         kind: PlanKind::Select(plan),
         columns,

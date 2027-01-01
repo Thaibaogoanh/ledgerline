@@ -672,6 +672,52 @@ impl<T: PageRead> RangeIter<'_, T> {
     }
 }
 
+/// `f(key, value)` over entries in place; `false` stops (`RangeIter::visit`).
+pub type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a;
+
+impl<T: PageRead> RangeIter<'_, T> {
+    /// The remaining entries without copying them: `f(key, value)` sees
+    /// slices of the page, and returns `false` to stop. One `View` per
+    /// leaf instead of one per entry; for scans that decode in place
+    /// (docs/loopdb/22 §2).
+    pub fn visit(&mut self, f: &mut Visitor) -> Result<()> {
+        loop {
+            // Taken: after an error or the end the iterator is exhausted.
+            let Some(page) = self.page.take() else {
+                return Ok(());
+            };
+            let v = View::new(self.pid, &page)?;
+            if !v.leaf {
+                return Err(corrupt(self.pid, "leaf chain points at an internal node"));
+            }
+            while self.pos < v.n {
+                let k = v.key(self.pos)?;
+                let past_end = match &self.upper {
+                    Bound::Unbounded => false,
+                    Bound::Included(u) => k > u.as_slice(),
+                    Bound::Excluded(u) => k >= u.as_slice(),
+                };
+                if past_end {
+                    return Ok(());
+                }
+                let val = v.value(self.pos)?;
+                self.pos += 1;
+                if !f(k, val)? {
+                    self.page = Some(page);
+                    return Ok(());
+                }
+            }
+            let next = page.u32_at(10);
+            if next == 0 {
+                return Ok(());
+            }
+            self.page = Some(self.tx.page(next)?);
+            self.pid = next;
+            self.pos = 0;
+        }
+    }
+}
+
 impl<T: PageRead> Iterator for RangeIter<'_, T> {
     type Item = Result<(Vec<u8>, Vec<u8>)>;
 

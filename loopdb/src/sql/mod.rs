@@ -11,6 +11,7 @@
 //! | `cost`    | cost model: what each access path, sort and join costs |
 //! | `join_order` | join order, methods and access paths by cost (subset DP) |
 //! | `rewrite` | equivalent, cheaper queries: folding, outer join simplification, equivalence classes, join removal |
+//! | `vector`  | vectorized execution of single-table SELECTs (batches of typed columns) |
 //! | `explain` | plan → text |
 //! | `session` | transaction state machine (what a connection sees) |
 //! | `stats`   | ANALYZE statistics and row-count estimates |
@@ -30,6 +31,7 @@ mod rewrite;
 pub mod session;
 pub mod stats;
 pub mod value;
+mod vector;
 
 pub use authz::Identity;
 pub use plan::ColumnInfo;

@@ -93,6 +93,9 @@ pub struct Settings {
     /// Query rewrites (`rewrite.rs`); loopdb only, for tests and
     /// measurements: PostgreSQL has no switch for them.
     pub enable_rewrites: bool,
+    /// The vectorized executor for single-table queries (`vector.rs`);
+    /// loopdb only, like `enable_rewrites`.
+    pub enable_vectorized: bool,
 }
 
 impl Default for Settings {
@@ -107,6 +110,7 @@ impl Default for Settings {
             cache_pages: 4096,
             join_collapse_limit: super::join_order::MAX_DP_TABLES,
             enable_rewrites: true,
+            enable_vectorized: true,
         }
     }
 }

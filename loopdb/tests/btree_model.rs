@@ -120,6 +120,51 @@ fn random_operations_match_btreemap() {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             assert!(got == want, "seed {seed} round {round}: range differs");
+
+            // `visit` (in place, docs/loopdb/22 §2): every kind of bound,
+            // and stopping after `stop` entries.
+            let bound = |rng: &mut Rng, k: &[u8]| match rng.below(3) {
+                0 => Bound::Included(k.to_vec()),
+                1 => Bound::Excluded(k.to_vec()),
+                _ => Bound::Unbounded,
+            };
+            // Bounds on keys that exist half the time: that is where
+            // inclusive and exclusive differ.
+            let (lo, hi) = if model.len() >= 2 && rng.chance(50) {
+                let i = rng.below(model.len() as u64) as usize;
+                let j = rng.below(model.len() as u64) as usize;
+                let (i, j) = (i.min(j), i.max(j));
+                let key = |n: usize| model.keys().nth(n).unwrap().clone();
+                (key(i), key(j))
+            } else {
+                (lo, hi)
+            };
+            let (lo_b, mut hi_b) = (bound(&mut rng, &lo), bound(&mut rng, &hi));
+            if lo == hi && matches!(lo_b, Bound::Excluded(_)) {
+                hi_b = Bound::Unbounded; // BTreeMap rejects (x, x) excluded
+            }
+            fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+                match b {
+                    Bound::Included(k) => Bound::Included(k.as_slice()),
+                    Bound::Excluded(k) => Bound::Excluded(k.as_slice()),
+                    Bound::Unbounded => Bound::Unbounded,
+                }
+            }
+            let stop = rng.below(300) as usize;
+            let mut got = Vec::new();
+            tree.range(&r, as_ref(&lo_b), as_ref(&hi_b))
+                .unwrap()
+                .visit(&mut |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                    Ok(got.len() < stop)
+                })
+                .unwrap();
+            let want: Vec<_> = model
+                .range::<Vec<u8>, _>((lo_b.clone(), hi_b.clone()))
+                .take(stop.max(1))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert!(got == want, "seed {seed} round {round}: visit differs");
         }
     }
 }

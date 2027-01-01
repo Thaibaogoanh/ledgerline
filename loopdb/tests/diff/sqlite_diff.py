@@ -329,6 +329,9 @@ class Gen:
                 # Over a grouped subquery: a hash set, NULLs from b.a_id.
                 f"a.g {neg}IN (SELECT b.a_id FROM b WHERE {pb} GROUP BY b.a_id)",
                 f"a.x {neg}IN (SELECT b.y FROM b GROUP BY b.y HAVING count(*) > {r.randint(0, 2)})",
+                # A join: not one table, not unique (semi-join on a FROM
+                # subquery, docs/loopdb/25).
+                f"a.x {neg}IN (SELECT b.y FROM b JOIN b AS c ON c.a_id = b.a_id WHERE {pb})",
                 # In an OR: not a join, correlated or not.
                 f"(a.g = {r.randint(0, 6)} OR {neg}EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND {pb}))",
                 f"(a.x IS NULL OR a.id {neg}IN (SELECT b.a_id FROM b WHERE b.y > a.g))",
@@ -409,6 +412,8 @@ sublinks = {m: 0 for m in SUBLINKS}
 # Subqueries the executor ran (docs/loopdb/24), by EXPLAIN's SubPlan kind.
 SUBPLANS = ("(scalar", "(EXISTS", "(IN", "(FROM")
 subplans = {m: 0 for m in SUBPLANS}
+# `x IN (SELECT ...)` run as a join with the subquery as a source.
+in_joins = 0
 reordered = 0
 rewritten = 0
 vectorized = 0
@@ -429,7 +434,7 @@ def scan_order(plan_lines):
 
 
 def run_seed(server_bin, seed, steps, workdir):
-    global reordered, rewritten, vectorized, batched
+    global reordered, rewritten, vectorized, batched, in_joins
     rng = random.Random(seed)
     gen = Gen(rng)
     data = os.path.join(workdir, f"diff-{seed}.db")
@@ -481,6 +486,7 @@ def run_seed(server_bin, seed, steps, workdir):
             # the query (its subplans' come after, indented).
             explained = [line for (line,) in pg.query("EXPLAIN " + sql)[0].rows]
             footer = next((x for x in explained if x.startswith("Execution:")), "")
+            in_joins += any("Subquery Scan on ANY_subquery" in x for x in explained)
             for line in explained:
                 if line.startswith("SubPlan ") or line.lstrip().startswith("SubPlan "):
                     for m in SUBPLANS:
@@ -558,6 +564,7 @@ def main():
     print("join methods used: " + ", ".join(f"{m} {n}" for m, n in methods.items()))
     print("subqueries run as: " + ", ".join(f"{m} {n}" for m, n in sublinks.items()))
     print("subplans run by the executor: " + ", ".join(f"{m[1:]} {n}" for m, n in subplans.items()))
+    print(f"IN subqueries run as joins: {in_joins}")
     print(f"joins run in another order than written: {reordered}")
     print(f"join plans changed by the rewrites: {rewritten}")
     print(f"queries run by the vectorized executor: {vectorized}")
@@ -567,6 +574,9 @@ def main():
         sys.exit(1)
     if a.require_all_joins and not all(sublinks.values()):
         print("no semi- or no anti-join ran: the subqueries above prove nothing about it")
+        sys.exit(1)
+    if a.require_all_joins and not in_joins:
+        print("no IN subquery ran as a join")
         sys.exit(1)
     if a.require_all_joins and not all(subplans.values()):
         print("some kind of subplan never ran: the subqueries above prove nothing about it")

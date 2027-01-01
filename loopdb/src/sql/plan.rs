@@ -97,6 +97,27 @@ pub struct Derived {
     pub args: Vec<BExpr>,
     /// Estimated rows, the statistics of its made-up table.
     pub rows: f64,
+    /// Sets of columns no two of its rows share (see `unique_outputs`);
+    /// an empty set: at most one row.
+    pub unique: Vec<Vec<usize>>,
+}
+
+/// Column sets of `p`'s output that no two of its rows share: every
+/// GROUP BY key, when each is an output column (groups are distinct); or
+/// no columns at all for an aggregate without GROUP BY (one row). Used
+/// where a primary key would be (`rewrite::unique_on`).
+pub fn unique_outputs(p: &SelectPlan) -> Vec<Vec<usize>> {
+    let Some(a) = &p.agg else {
+        return Vec::new();
+    };
+    if a.group_by.is_empty() {
+        return vec![Vec::new()];
+    }
+    // After aggregation, group key g is column g of the row.
+    let cols: Option<Vec<usize>> = (0..a.group_by.len())
+        .map(|g| p.outputs.iter().position(|o| *o == BExpr::Col(g)))
+        .collect();
+    cols.into_iter().collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +566,8 @@ impl<'p> Binder<'p> {
             _ => Some(DataType::Bool),
         };
         if let Some(x) = &test {
+            // Type a parameter before checking: an untyped one reads as text.
+            self.note_param(x, col_ty);
             let x_ty = self.bound_type(x);
             if let (Some(a), Some(c)) = (x_ty, col_ty) {
                 if a != c {
@@ -554,7 +577,6 @@ impl<'p> Binder<'p> {
                     ));
                 }
             }
-            self.note_param(x, col_ty);
         }
         // A scalar subquery needs its first two rows (the second is an
         // error), EXISTS its first.
@@ -2181,14 +2203,56 @@ fn plan_query<T: PageRead>(
     //     simple enough: their table gets columns in the row like any
     //     other, in its own scope. The others stay in WHERE, run by the
     //     executor (docs/loopdb/24).
+    //     An uncorrelated `x IN (SELECT ...)` that is not that simple
+    //     (GROUP BY, a join, ...) becomes a semi-join too, with the
+    //     subquery as a source like a FROM subquery (docs/loopdb/25).
     let mut where_rest: Vec<&Expr> = Vec::new();
     let mut links: Vec<SubLink> = Vec::new();
+    let mut in_links: Vec<(&Expr, SubOut, f64)> = Vec::new();
     if let Some(f) = &s.filter {
         let mut conj = Vec::new();
         ast_conjuncts(f, &mut conj);
         for c in conj {
             match sublink(c) {
                 Some(l) if s.from.is_some() && flattenable(&l, &planner) => links.push(l),
+                Some(SubLink {
+                    query,
+                    anti: false,
+                    test: Some(x),
+                }) if s.from.is_some()
+                    && matches!(query.items.as_slice(), [SelectItem::Expr { .. }]) =>
+                {
+                    // This query's columns as the nearest enclosing level:
+                    // a subquery that reads them is correlated, and stays
+                    // a subplan.
+                    let mut levels = vec![Level {
+                        cols: scope.clone(),
+                        visible: vec![0],
+                    }];
+                    levels.extend(outer.iter().cloned());
+                    let saved = params.clone();
+                    let mut sub = plan_query(
+                        tx,
+                        query,
+                        env,
+                        levels,
+                        params,
+                        &planner.ctes,
+                        count,
+                        depth + 1,
+                    )?;
+                    if sub.captures.iter().any(|c| c.0 == 1) {
+                        params = saved;
+                        where_rest.push(c);
+                        continue;
+                    }
+                    params = sub.params.clone();
+                    for c in &mut sub.captures {
+                        c.0 -= 1;
+                    }
+                    let rows = planner.rows(&sub.plan)?;
+                    in_links.push((x, sub, rows));
+                }
                 _ => where_rest.push(c),
             }
         }
@@ -2204,6 +2268,18 @@ fn plan_query<T: PageRead>(
             c
         }));
         sub_sources.push((def, alias, offset));
+    }
+    let mut in_sources = Vec::new();
+    for (j, (_, sub, _)) in in_links.iter().enumerate() {
+        // PostgreSQL's name for it in EXPLAIN.
+        let alias = "ANY_subquery".to_string();
+        let def = derived_table(&alias, &sub.plan, &[])?;
+        let offset = scope.len();
+        scope.extend(table_scope(&def, &alias).into_iter().map(|mut c| {
+            c.scope = links.len() + j + 1;
+            c
+        }));
+        in_sources.push((def, alias, offset));
     }
     let width = scope.len();
     let mut b = Binder::new(scope);
@@ -2221,6 +2297,7 @@ fn plan_query<T: PageRead>(
             .map(|&(d, i, ty)| b.capture(d, i, ty))
             .collect();
         let id = b.subplans.len();
+        let unique = unique_outputs(&p.sub.plan);
         b.subplans.push(SubPlan {
             plan: p.sub.plan,
             kind: SubKind::Rows,
@@ -2230,6 +2307,7 @@ fn plan_query<T: PageRead>(
             id,
             args,
             rows: p.rows,
+            unique,
         });
     }
 
@@ -2275,6 +2353,9 @@ fn plan_query<T: PageRead>(
             let x = b.bind(test)?;
             b.visible = inner.clone();
             let y = b.bind(item)?;
+            // Type parameters before checking: an untyped one reads as text.
+            b.note_param(&x, b.bound_type(&y));
+            b.note_param(&y, b.bound_type(&x));
             let (tx_, ty_) = (b.bound_type(&x), b.bound_type(&y));
             if let (Some(a), Some(c)) = (tx_, ty_) {
                 if a != c {
@@ -2284,8 +2365,6 @@ fn plan_query<T: PageRead>(
                     ));
                 }
             }
-            b.note_param(&x, ty_);
-            b.note_param(&y, tx_);
             let eq = BExpr::Bin(BinOp::Eq, Box::new(y.clone()), Box::new(x.clone()));
             let non_null = |e: &BExpr, srcs: &[Source], sub: Option<(&TableDef, usize)>| {
                 let BExpr::Col(i) = e else { return false };
@@ -2342,6 +2421,52 @@ fn plan_query<T: PageRead>(
             method: JoinMethod::NestedLoop,
             access: Access::FullScan,
             on,
+            filters: Vec::new(),
+        });
+    }
+
+    // The `IN` subqueries run as sources: `x = y` is the ON clause of
+    // their semi-join; each may read the enclosing queries (not this one).
+    for ((def, alias, offset), (test, sub, rows)) in in_sources.into_iter().zip(in_links) {
+        let args = sub
+            .captures
+            .iter()
+            .map(|&(d, i, ty)| b.capture(d, i, ty))
+            .collect();
+        let y_ty = sub.plan.columns[0].ty;
+        let unique = unique_outputs(&sub.plan);
+        let id = b.subplans.len();
+        b.subplans.push(SubPlan {
+            plan: sub.plan,
+            kind: SubKind::Rows,
+            name: alias.clone(),
+        });
+        b.visible = vec![0];
+        let x = b.bind(test)?;
+        b.note_param(&x, y_ty);
+        if let (Some(a), Some(c)) = (b.bound_type(&x), y_ty) {
+            if a != c {
+                return Err(Error::sql(
+                    "42804",
+                    format!("operator does not exist: {a:?} = {c:?} (IN subquery)"),
+                ));
+            }
+        }
+        let eq = BExpr::Bin(BinOp::Eq, Box::new(BExpr::Col(offset)), Box::new(x));
+        planned.push(Source {
+            table: def,
+            alias,
+            derived: Some(Derived {
+                id,
+                args,
+                rows,
+                unique,
+            }),
+            offset,
+            kind: JoinKind::Semi,
+            method: JoinMethod::NestedLoop,
+            access: Access::FullScan,
+            on: vec![eq],
             filters: Vec::new(),
         });
     }

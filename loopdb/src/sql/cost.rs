@@ -639,6 +639,16 @@ fn candidates(
     scan_rows(e, stats, &src.table, src.offset, &Access::FullScan, &conds)
 }
 
+fn and_parts<'e>(e: &'e BExpr, out: &mut Vec<&'e BExpr>) {
+    match e {
+        BExpr::Bin(BinOp::And, l, r) => {
+            and_parts(l, out);
+            and_parts(r, out);
+        }
+        e => out.push(e),
+    }
+}
+
 pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> SelectCosts {
     let e = estimator_at(
         stats,
@@ -704,6 +714,17 @@ pub fn select_costs(s: &SelectPlan, stats: &Stats, settings: &Settings) -> Selec
             total,
         };
         rows = groups;
+        // HAVING: no statistics describe an aggregate's values, so each
+        // condition gets the default selectivity (`sum(x) > 250`: 1/3),
+        // as in PostgreSQL. Without this a HAVING kept every group.
+        if let Some(h) = &s.having {
+            let none = Estimator {
+                columns: Vec::new(),
+            };
+            let mut conj = Vec::new();
+            and_parts(h, &mut conj);
+            rows = (rows * none.conjuncts(&conj)).max(1.0);
+        }
         c.agg = Some((rows, cost));
     }
     if s.sort_needed {

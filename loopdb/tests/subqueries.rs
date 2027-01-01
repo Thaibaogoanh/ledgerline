@@ -922,9 +922,12 @@ fn explain_shows_subplans() {
     let dir = TempDir::new("sub-explain");
     let mut s = session(&dir);
     small(&mut s);
-    let e = explain(&mut s, "SELECT id, (SELECT count(*) FROM q WHERE q.y = p.x) FROM p WHERE x IN (SELECT y FROM q GROUP BY y)");
+    let e = explain(&mut s, "SELECT id, (SELECT count(*) FROM q WHERE q.y = p.x) FROM p WHERE x IN (SELECT y FROM q GROUP BY y) OR id < 0");
     // Numbered in binding order: WHERE before the output list.
-    assert!(e.contains("Filter: p.x IN (SubPlan 1)"), "{e}");
+    assert!(
+        e.contains("Filter: (p.x IN (SubPlan 1) OR p.id < 0)"),
+        "{e}"
+    );
     assert!(e.contains("SubPlan 1 (IN)"), "{e}");
     assert!(
         e.contains("SubPlan 2 (scalar, correlated: $o1 = p.x)"),
@@ -1164,4 +1167,155 @@ fn nested_loop_semi_and_anti_joins_stop_at_the_first_match() {
             "{sql}\n{plan}"
         );
     }
+}
+
+/// `x IN (SELECT ...)` that M5b cannot flatten (GROUP BY, a join, an
+/// aggregate) and that does not read this query becomes a semi-join with
+/// the subquery as a source, an inner join when the subquery's column is
+/// unique (a GROUP BY key), so the join order can start from it (TPC-H
+/// Q18, docs/loopdb/25). The same rows as the subplan, which `CASE WHEN
+/// .. THEN TRUE ELSE FALSE END` keeps.
+#[test]
+fn in_over_complex_subqueries_is_a_join() {
+    let dir = TempDir::new("sub-in-join");
+    let mut s = session(&dir);
+    small(&mut s);
+    let subplan = |c: &str| format!("CASE WHEN {c} THEN TRUE ELSE FALSE END");
+    for (cond, plan_has, plan_lacks) in [
+        // A GROUP BY key: unique, an inner join.
+        (
+            "x IN (SELECT y FROM q GROUP BY y)",
+            &["Subquery Scan on ANY_subquery"][..],
+            &["Semi", "(IN"][..],
+        ),
+        (
+            "x IN (SELECT y FROM q GROUP BY y HAVING count(*) > 1)",
+            &["Subquery Scan on ANY_subquery"],
+            &["Semi", "(IN"],
+        ),
+        // Not unique: q.y twice over a join, the key not the column.
+        (
+            "x IN (SELECT q.y FROM q JOIN q AS q2 ON q2.nn = q.nn)",
+            &["Semi Join", "Subquery Scan on ANY_subquery"],
+            &["(IN"],
+        ),
+        (
+            "nn IN (SELECT max(nn) FROM q GROUP BY y)",
+            &["Semi Join", "Subquery Scan on ANY_subquery"],
+            &["(IN"],
+        ),
+        // One row: unique whatever the key.
+        (
+            "x IN (SELECT min(y) FROM q)",
+            &["Subquery Scan on ANY_subquery"],
+            &["Semi", "(IN"],
+        ),
+        // Reads this query: stays a subplan.
+        (
+            "x IN (SELECT y FROM q GROUP BY y HAVING count(*) >= p.nn - 3)",
+            &["SubPlan 1 (IN, correlated"],
+            &["ANY_subquery"],
+        ),
+    ] {
+        let sql = format!("SELECT id FROM p WHERE {cond}");
+        let want = ids(&mut s, &format!("SELECT id FROM p WHERE {}", subplan(cond)));
+        assert_eq!(ids(&mut s, &sql), want, "{sql}");
+        let plan = explain(&mut s, &sql);
+        for p in plan_has {
+            assert!(plan.contains(p), "{sql}: no {p}\n{plan}");
+        }
+        for p in plan_lacks {
+            assert!(!plan.contains(p), "{sql}: {p}\n{plan}");
+        }
+        for set in ["enable_hashjoin", "enable_rewrites"] {
+            ok(&mut s, &format!("SET {set} = off"));
+            assert_eq!(ids(&mut s, &sql), want, "{sql}, {set} off");
+            ok(&mut s, &format!("SET {set} = on"));
+        }
+    }
+    // Reading an enclosing query (not this one) is still a join: the
+    // outer value goes in as the subquery's argument.
+    let cond = "EXISTS (SELECT 1 FROM q WHERE q.nn <= p.nn AND q.y IN (SELECT y FROM q AS q3 GROUP BY y HAVING count(*) + 1 >= p.nn) LIMIT 5)";
+    let sql = format!("SELECT id FROM p WHERE {cond}");
+    let want = ids(&mut s, &format!("SELECT id FROM p WHERE {}", subplan(cond)));
+    assert_eq!(ids(&mut s, &sql), want);
+    assert!(!want.is_empty() && want.len() < 6, "{want:?}");
+    assert!(explain(&mut s, &sql).contains("ANY_subquery"));
+    // Parameters and errors as in a subplan.
+    let r = s
+        .query_with(
+            "SELECT id FROM p WHERE x IN (SELECT y FROM q GROUP BY y HAVING count(*) >= $1)",
+            &[loopdb::sql::Value::Int(2)],
+        )
+        .unwrap();
+    let got: Vec<String> = r[0]
+        .rows
+        .iter()
+        .map(|r| r[0].to_pg_text().unwrap())
+        .collect();
+    assert_eq!(got, ["1", "6"]);
+    // A parameter tested against the subquery takes its column's type,
+    // as a join (this one), a semi join (M5b) and a subplan. An untyped
+    // parameter reads as text: typed after the check, it was a 42804.
+    for (sql, plan) in [
+        (
+            "SELECT id FROM p WHERE $1 IN (SELECT y FROM q GROUP BY y)",
+            "ANY_subquery",
+        ),
+        (
+            "SELECT id FROM p WHERE $1 IN (SELECT y FROM q)",
+            "Semi Join",
+        ),
+        (
+            "SELECT id FROM p WHERE $1 IN (SELECT y FROM q GROUP BY y) OR id < 0",
+            "(IN",
+        ),
+    ] {
+        assert!(
+            explain(&mut s, &sql.replace("$1", "1")).contains(plan),
+            "{sql}"
+        );
+        let d = s.describe(&Session::parse_one(sql).unwrap()).unwrap();
+        assert_eq!(d.params, vec![Some(loopdb::sql::DataType::Int)], "{sql}");
+        let r = s.query_with(sql, &[loopdb::sql::Value::Int(1)]).unwrap();
+        assert_eq!(r[0].rows.len(), 6, "{sql}");
+    }
+    fails(
+        &mut s,
+        "SELECT id FROM p WHERE id IN (SELECT 'a' FROM q GROUP BY y)",
+        "42804",
+    );
+    fails(
+        &mut s,
+        "SELECT id FROM p WHERE id IN (SELECT y, nn FROM q GROUP BY y, nn)",
+        "42601",
+    );
+    // A LEFT JOIN of a grouped subquery on its key, unused: removed.
+    let sql = "SELECT p.id FROM p LEFT JOIN (SELECT y FROM q GROUP BY y) AS d ON d.y = p.x";
+    assert!(!explain(&mut s, sql).contains("Subquery Scan"), "{sql}");
+    assert_eq!(ids(&mut s, sql), ["1", "2", "3", "4", "5", "6"]);
+    // On part of the key (y of y, id): y = 1 has two groups, the join
+    // repeats p 1 and 6 and stays.
+    let sql = "SELECT p.id FROM p LEFT JOIN (SELECT y, id FROM q GROUP BY y, id) AS d ON d.y = p.x ORDER BY p.id";
+    assert!(explain(&mut s, sql).contains("Subquery Scan"), "{sql}");
+    assert_eq!(ids(&mut s, sql), ["1", "1", "2", "3", "4", "5", "6", "6"]);
+}
+
+/// HAVING keeps a share of the groups (PostgreSQL's default selectivity:
+/// a third for an inequality), not all of them.
+#[test]
+fn having_is_estimated() {
+    let dir = TempDir::new("sub-having");
+    let mut s = session(&dir);
+    ok(
+        &mut s,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL)",
+    );
+    let vals: Vec<String> = (0..3000).map(|i| format!("({i}, {})", i % 300)).collect();
+    ok(&mut s, &format!("INSERT INTO t VALUES {}", vals.join(",")));
+    ok(&mut s, "ANALYZE");
+    let plan = explain(&mut s, "SELECT g FROM t GROUP BY g");
+    assert!(plan.contains("rows=300)"), "{plan}");
+    let plan = explain(&mut s, "SELECT g FROM t GROUP BY g HAVING count(*) > 5");
+    assert!(plan.contains("rows=100)"), "{plan}");
 }

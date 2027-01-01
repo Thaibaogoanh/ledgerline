@@ -714,8 +714,9 @@ fn remove_joins(plan: &mut SelectPlan) {
 }
 
 /// Whether `s`'s ON clause fixes a unique key of its table (the primary
-/// key or a unique index, every column) to values from outside `s`:
-/// then each row from before `s` matches at most one row of it.
+/// key or a unique index, every column; for a subquery, a set of its
+/// columns no two rows share, `Derived::unique`) to values from outside
+/// `s`: then each row from before `s` matches at most one row of it.
 fn unique_on(s: &Source) -> bool {
     let own = own_cols(s);
     // Columns of `s` fixed by the ON clause to something not from `s`.
@@ -735,7 +736,12 @@ fn unique_on(s: &Source) -> bool {
     }
     let t = &s.table;
     let covers = |cols: &[usize]| !cols.is_empty() && cols.iter().all(|c| bound.contains(c));
-    covers(&t.pk) || t.indexes.iter().any(|ix| ix.unique && covers(&ix.columns))
+    // A subquery's unique column sets (an empty one: at most one row).
+    let derived = s
+        .derived
+        .as_ref()
+        .is_some_and(|d| d.unique.iter().any(|u| u.iter().all(|c| bound.contains(c))));
+    derived || covers(&t.pk) || t.indexes.iter().any(|ix| ix.unique && covers(&ix.columns))
 }
 
 // ------------------------------------------------- 6. unique semi-joins

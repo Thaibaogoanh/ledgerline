@@ -427,6 +427,16 @@ fn tpch() {
         !plan.contains("Join Filter: partsupp.ps_suppkey = supplier.s_suppkey"),
         "Q11\n{plan}"
     );
+    // Q18: the IN over a grouped lineitem is a join with it (the key is
+    // unique), so each order's lines are found through the primary key
+    // instead of a second scan of lineitem (loopdb 25).
+    let plan = explain(&mut s, query("Q18"));
+    assert!(
+        plan.contains("Subquery Scan on ANY_subquery")
+            && plan.contains("Index Scan using lineitem_pkey")
+            && !plan.contains("IN (SubPlan"),
+        "Q18\n{plan}"
+    );
     let plan = explain(&mut s, query("Q16"));
     assert!(plan.contains("Anti Join"), "Q16\n{plan}");
     let plan = explain(&mut s, query("Q20"));

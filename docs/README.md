@@ -65,6 +65,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 55. [loopdb 23 — TPC-H (một phần): 10/22 câu khớp SQLite, `CASE`, tách phần chung của OR và bộ lọc suy ra (Q19), quét lá theo lô trong join, so với SQLite](loopdb/23-tpch.md)
 56. [kernel 02 — task_io_stat: một system call mới cho Linux 6.12 (bảng syscall, `SYSCALL_DEFINE` và `pt_regs`, tra PID dưới RCU, `ptrace_may_access`, seqlock khi cộng các thread, struct mở rộng được kiểu `clone3`/`openat2`), bộ đếm fsync theo tiến trình](kernel/02-task-io-stat-syscall.md)
 57. [loopdb 24 — subquery tổng quát: SubPlan cho scalar/`IN`/`EXISTS` ở mọi chỗ, tương quan mọi độ sâu, nhớ kết quả theo giá trị ngoài, subquery trong FROM, `WITH`, `count(DISTINCT)`, `substr`, TPC-H 22/22 khớp SQLite, SubPlan so với khử tương quan](loopdb/24-subqueries.md)
+58. [loopdb 25 — `IN` trên subquery phức tạp (GROUP BY, join, ...) thành join như `ANY_subquery` của PostgreSQL: phát hiện tương quan bằng capture, subquery gộp nhóm là duy nhất nên semi join thành inner join, ước lượng HAVING, Q18 758 → 444 ms](loopdb/25-in-subquery-joins.md)
 
 ## Theo thành phần
 

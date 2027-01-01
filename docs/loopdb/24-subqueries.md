@@ -219,7 +219,7 @@ Subplan chạy đúng với mọi subquery, nhưng chỉ theo một chiều: duy
 Ví dụ trong TPC-H:
 - Q4, Q21: `EXISTS`/`NOT EXISTS` → semi/anti join (như M7);
 - Q16: `ps_suppkey NOT IN (SELECT s_suppkey FROM supplier WHERE ...)` → Hash Anti Join;
-- Q18: `o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING ...)` → có GROUP BY, nên là subplan `IN` (một tập hash, tính một lần);
+- Q18: `o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING ...)` → có GROUP BY, nên là subplan `IN` (một tập hash, tính một lần). Từ M9 (loopdb 25), `IN` không tương quan như vậy thành join với subquery đó;
 - Q20: `s_suppkey IN (SELECT ps_suppkey FROM partsupp WHERE ...)` → Hash Semi Join, trong đó `partsupp` có bộ lọc chứa một subplan `IN` (không tương quan) và một subplan scalar tương quan.
 
 ## 6. EXPLAIN
@@ -287,7 +287,7 @@ Bộ sinh dữ liệu thêm "Customer ... Complaints" vào bình luận của m�
 Tóm tắt:
 - loopdb **nhanh hơn SQLite ở 9 câu**: Q1, Q5, Q7 (12×), Q9 (5,5×), Q10, Q11, Q14, Q15, Q17. Q7 và Q9 là join 6 bảng nằm trong subquery FROM. loopdb lập kế hoạch subquery đó như một câu riêng, với thứ tự join của M4 và hash join của M3. SQLite chỉ có nested loop (có index tạm); ở hai câu này nó chậm nhất bộ.
 - **Chậm hơn 1,5–3×** ở Q2, Q3, Q4, Q6, Q8, Q12, Q13, Q16, Q21, Q22: phần lớn là scan và tra index từng dòng, như loopdb 23 §5.
-- **Chậm nhất**: Q18 (5,7×), Q20 (4,8×), Q19 (4,2×). Q18 quét `lineitem` hai lần: một lần để dựng tập `IN` (gộp 150.000 nhóm), một lần cho merge join với `orders`. Một kế hoạch tốt hơn đi từ vài trăm đơn trong tập `IN` và tra `orders`, `lineitem` theo khóa. Muốn vậy, `IN` trên subquery có GROUP BY phải được làm phẳng thành join với subquery FROM, như PostgreSQL làm (bài tập 6).
+- **Chậm nhất**: Q18 (5,7×), Q20 (4,8×), Q19 (4,2×). Q18 quét `lineitem` hai lần: một lần để dựng tập `IN` (gộp 150.000 nhóm), một lần cho merge join với `orders`. Một kế hoạch tốt hơn đi từ vài trăm đơn trong tập `IN` và tra `orders`, `lineitem` theo khóa. Muốn vậy, `IN` trên subquery có GROUP BY phải được làm phẳng thành join với subquery FROM, như PostgreSQL làm (bài tập 6). Đã làm ở [loopdb 25](25-in-subquery-joins.md): Q18 758 → 444 ms.
 
 **SubPlan hay khử tương quan?** Ba câu có scalar subquery tương quan, chạy theo hai cách (cùng dòng, test kiểm):
 
@@ -376,4 +376,4 @@ loopdb đứng ở mức PostgreSQL: mọi subquery đều chạy đúng, cái �
 3. **Magic set.** Cho subquery tương quan trên một cột: thay vì chạy một lần cho mỗi giá trị ngoài, gom các giá trị ngoài khác nhau của một lô (1.024 dòng của engine vector), chạy subquery **một lần** với `k IN (lô)` và `GROUP BY k`, rồi tra kết quả. Đây là bước đầu của Neumann–Kemper.
 4. **LATERAL.** Cho `FROM a, LATERAL (SELECT ... WHERE b.k = a.k LIMIT 3) AS t`. Gợi ý: nguồn derived đã có `args`; chỉ cần cho `args` đọc cột của các nguồn trước nó trong cùng FROM, và chạy lại khi các cột đó đổi.
 5. **Subquery trong DML.** Cho `UPDATE t SET x = (SELECT ...)` và `DELETE FROM t WHERE id IN (SELECT ...)`. Điều gì phải được kiểm lại: quyền (authz), snapshot (subquery đọc dữ liệu trước hay sau lệnh ghi?), và Halloween problem?
-6. **`IN` trên subquery có GROUP BY thành join (Q18).** `o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING ...)`: cột `l_orderkey` là khóa nhóm, nên các dòng của subquery không trùng nhau, và `IN` tương đương với inner join với subquery đó trong FROM. Viết phép biến đổi này, rồi để join order (M4) đi từ tập nhỏ đó. Đo lại Q18.
+6. **`IN` trên subquery có GROUP BY thành join (Q18).** `o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING ...)`: cột `l_orderkey` là khóa nhóm, nên các dòng của subquery không trùng nhau, và `IN` tương đương với inner join với subquery đó trong FROM. Viết phép biến đổi này, rồi để join order (M4) đi từ tập nhỏ đó. Đo lại Q18. (Đã làm: [loopdb 25](25-in-subquery-joins.md).)

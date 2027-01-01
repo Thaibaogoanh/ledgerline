@@ -63,6 +63,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 53. [loopdb 21 — Subquery thành semi-join và anti-join: `EXISTS`, `IN`, `NOT IN` với NULL, phạm vi tên, semi-join trên khóa duy nhất thành inner join](loopdb/21-subqueries.md)
 54. [loopdb 22 — Thực thi theo vector: lô có kiểu, lỗi giống hệt executor từng dòng, GROUP BY theo cột, vì sao chỉ nhanh 2–3,5 lần](loopdb/22-vectorized.md)
 55. [loopdb 23 — TPC-H (một phần): 10/22 câu khớp SQLite, `CASE`, tách phần chung của OR và bộ lọc suy ra (Q19), quét lá theo lô trong join, so với SQLite](loopdb/23-tpch.md)
+56. [kernel 02 — task_io_stat: một system call mới cho Linux 6.12 (bảng syscall, `SYSCALL_DEFINE` và `pt_regs`, tra PID dưới RCU, `ptrace_may_access`, seqlock khi cộng các thread, struct mở rộng được kiểu `clone3`/`openat2`), bộ đếm fsync theo tiến trình](kernel/02-task-io-stat-syscall.md)
 
 ## Theo thành phần
 
@@ -74,7 +75,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 | exchange — sàn giao dịch | Java | [exchange/](exchange/01-outbox.md) và [tài liệu gốc](../exchange/docs/architecture.md) | Phát `trading-executions` dạng JSON mà `ledger/` đọc được, qua outbox bền (at-least-once) |
 | loopbox — container runtime (thay Docker) | Rust | [loopbox/](loopbox/01-namespaces-pivot-root.md) | A1 namespace, `pivot_root`, init PID 1; A2 cgroup v2 (memory, CPU, pids); A3 capability, no_new_privs, seccomp; A6 vòng đời không daemon (create/start/kill/wait/delete/ps/logs); A4 image (Boxfile, build tái lập, kiểm hash mỗi lần chạy, overlayfs); A5 mạng (rtnetlink tự viết, bridge, veth, publish port); `exec` chịu đúng giới hạn của COMMAND; `--volume` thư mục hoặc file (nosuid, nodev, chống symlink) |
 | loopkube — orchestrator (thay Kubernetes) | Go (chỉ thư viện chuẩn) | [loopkube/](loopkube/01-api-server.md) | B1 API server lưu trạng thái trong loopdb (client pgwire + SCRAM + TLS tự viết, optimistic concurrency, `/status`, `/binding`, watch long-poll, compact → `410`, `503` khi DB chết, tài khoản DB quyền tối thiểu); B2 node agent (lease, restart có backoff, probe, nhận lại container sau kill -9, token + NodeRestriction); B3 scheduler (bind kiểm sức chứa trong giao dịch, `Unschedulable` kèm lý do); B4 controller (ReplicaSet, StatefulSet có volume và ghim node, node lifecycle, garbage collection); B5 Service (endpoints, proxy trên node, `/etc/hosts`) và Secret (tmpfs, quyền đọc theo node); B6 TLS 1.3 với CA riêng của cụm (`init`), token theo danh tính, `loopctl` đọc manifest JSON |
-| kernel — Linux kernel module | C | [kernel/](kernel/01-loopq-char-device.md) | K1 `/dev/loopq`: hàng đợi thông điệp (misc device), đọc/ghi chặn và không chặn, poll/epoll, ioctl, memcg; 12 test trong QEMU với kernel debug (KASAN, lockdep, kmemleak), checkpatch `--strict` sạch |
+| kernel — Linux kernel module | C | [kernel/](kernel/01-loopq-char-device.md) | K1 `/dev/loopq`: hàng đợi thông điệp (misc device), đọc/ghi chặn và không chặn, poll/epoll, ioctl, memcg; 12 test trong QEMU với kernel debug (KASAN, lockdep, kmemleak), checkpatch `--strict` sạch; K2 system call `task_io_stat` (patch series cho 6.12) với bộ đếm fsync, 9 test trong QEMU |
 | Kiến thức hệ điều hành dùng chung | — | [os/](os/01-syscalls-and-io.md) | 6 bài |
 
 ## Quy ước

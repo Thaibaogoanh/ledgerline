@@ -1,0 +1,291 @@
+From 4dab60c3fb0649d850bc690fb09a11116e96cbea Mon Sep 17 00:00:00 2001
+From: Ledgerline <ledgerline@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:39:37 +0700
+Subject: [PATCH 2/2] kernel: add task_io_stat() system call
+
+task_io_stat(pid, buf, size, flags) returns the I/O counters of a
+process as a struct: the numbers of /proc/<pid>/io plus syscfs, without
+text to format and parse, and without a file descriptor per process.
+
+The lookup and permission check are those of /proc/<pid>/io: the task
+is found in the caller's PID namespace (0 is the caller), exec is held
+off with exec_update_lock, and the caller needs
+ptrace_may_access(PTRACE_MODE_READ_FSCREDS), else -EPERM. Threads are
+summed under the stats_lock seqlock; a process reaped before the sum is
+-ESRCH.
+
+The struct is extensible as for clone3() and openat2(): size must be at
+least TASK_IO_STAT_SIZE_VER0 (else -EINVAL) and at most PAGE_SIZE (else
+-E2BIG). The kernel copies as much as both sides know, zeroes the
+caller's tail, and returns the size it knows. flags must be 0.
+
+Only x86_64 is wired up (number 463).
+
+Signed-off-by: Ledgerline <ledgerline@users.noreply.github.com>
+---
+ MAINTAINERS                            |   6 ++
+ arch/x86/entry/syscalls/syscall_64.tbl |   1 +
+ include/linux/syscalls.h               |   3 +
+ include/uapi/linux/task_io_stat.h      |  35 ++++++
+ kernel/Makefile                        |   1 +
+ kernel/task_io_stat.c                  | 144 +++++++++++++++++++++++++
+ 6 files changed, 190 insertions(+)
+ create mode 100644 include/uapi/linux/task_io_stat.h
+ create mode 100644 kernel/task_io_stat.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index b878ddc99..605029515 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -22523,6 +22523,12 @@ F:	Documentation/filesystems/sysv-fs.rst
+ F:	fs/sysv/
+ F:	include/linux/sysv_fs.h
+ 
++TASK_IO_STAT SYSTEM CALL
++M:	Ledgerline <ledgerline@users.noreply.github.com>
++S:	Maintained
++F:	include/uapi/linux/task_io_stat.h
++F:	kernel/task_io_stat.c
++
+ TASKSTATS STATISTICS INTERFACE
+ M:	Balbir Singh <bsingharora@gmail.com>
+ S:	Maintained
+diff --git a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+index 7093ee21c..a98ab9757 100644
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -386,6 +386,7 @@
+ 460	common	lsm_set_self_attr	sys_lsm_set_self_attr
+ 461	common	lsm_list_modules	sys_lsm_list_modules
+ 462 	common  mseal			sys_mseal
++463	common	task_io_stat		sys_task_io_stat
+ 
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 575810492..3dae45a8c 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -75,6 +75,7 @@ struct lsm_ctx;
+ enum landlock_rule_type;
+ struct cachestat_range;
+ struct cachestat;
++struct task_io_stat;
+ struct statmount;
+ struct mnt_id_req;
+ 
+@@ -822,6 +823,8 @@ asmlinkage long sys_remap_file_pages(unsigned long start, unsigned long size,
+ 			unsigned long prot, unsigned long pgoff,
+ 			unsigned long flags);
+ asmlinkage long sys_mseal(unsigned long start, size_t len, unsigned long flags);
++asmlinkage long sys_task_io_stat(pid_t pid, struct task_io_stat __user *buf,
++				 size_t size, unsigned int flags);
+ asmlinkage long sys_mbind(unsigned long start, unsigned long len,
+ 				unsigned long mode,
+ 				const unsigned long __user *nmask,
+diff --git a/include/uapi/linux/task_io_stat.h b/include/uapi/linux/task_io_stat.h
+new file mode 100644
+index 000000000..f713ccb23
+--- /dev/null
++++ b/include/uapi/linux/task_io_stat.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_TASK_IO_STAT_H
++#define _UAPI_LINUX_TASK_IO_STAT_H
++
++#include <linux/types.h>
++
++/*
++ * struct task_io_stat - I/O counters of a process, for task_io_stat(2)
++ * @rchar:      bytes passed to read() and similar calls
++ * @wchar:      bytes passed to write() and similar calls
++ * @syscr:      read system calls
++ * @syscw:      write system calls
++ * @syscfs:     fsync() and fdatasync() calls
++ * @read_bytes: bytes this process caused to be read from storage
++ * @write_bytes: bytes this process caused to be written to storage
++ * @cancelled_write_bytes: dirty page cache this process truncated away
++ *
++ * New fields are only ever appended. The kernel fills as much of the struct
++ * as the caller's size has room for, zeroes the rest, and returns the size
++ * it knows.
++ */
++struct task_io_stat {
++	__u64 rchar;
++	__u64 wchar;
++	__u64 syscr;
++	__u64 syscw;
++	__u64 syscfs;
++	__u64 read_bytes;
++	__u64 write_bytes;
++	__u64 cancelled_write_bytes;
++};
++
++#define TASK_IO_STAT_SIZE_VER0	64 /* sizeof first published struct */
++
++#endif /* _UAPI_LINUX_TASK_IO_STAT_H */
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 87866b037..25f5b75b2 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -42,6 +42,7 @@ KMSAN_SANITIZE_kcov.o := n
+ CFLAGS_kcov.o := $(call cc-option, -fno-conserve-stack) -fno-stack-protector
+ 
+ obj-y += sched/
++obj-y += task_io_stat.o
+ obj-y += locking/
+ obj-y += power/
+ obj-y += printk/
+diff --git a/kernel/task_io_stat.c b/kernel/task_io_stat.c
+new file mode 100644
+index 000000000..d8cc74071
+--- /dev/null
++++ b/kernel/task_io_stat.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * task_io_stat(2): the I/O counters of a process in one extensible binary
++ * struct. The same numbers as /proc/<pid>/io, with the same permission
++ * check, plus the number of fsync() and fdatasync() calls, and no text to
++ * format and parse.
++ */
++#include <linux/minmax.h>
++#include <linux/pid.h>
++#include <linux/ptrace.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/syscalls.h>
++#include <linux/task_io_accounting_ops.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/task_io_stat.h>
++
++/*
++ * Sum the counters of every thread of @task's process into @acct. A thread
++ * that exits adds its counters to signal->ioac and leaves the thread list
++ * under the write side of stats_lock: retrying until no writer ran in
++ * between counts it exactly once, as /proc/<pid>/io does. Returns false if
++ * the process was reaped before the sum was taken.
++ */
++static bool task_io_sum(struct task_struct *task,
++			struct task_io_accounting *acct)
++{
++	struct signal_struct *sig = task->signal;
++	struct task_struct *t;
++	unsigned int seq = 1;
++	unsigned long flags;
++	bool alive;
++
++	rcu_read_lock();
++	do {
++		seq++; /* 2 on the first, lockless, pass; odd when locked */
++		flags = read_seqbegin_or_lock_irqsave(&sig->stats_lock, &seq);
++
++		alive = pid_alive(task);
++		*acct = sig->ioac;
++		__for_each_thread(sig, t)
++			task_io_accounting_add(acct, &t->ioac);
++	} while (need_seqretry(&sig->stats_lock, seq));
++	done_seqretry_irqrestore(&sig->stats_lock, seq, flags);
++	rcu_read_unlock();
++	return alive;
++}
++
++/*
++ * Copy @ksize bytes of @kbuf to a user buffer of @usize bytes: an older
++ * caller gets the fields it knows of, a newer one zeroes for the fields
++ * this kernel does not have yet.
++ */
++static int copy_stat_to_user(void __user *ubuf, size_t usize,
++			     const void *kbuf, size_t ksize)
++{
++	if (copy_to_user(ubuf, kbuf, min(usize, ksize)))
++		return -EFAULT;
++	if (usize > ksize && clear_user(ubuf + ksize, usize - ksize))
++		return -EFAULT;
++	return 0;
++}
++
++static void task_io_fill(struct task_io_stat *st,
++			 const struct task_io_accounting *acct)
++{
++	memset(st, 0, sizeof(*st));
++#ifdef CONFIG_TASK_XACCT
++	st->rchar = acct->rchar;
++	st->wchar = acct->wchar;
++	st->syscr = acct->syscr;
++	st->syscw = acct->syscw;
++	st->syscfs = acct->syscfs;
++#endif
++#ifdef CONFIG_TASK_IO_ACCOUNTING
++	st->read_bytes = acct->read_bytes;
++	st->write_bytes = acct->write_bytes;
++	st->cancelled_write_bytes = acct->cancelled_write_bytes;
++#endif
++}
++
++/*
++ * @pid: a process or thread ID in the caller's PID namespace, or 0 for the
++ *       calling process; a thread ID gives the counters of its process.
++ * @buf: filled with a struct task_io_stat of @size bytes.
++ * @flags: must be 0.
++ *
++ * Returns the size of struct task_io_stat this kernel knows, so a caller can
++ * tell which fields were filled in.
++ */
++SYSCALL_DEFINE4(task_io_stat, pid_t, pid, struct task_io_stat __user *, buf,
++		size_t, size, unsigned int, flags)
++{
++	struct task_io_accounting acct;
++	struct task_io_stat st;
++	struct task_struct *task;
++	bool alive;
++	int err;
++
++	BUILD_BUG_ON(sizeof(st) != TASK_IO_STAT_SIZE_VER0);
++
++	if (flags || pid < 0)
++		return -EINVAL;
++	if (size < TASK_IO_STAT_SIZE_VER0)
++		return -EINVAL;
++	if (size > PAGE_SIZE)
++		return -E2BIG;
++
++	if (pid) {
++		task = find_get_task_by_vpid(pid);
++		if (!task)
++			return -ESRCH;
++	} else {
++		task = get_task_struct(current);
++	}
++
++	/*
++	 * As /proc/<pid>/io: hold off a setuid exec between the check and the
++	 * read, so the counters of a process that just became privileged are
++	 * not read with the credentials of the one before.
++	 */
++	err = down_read_killable(&task->signal->exec_update_lock);
++	if (err)
++		goto out_put;
++	if (!ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)) {
++		err = -EPERM;
++		goto out_unlock;
++	}
++	alive = task_io_sum(task, &acct);
++out_unlock:
++	up_read(&task->signal->exec_update_lock);
++out_put:
++	put_task_struct(task);
++	if (err)
++		return err;
++	if (!alive)
++		return -ESRCH;
++
++	task_io_fill(&st, &acct);
++	err = copy_stat_to_user(buf, size, &st, sizeof(st));
++	return err ? err : sizeof(st);
++}
+-- 
+2.43.0
+

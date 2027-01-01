@@ -1,0 +1,98 @@
+From 172d000f6f493c9eda2f68f52a6cc6109bed863d Mon Sep 17 00:00:00 2001
+From: Ledgerline <ledgerline@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:39:36 +0700
+Subject: [PATCH 1/2] sched/xacct: count fsync and fdatasync calls per task
+
+Add syscfs to struct task_io_accounting: the number of fsync() and
+fdatasync() calls on a valid file descriptor, next to syscr and syscw.
+It is summed into signal->ioac when a thread exits, like the other
+character I/O counters.
+
+How often a program flushes to stable storage is the first thing to
+look at in a database or a message log, where group commit exists to
+make it rare. Today that takes strace or a tracer; this makes it a
+counter.
+
+Signed-off-by: Ledgerline <ledgerline@users.noreply.github.com>
+---
+ fs/sync.c                              | 2 ++
+ include/linux/sched/xacct.h            | 9 +++++++++
+ include/linux/task_io_accounting.h     | 2 ++
+ include/linux/task_io_accounting_ops.h | 1 +
+ 4 files changed, 14 insertions(+)
+
+diff --git a/fs/sync.c b/fs/sync.c
+index 67df255eb..2658892e4 100644
+--- a/fs/sync.c
++++ b/fs/sync.c
+@@ -17,6 +17,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/quotaops.h>
+ #include <linux/backing-dev.h>
++#include <linux/sched/xacct.h>
+ #include "internal.h"
+ 
+ #define VALID_FLAGS (SYNC_FILE_RANGE_WAIT_BEFORE|SYNC_FILE_RANGE_WRITE| \
+@@ -209,6 +210,7 @@ static int do_fsync(unsigned int fd, int datasync)
+ 	int ret = -EBADF;
+ 
+ 	if (fd_file(f)) {
++		inc_syscfs(current);
+ 		ret = vfs_fsync(fd_file(f), datasync);
+ 		fdput(f);
+ 	}
+diff --git a/include/linux/sched/xacct.h b/include/linux/sched/xacct.h
+index c078f0a94..9544c9d9d 100644
+--- a/include/linux/sched/xacct.h
++++ b/include/linux/sched/xacct.h
+@@ -28,6 +28,11 @@ static inline void inc_syscw(struct task_struct *tsk)
+ {
+ 	tsk->ioac.syscw++;
+ }
++
++static inline void inc_syscfs(struct task_struct *tsk)
++{
++	tsk->ioac.syscfs++;
++}
+ #else
+ static inline void add_rchar(struct task_struct *tsk, ssize_t amt)
+ {
+@@ -44,6 +49,10 @@ static inline void inc_syscr(struct task_struct *tsk)
+ static inline void inc_syscw(struct task_struct *tsk)
+ {
+ }
++
++static inline void inc_syscfs(struct task_struct *tsk)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_SCHED_XACCT_H */
+diff --git a/include/linux/task_io_accounting.h b/include/linux/task_io_accounting.h
+index 6f6acce06..1c98245a0 100644
+--- a/include/linux/task_io_accounting.h
++++ b/include/linux/task_io_accounting.h
+@@ -19,6 +19,8 @@ struct task_io_accounting {
+ 	u64 syscr;
+ 	/* # of write syscalls */
+ 	u64 syscw;
++	/* # of fsync and fdatasync syscalls */
++	u64 syscfs;
+ #endif /* CONFIG_TASK_XACCT */
+ 
+ #ifdef CONFIG_TASK_IO_ACCOUNTING
+diff --git a/include/linux/task_io_accounting_ops.h b/include/linux/task_io_accounting_ops.h
+index bb5498bcd..733ab62ae 100644
+--- a/include/linux/task_io_accounting_ops.h
++++ b/include/linux/task_io_accounting_ops.h
+@@ -97,6 +97,7 @@ static inline void task_chr_io_accounting_add(struct task_io_accounting *dst,
+ 	dst->wchar += src->wchar;
+ 	dst->syscr += src->syscr;
+ 	dst->syscw += src->syscw;
++	dst->syscfs += src->syscfs;
+ }
+ #else
+ static inline void task_chr_io_accounting_add(struct task_io_accounting *dst,
+-- 
+2.43.0
+

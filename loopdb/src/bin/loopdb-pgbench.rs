@@ -1,7 +1,7 @@
 //! Commit throughput of loopdb-server over the PostgreSQL protocol.
 //!
 //! ```text
-//! loopdb-pgbench [--addr 127.0.0.1:5433] [--mode autocommit|batch|txn] \
+//! loopdb-pgbench [--addr 127.0.0.1:5433] [--mode autocommit|batch|txn|pipeline] \
 //!     <seconds> <connections...>
 //! loopdb-pgbench [--addr ...] --setup
 //! ```
@@ -11,12 +11,16 @@
 //! - `autocommit`: `INSERT ...` alone, one round trip, the server's implicit
 //!   transaction;
 //! - `batch`: `BEGIN; INSERT ...; COMMIT` in one message, one round trip;
-//! - `txn`: `BEGIN`, `INSERT ...`, `COMMIT` as three messages: the
-//!   transaction holds the writer slot across two network round trips.
+//! - `txn`: `BEGIN`, `INSERT ...`, `COMMIT` as three messages, each sent
+//!   after the previous reply: the transaction holds the writer slot (taken
+//!   at the INSERT) across a network round trip;
+//! - `pipeline`: the same three messages in one write(2), without waiting
+//!   (libpq's pipeline mode, with simple queries): the server finds COMMIT
+//!   already buffered, and answers all three in one write(2).
 //!
 //! Latency is from sending the first message to the COMMIT's ReadyForQuery.
 //! Errors (a busy writer slot, say) are counted, not retried. See
-//! docs/kernel/03-ebpf-fsync-latency.md §12.
+//! docs/kernel/03-ebpf-fsync-latency.md §12 and §13.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -72,12 +76,26 @@ impl Conn {
 
     /// One simple query message; the first error of its statements.
     fn query(&mut self, sql: &str) -> std::io::Result<Option<String>> {
-        let mut m = vec![b'Q'];
-        m.extend_from_slice(&((sql.len() + 5) as i32).to_be_bytes());
-        m.extend_from_slice(sql.as_bytes());
-        m.push(0);
+        self.pipeline(&[sql])
+    }
+
+    /// One simple query message per statement, all in one write(2), then
+    /// every reply; the first error.
+    fn pipeline(&mut self, sqls: &[&str]) -> std::io::Result<Option<String>> {
+        let mut m = Vec::new();
+        for sql in sqls {
+            m.push(b'Q');
+            m.extend_from_slice(&((sql.len() + 5) as i32).to_be_bytes());
+            m.extend_from_slice(sql.as_bytes());
+            m.push(0);
+        }
         self.s.write_all(&m)?;
-        self.until_ready()
+        let mut err = None;
+        for _ in sqls {
+            let e = self.until_ready()?;
+            err = err.or(e);
+        }
+        Ok(err)
     }
 }
 
@@ -86,6 +104,7 @@ enum Mode {
     Autocommit,
     Batch,
     Txn,
+    Pipeline,
 }
 
 fn main() {
@@ -103,6 +122,7 @@ fn main() {
                     "autocommit" => Mode::Autocommit,
                     "batch" => Mode::Batch,
                     "txn" => Mode::Txn,
+                    "pipeline" => Mode::Pipeline,
                     m => panic!("unknown mode {m}"),
                 }
             }
@@ -137,6 +157,7 @@ fn main() {
         Mode::Autocommit => "autocommit",
         Mode::Batch => "batch",
         Mode::Txn => "txn",
+        Mode::Pipeline => "pipeline",
     };
     println!("mode {mode_name}");
     println!("conns  commits/s   p50 ms   p99 ms  commits  errors");
@@ -170,6 +191,7 @@ fn main() {
                                     .query("BEGIN")
                                     .and_then(|e| Ok(e.or(conn.query(&insert)?)))
                                     .and_then(|e| Ok(e.or(conn.query("COMMIT")?))),
+                                Mode::Pipeline => conn.pipeline(&["BEGIN", &insert, "COMMIT"]),
                             }
                             .expect("connection lost");
                             match err {

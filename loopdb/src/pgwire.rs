@@ -468,7 +468,7 @@ impl Connection {
                     self.ready()?;
                     Ok(())
                 }
-                b'X' => return Ok(()),
+                b'X' => return self.wr.flush(), // replies held back by ready()
                 other => Err(Error::sql(
                     "08P01",
                     format!("unsupported message type '{}'", other as char),
@@ -745,7 +745,12 @@ impl Connection {
         let status = [self.session.status()];
         self.send(b'Z', &status)?;
         // The only place we flush in the normal flow: one write(2) per
-        // round trip instead of one per message.
+        // round trip instead of one per message. A pipelining client has
+        // already sent its next message: answer that first, and send both
+        // replies in one write(2).
+        if complete_message(self.rd.buffer()) {
+            return Ok(());
+        }
         self.wr.flush()
     }
 
@@ -777,6 +782,17 @@ impl Connection {
         b.push(0);
         self.send(b'E', &b)
     }
+}
+
+/// Whether `buf` starts with a whole message (tag, length, body). Only then
+/// may a reply wait in the write buffer: the next read will not block, so
+/// the reply cannot be stuck behind a client that waits for it.
+fn complete_message(buf: &[u8]) -> bool {
+    let Some(len) = buf.get(1..5) else {
+        return false;
+    };
+    let len = i32::from_be_bytes(len.try_into().unwrap());
+    len >= 4 && buf.len() - 1 >= len as usize
 }
 
 fn utf8(b: &[u8]) -> Result<&str, Error> {
@@ -915,5 +931,29 @@ impl Msg<'_> {
             .map_err(|_| Error::sql("22021", "invalid byte sequence for encoding \"UTF8\""))?;
         self.pos += end + 1;
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete_message;
+
+    #[test]
+    fn a_reply_waits_only_for_a_whole_buffered_message() {
+        let q = |body: &[u8]| {
+            let mut m = vec![b'Q'];
+            m.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+            m.extend_from_slice(body);
+            m
+        };
+        let whole = q(b"COMMIT\0");
+        assert!(complete_message(&whole));
+        assert!(complete_message(&[whole.clone(), q(b"x")].concat()));
+        assert!(complete_message(&[b'S', 0, 0, 0, 4])); // Sync: no body
+        assert!(!complete_message(&[]));
+        assert!(!complete_message(&whole[..4])); // length not all there
+        assert!(!complete_message(&whole[..whole.len() - 1])); // body short
+        assert!(!complete_message(&[b'Q', 0, 0, 0, 3])); // invalid length
+        assert!(!complete_message(&[b'Q', 0xff, 0xff, 0xff, 0xff])); // negative
     }
 }

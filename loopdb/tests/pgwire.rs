@@ -382,3 +382,86 @@ fn server_stops_when_the_database_breaks() {
     let r = other.query("SELECT 1");
     assert_eq!(r[0].error_code(), "57P02");
 }
+
+/// Simple-query messages back to back, as one write(2) of a pipelining client.
+fn pipeline(sqls: &[&str]) -> Vec<u8> {
+    let mut w = Vec::new();
+    for sql in sqls {
+        let mut b = Vec::new();
+        cstr(&mut b, sql);
+        w.push(b'Q');
+        w.extend_from_slice(&((b.len() + 4) as i32).to_be_bytes());
+        w.extend_from_slice(&b);
+    }
+    w
+}
+
+#[test]
+fn pipelined_queries_are_answered_in_order() {
+    let dir = TempDir::new("wire-pipeline");
+    let port = start(&dir, 8);
+    let (mut c, _) = Client::connect(port, false);
+    c.query("CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    c.s.write_all(&pipeline(&[
+        "BEGIN",
+        "INSERT INTO t VALUES (1)",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO t VALUES (1)", // duplicate: the transaction fails
+        "COMMIT",
+        "SELECT count(*) FROM t",
+    ]))
+    .unwrap();
+    let mut replies: Vec<Vec<Msg>> = (0..7).map(|_| c.until_ready()).collect();
+    let status: Vec<u8> = replies.iter().map(|r| r.last().unwrap().body[0]).collect();
+    assert_eq!(status, b"TTITEII");
+    assert_eq!(tags(&replies[4]), "EZ");
+    assert_eq!(replies[4][0].error_code(), "23505");
+    let count = replies.pop().unwrap();
+    assert_eq!(tags(&count), "TDCZ");
+    assert_eq!(count[1].data_row(), vec![Some("1".into())]);
+}
+
+#[test]
+fn terminate_after_a_pipeline_still_sends_every_reply() {
+    let dir = TempDir::new("wire-pipeline-x");
+    let port = start(&dir, 8);
+    let (mut c, _) = Client::connect(port, false);
+    let mut w = pipeline(&["SELECT 1", "SELECT 2"]);
+    w.extend_from_slice(&[b'X', 0, 0, 0, 4]);
+    c.s.write_all(&w).unwrap();
+    // ready() held both replies back (the next message was buffered); the
+    // Terminate must flush them before the connection closes.
+    let mut all = Vec::new();
+    c.s.read_to_end(&mut all).unwrap();
+    let mut msgs = Vec::new();
+    let mut rest = &all[..];
+    while !rest.is_empty() {
+        let len = i32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        msgs.push(Msg {
+            tag: rest[0],
+            body: rest[5..1 + len].to_vec(),
+        });
+        rest = &rest[1 + len..];
+    }
+    assert_eq!(tags(&msgs), "TDCZTDCZ");
+    assert_eq!(msgs[5].data_row(), vec![Some("2".into())]);
+}
+
+#[test]
+fn a_reply_is_not_held_for_a_half_sent_message() {
+    let dir = TempDir::new("wire-pipeline-half");
+    let port = start(&dir, 8);
+    let (mut c, _) = Client::connect(port, false);
+    let mut w = pipeline(&["SELECT 1"]);
+    let next = pipeline(&["SELECT 2"]);
+    w.extend_from_slice(&next[..3]); // the next message, cut inside its length
+    c.s.write_all(&w).unwrap();
+    // Holding the first reply until the second message completes would
+    // deadlock a client that sends the rest only after the reply.
+    c.s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(tags(&c.until_ready()), "TDCZ");
+    c.s.write_all(&next[3..]).unwrap();
+    let r = c.until_ready();
+    assert_eq!(r[1].data_row(), vec![Some("2".into())]);
+}

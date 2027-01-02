@@ -462,6 +462,53 @@ Không có độ trễ thì RAM disk gần như không gom được gì (1,00–
 
 **Giới hạn của phép đo.** Client và server chạy cùng máy ảo, tranh nhau 4 vCPU, và kernel là bản debug (KASAN, lockdep). Nên 0,4 ms là cận trên của chi phí SQL+TCP, và con số cho `txn` phụ thuộc vào cách lập lịch. Khoảng dao động lớn (ví dụ 192–573 commit/s) là do đĩa host, nên chỉ nên so trung vị của các cấu hình đo xen kẽ nhau.
 
+## 13. Pipeline: không giữ slot ghi qua mạng
+
+§12.4 cho thấy `txn` mất một nửa throughput vì slot ghi bị giữ qua một round trip. Ý đầu tiên là cho server "đọc trước" message kế tiếp. Nhưng với client `txn` thì không có gì để đọc trước: client chờ câu trả lời của `INSERT` rồi mới gửi `COMMIT`. Nên trong lúc server giữ slot, `COMMIT` chưa hề có trong socket. Không thay đổi nào ở server giúp được client đó, trừ khi đổi ngữ nghĩa, ví dụ chạy `INSERT` mà không lấy slot rồi kiểm xung đột lúc `COMMIT` (concurrency lạc quan, xem bài tập 6).
+
+Thứ giúp được là **client không chờ**: gửi `BEGIN`, `INSERT`, `COMMIT` thành ba message trong một `write`, như pipeline mode của libpq. Khi server chạy `INSERT` thì `COMMIT` đã nằm trong `BufReader`, nên slot không còn phải chờ mạng.
+
+Phía server, việc còn lại là trả lời cho gọn. Trước đây `ready()` luôn flush, nên một pipeline ba câu lệnh tốn ba lần `send()`. Giờ nó bỏ qua flush nếu **trọn một message kế tiếp** đã nằm trong bộ đệm đọc ([loopdb 08 §6.3](../loopdb/08-pg-wire-protocol.md)), và cả ba câu trả lời đi chung một lần `send()`. Điều kiện phải là "trọn một message": chỉ khi đó lần đọc kế tiếp mới chắc chắn không chặn, nên không có câu trả lời nào bị kẹt lại trong lúc thread ngủ trong `recv()`. Test `a_reply_is_not_held_for_a_half_sent_message` cắt message thứ hai giữa chừng. Nới điều kiện thành "bộ đệm còn byte" thì nó treo.
+
+`loopdb-pgbench --mode pipeline` gửi đúng pipeline đó.
+
+### 13.1. Số syscall
+
+Đếm bằng `strace -f -e trace=sendto,pwrite64` trên WSL (Linux 6.6), 8 kết nối, 2 giây. Rust gửi trên socket bằng `sendto`, nên `syscw` trong `/proc/<pid>/io` (chỉ đếm `write`/`pwrite`) không thấy chúng.
+
+| server | kiểu | `sendto` / giao dịch | `pwrite64` / giao dịch |
+|---|---|---|---|
+| trước (`f230fa5`) | txn | 3,01 | 1,02 |
+| trước | pipeline | **3,01** | 1,02 |
+| trước | batch | 1,00 | 1,02 |
+| sau | txn | 3,01 | 1,02 |
+| sau | pipeline | **1,00** | 1,02 |
+| sau | batch | 1,00 | 1,02 |
+
+`pwrite64` là một lần append WAL mỗi commit, không đổi.
+
+### 13.2. Throughput trong QEMU
+
+[groupcommit.sh](../../kernel/ebpf/test/groupcommit.sh) với `BENCH=server MODES="txn pipeline batch"`, 4 lượt × 5 giây, xen kẽ như §12. fsync của host lần này khoảng 7 ms. Không lỗi nào ở cả 72 lượt.
+
+| FS | conn | txn | pipeline | batch | commit/fsync (txn / pipeline) |
+|---|---|---|---|---|---|
+| virtio | 1 | 114 | 124 | 123 | 1,00 / 1,00 |
+| virtio | 8 | 387 (p50 17,8 ms) | 530 (13,8 ms) | 532 (14,0 ms) | 3,96 / 3,99 |
+| virtio | 64 | 1.132 (p50 50,9 ms) | **2.258** (22,5 ms) | 2.715 (19,3 ms) | **8,79 / 25,2** |
+| RAM disk | 1 | 562 | **1.186** | 1.186 | 1 / 1 |
+| RAM disk | 8 | 1.500 | 2.784 | 2.954 | 1 / 1,06 |
+| RAM disk | 64 | 1.432 | 2.922 | 2.730 | 1 / 1,06 |
+
+### 13.3. Đọc kết quả
+
+- **Pipeline ngang `batch`.** Hai kiểu chạy cùng ba câu lệnh, cùng một round trip, và cùng một `send()` mỗi giao dịch. Chênh lệch giữa chúng (ví dụ 2.258 so với 2.715 ở virtio, 64 kết nối) nằm trong khoảng dao động (2.011–2.910 so với 2.010–2.948).
+- **Gấp đôi `txn` ở 64 kết nối, và nhóm lại to như `autocommit`** (25 so với 8,8 commit mỗi fsync). Slot ghi không còn bị giữ qua mạng, nên trong một fsync có đủ giao dịch đi qua slot.
+- **1 kết nối trên RAM disk: gấp đôi.** Ba round trip còn một, nên độ trễ p50 giảm từ 1,54 xuống 0,71 ms.
+- **Phần nào là của server?** Lợi về throughput phần lớn đến từ việc client không chờ. Server cũ cũng chạy được pipeline, vì nó đã đọc qua `BufReader`, chỉ là tốn ba lần `send()`. Thay đổi ở server cắt hai phần ba số `sendto` (§13.1), và làm pipeline nhiều câu lệnh tốn đúng bằng `batch`. Throughput trong QEMU chỉ đo với server mới. Nên đừng gán mức gấp đôi cho thay đổi ở server.
+
+Bài học: thứ làm `txn` chậm là **client chờ trong lúc giữ khóa**. Server chỉ làm cho việc không chờ bớt tốn kém. Đây là lý do driver hiện đại có pipeline (libpq 14, JDBC batch, `asyncpg`), và PostgreSQL khuyên dồn giao dịch ngắn vào một round trip.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
@@ -473,11 +520,13 @@ Không có độ trễ thì RAM disk gần như không gom được gì (1,00–
 7. Lần đo `commit_delay` đầu tiên cho thấy 1 thread "nhanh hơn 74%" với độ trễ 1 ms, dù leader không bao giờ chờ. Giải thích, và nói vì sao đo xen kẽ sửa được lỗi đó mà lặp nhiều lần hơn thì không.
 8. Ở §12.2, `txn` với 64 kết nối cho 12,8 commit mỗi fsync trên đĩa virtio, nhưng `batch` cho 28,9, dù cả hai chạy cùng ba câu lệnh. Dùng thời gian giữ slot để giải thích. Vì sao throughput của `txn` gần như bằng nhau trên virtio và trên RAM disk?
 9. Trên RAM disk, 1 kết nối `autocommit` đạt 1.393 commit/s còn `engine` 2.957, nhưng ở 8 kết nối thì hai bên ngang nhau. Phần nào của 0,4 ms chạy song song được giữa các kết nối, và phần nào không?
+10. Vì sao server không thể "đọc trước" `COMMIT` cho client `txn`? Điều kiện nào ở `ready()` giữ cho pipeline không bao giờ treo, và test nào bắt được điều kiện sai?
 
 ## Bài tập
 
 1. **libbpf và CO-RE.** Viết lại chương trình bằng C (`SEC("tracepoint/syscalls/sys_enter_fsync")`), biên dịch bằng `clang -target bpf -g`, sinh skeleton bằng `bpftool gen skeleton`, nạp bằng libbpf. Kernel cần `CONFIG_DEBUG_INFO_BTF` (và `pahole` khi build). So số lệnh BPF của hai bản (`bpftool prog dump xlated`).
 2. **Tên file.** Thêm một kprobe (hay `fentry`, cần BTF) trên `vfs_fsync_range(struct file *file, ...)`, đọc `file->f_path.dentry->d_name.name` bằng `bpf_probe_read_kernel_str`, và đưa tên file vào sự kiện. Vì sao offset của các trường đó là vấn đề nếu không có CO-RE?
 3. **Chi phí.** Đo 100.000 lần `fdatasync` trên tmpfs (gần như không làm gì) có và không có fsynclat, với JIT và trình thông dịch. Chi phí mỗi lần gọi là bao nhiêu ns? So với `bpf_stats_enabled` (`run_time_ns` trong `bpftool prog show`).
-4. **Group commit của loopdb.** (Đã làm: §10–§12.) Tiếp theo: sửa `txn` ở §12.4 mà không đổi client. Ví dụ server đọc trước message kế tiếp nếu nó đã nằm trong socket. Hoặc thử một tải vòng mở: client gửi theo tốc độ cố định, như `pgbench --rate`. Trên đó `commit_delay` có lợi hơn không?
+4. **Group commit của loopdb.** (Đã làm: §10–§13.) Tiếp theo: thử một tải vòng mở, với client gửi theo tốc độ cố định như `pgbench --rate`. Trên đó `commit_delay` có lợi hơn không?
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?
+6. **Concurrency lạc quan cho `txn`.** Chạy `INSERT` của một giao dịch tường minh vào một bộ đệm riêng, không lấy slot ghi. Chỉ lấy slot ở `COMMIT`, kiểm xem các trang, khóa đã đọc có bị giao dịch khác đổi không, rồi append. Xung đột thì trả `40001`. So throughput của `txn` ở 64 kết nối với §13.2. Những lỗi nào (ví dụ `23505` trùng khóa) giờ phải đợi đến `COMMIT` mới báo được, và vì sao điều đó làm khó ứng dụng?

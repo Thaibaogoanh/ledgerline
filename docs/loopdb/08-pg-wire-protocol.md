@@ -177,6 +177,14 @@ Mỗi syscall tốn cỡ 100 ns tới vài µs (chuyển chế độ user → ke
 
 Một vòng hỏi đáp vì thế tốn khoảng 2 syscall mạng thay vì khoảng 10.
 
+**Nhiều `ReadyForQuery` trong một lần gửi.** Client pipeline không chỉ gửi năm message của một câu lệnh. Nó có thể gửi nhiều câu lệnh liền nhau (`BEGIN`, `INSERT`, `COMMIT` thành ba message `Q` trong một `write`, như pipeline mode của libpq), rồi mới đọc. Khi đó `ready()` không flush nếu trong `BufReader` **đã có trọn một message kế tiếp** (`complete_message`). Server trả lời message đó trước, và các câu trả lời đi chung một `send()`. Đo bằng `strace` với 8 kết nối: từ 3,0 xuống 1,00 `sendto` mỗi giao dịch ([kernel 03 §13](../kernel/03-ebpf-fsync-latency.md)).
+
+Vì sao phải là message **trọn vẹn**, chứ không chỉ "bộ đệm còn byte":
+- lần đọc kế tiếp chắc chắn không chặn, nên không bao giờ có câu trả lời nằm trong bộ đệm ghi trong lúc thread ngủ trong `recv()`;
+- nếu chỉ có nửa message, client có thể đang chờ câu trả lời rồi mới gửi nốt phần còn lại. Giữ câu trả lời lại thì cả hai bên chờ nhau mãi.
+
+Test `a_reply_is_not_held_for_a_half_sent_message` cắt message thứ hai giữa trường độ dài. Đổi điều kiện thành "bộ đệm không rỗng" thì test đó treo, và hết hạn sau 10 giây. `Terminate` (`X`) flush trước khi đóng, để các câu trả lời đã giữ lại không bị mất. Thứ tự và trạng thái giao dịch của một pipeline được kiểm bởi `pipelined_queries_are_answered_in_order`.
+
 ### 6.4 `TCP_NODELAY`: Nagle và delayed ACK
 
 - **Nagle** (RFC 896) giữ các gói nhỏ lại khi còn dữ liệu chưa được ACK, để gom thành gói lớn.

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * fsynclat [-p PID] [-m MIN_US] [-d SECONDS]
+ * fsynclat [-w] [-p PID] [-m MIN_US] [-d SECONDS]
  *
  * Trace fsync() and fdatasync() for SECONDS (default: until Ctrl-C), print
  * each call slower than MIN_US microseconds as it ends, then a latency
- * histogram per call. -p: only process PID. Needs CAP_BPF and CAP_PERFMON
- * (or root).
+ * histogram per call. -p: only process PID. -w: pwrite64() too, in two
+ * histograms: while no fsync/fdatasync ran, and while one did. Needs
+ * CAP_BPF and CAP_PERFMON (or root).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -27,7 +28,9 @@ static void on_signal(int sig)
 	__atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
 }
 
-static const char *const op_name[FL_OPS] = { "fsync", "fdatasync" };
+static const char *const op_name[FL_OPS] = {
+	"fsync", "fdatasync", "pwrite", "pwrite_during_sync",
+};
 
 static void print_event(const struct fl_event *e, void *arg)
 {
@@ -76,8 +79,11 @@ int main(int argc, char **argv)
 	struct fl *fl;
 	int c, op;
 
-	while ((c = getopt(argc, argv, "p:m:d:h")) != -1) {
+	while ((c = getopt(argc, argv, "wp:m:d:h")) != -1) {
 		switch (c) {
+		case 'w':
+			cfg.pwrite = 1;
+			break;
 		case 'p':
 			cfg.tgid = strtoul(optarg, NULL, 10);
 			break;
@@ -88,7 +94,8 @@ int main(int argc, char **argv)
 			seconds = strtol(optarg, NULL, 10);
 			break;
 		default:
-			fprintf(stderr, "usage: %s [-p PID] [-m MIN_US] [-d SECONDS]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-w] [-p PID] [-m MIN_US] [-d SECONDS]\n",
+				argv[0]);
 			return 2;
 		}
 	}
@@ -100,7 +107,8 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	/* Attached: from here on every call is seen. */
-	fprintf(stderr, "Tracing fsync and fdatasync... Ctrl-C to end.\n");
+	fprintf(stderr, "Tracing fsync and fdatasync%s... Ctrl-C to end.\n",
+		cfg.pwrite ? " and pwrite64" : "");
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	end.tv_sec += seconds;
 	if (cfg.min_ns != UINT64_MAX)
@@ -124,7 +132,7 @@ int main(int argc, char **argv)
 		fl_close(fl);
 		return 1;
 	}
-	for (op = 0; op < FL_OPS; op++)
+	for (op = 0; op < (cfg.pwrite ? FL_OPS : FL_PWRITE); op++)
 		print_hist(op_name[op], st.hist[op], st.calls[op], st.ns[op]);
 	printf("\nerrors %llu, slow events dropped %llu, calls not tracked %llu\n",
 	       (unsigned long long)st.errors, (unsigned long long)st.dropped,

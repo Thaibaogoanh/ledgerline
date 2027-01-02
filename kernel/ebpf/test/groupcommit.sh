@@ -23,16 +23,20 @@ FSES=${FSES:-virtio ram}
 THREADS=${THREADS:-1 8 64}
 DELAYS=${DELAYS:-0}
 SIBLINGS=${SIBLINGS:-5}
-# engine: loopdb-bench in one process; server: loopdb-server + loopdb-pgbench.
+# engine: loopdb-bench in one process; server: loopdb-server + loopdb-pgbench;
+# pwrite: test/pwbench.c alone, append/overwrite x with/without a sync thread.
 BENCH=${BENCH:-engine}
 # With BENCH=server: engine is loopdb-bench, the rest are loopdb-pgbench --mode.
 MODES=${MODES:-engine autocommit batch txn}
 # Rows of the accounts table for the update modes.
 ACCOUNTS=${ACCOUNTS:-20000}
+# 1: fsynclat -w, pwrite64 latency too (docs/kernel/03 §15).
+PWRITE=${PWRITE:-0}
 
 make -s -C "$KDIR" headers_install INSTALL_HDR_PATH="$work/hdr"
 gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
   -o "$work/fsynclat" "$src/main.c" "$src/fsynclat.c"
+gcc -O2 -Wall -Wextra -Werror -static -pthread -o "$work/pwbench" "$here/pwbench.c"
 # The guest has no libc: link the benchmark statically.
 (cd "$LOOPDB" && RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$work/target" \
   cargo build --release -q --bin loopdb-bench --bin loopdb-server \
@@ -45,11 +49,11 @@ for app in sh mount mkdir cat printf grep dmesg sleep tail head poweroff echo \
   ln -s busybox "$work/root/bin/$app"
 done
 rel="$work/target/x86_64-unknown-linux-gnu/release"
-cp "$work/fsynclat" "$rel/loopdb-bench" "$rel/loopdb-server" "$rel/loopdb-pgbench" "$work/root/"
+cp "$work/fsynclat" "$work/pwbench" "$rel/loopdb-bench" "$rel/loopdb-server" "$rel/loopdb-pgbench" "$work/root/"
 cp "$here/groupcommit-init.sh" "$work/root/init"
 chmod +x "$work/root/init"
-printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\nACCOUNTS=%s\n' \
-  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" "$ACCOUNTS" \
+printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\nACCOUNTS=%s\nPWRITE=%s\n' \
+  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" "$ACCOUNTS" "$PWRITE" \
   > "$work/root/params"
 (cd "$work/root" && find . | cpio -o -H newc --quiet | gzip) > "$work/initramfs.gz"
 

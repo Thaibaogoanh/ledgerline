@@ -10,6 +10,12 @@
  *   sys_exit_fsync, sys_exit_fdatasync: take that entry out, add the
  *     latency to a log2 histogram in the per-CPU "stats" array, and if the
  *     call was slow enough, write an fl_event to the "events" ring buffer.
+ *
+ * With fl_config.pwrite, two more on sys_enter/exit_pwrite64, and a shared
+ * (not per-CPU) "sync" array: fsync/fdatasync calls running, and begun so
+ * far, updated with atomic adds by the sync programs. A pwrite is
+ * FL_PWRITE_SYNC if a sync was running when it began, or the "begun" count
+ * moved before it ended.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -43,6 +49,8 @@
 #define ST(sz, d, o, i)	INSN(BPF_ST | (sz) | BPF_MEM, d, 0, o, i)
 #define CALL(f)		INSN(BPF_JMP | BPF_CALL, 0, 0, 0, f)
 #define EXIT()		INSN(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+/* *(u64 *)(d + o) += s, atomically: other CPUs update the same value. */
+#define ATOMIC_ADD(d, s, o) INSN(BPF_STX | BPF_DW | BPF_ATOMIC, d, s, o, BPF_ADD)
 
 enum { R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10 };
 
@@ -136,17 +144,34 @@ struct fl_kcfg {
 
 /* Stack slots (offsets from r10, the frame pointer). */
 #define S_TS	(-24)	/* enter: the value of "start": ts, */
-#define S_FDOP	(-16)	/*   then fd | op << 32 */
+#define S_FDOP	(-16)	/*   then fd | op << 32, */
+#define S_SEQ	(-8)	/*   then syncs begun (pwrite; 0 for a sync) */
 #define S_KEY	(-32)	/* enter: pid_tgid, key of "start" */
 #define X_START	(-16)	/* exit: the entry's ts and fd_op, copied before */
 #define X_FDOP	(-24)	/*   the entry is deleted */
 #define S_SLOT	(-36)	/* u32 key of "stats" */
 #define S_CFG	(-40)	/* u32 key of "config" */
 #define S_XKEY	(-8)	/* exit: pid_tgid, key of "start" */
+#define X_SEQ	(-48)	/* exit: the entry's syncs begun */
+
+/* "sync" map value: syncs running, syncs begun. */
+#define SYNC_RUNNING	0
+#define SYNC_BEGUN	8
 
 struct maps {
-	int config, start, stats, events;
+	int config, start, stats, events, sync;
 };
+
+/* r0 = &sync[0], or jump to out (never, for an array). Uses r1-r5. */
+static void lookup_sync(struct prog *p, const struct maps *m, int out)
+{
+	emit(p, ST(BPF_W, R10, S_CFG, 0));
+	emit(p, MOV_REG(R2, R10));
+	emit(p, ALU_IMM(BPF_ADD, R2, S_CFG));
+	ld_map(p, R1, m->sync);
+	emit(p, CALL(BPF_FUNC_map_lookup_elem));
+	jump(p, JMP_IMM(BPF_JEQ, R0, 0), out);
+}
 
 /*
  * stats[slot] += val, on this CPU. slot is a register (slot_reg) or an
@@ -194,9 +219,10 @@ static void ld_field(struct prog *p, int dst, int off, int size)
 }
 
 /*
- * The enter program for op. variant 1 drops the NULL check of the config
- * lookup (the verifier rejects it); variant 3 reads a stack slot before
- * writing it (rejected, unless the loader has CAP_PERFMON).
+ * The enter program for op (FL_FSYNC, FL_FDATASYNC or FL_PWRITE). variant 1
+ * drops the NULL check of the config lookup (the verifier rejects it);
+ * variant 3 reads a stack slot before writing it (rejected, unless the
+ * loader has CAP_PERFMON).
  */
 static int enter_prog(struct prog *p, const struct maps *m, int op,
 		      int fd_off, int fd_size, int variant)
@@ -213,6 +239,20 @@ static int enter_prog(struct prog *p, const struct maps *m, int op,
 	emit(p, ALU_IMM(BPF_RSH, R2, 32));
 	jump(p, JMP_REG(BPF_JNE, R1, R2), out);
 	here(p, track);
+	/* r8 = the op to record; S_SEQ = syncs begun so far (pwrite only). */
+	emit(p, MOV_IMM(R8, op));
+	emit(p, ST(BPF_DW, R10, S_SEQ, 0));
+	if (op == FL_PWRITE) {
+		int idle = new_label(p);
+
+		lookup_sync(p, m, out);
+		emit(p, LDX(BPF_DW, R1, R0, SYNC_BEGUN));
+		emit(p, STX(BPF_DW, R10, R1, S_SEQ));
+		emit(p, LDX(BPF_DW, R1, R0, SYNC_RUNNING));
+		jump(p, JMP_IMM(BPF_JEQ, R1, 0), idle);
+		emit(p, MOV_IMM(R8, FL_PWRITE_SYNC));
+		here(p, idle);
+	}
 	emit(p, CALL(BPF_FUNC_ktime_get_ns));
 	emit(p, STX(BPF_DW, R10, R0, S_TS));
 	ld_field(p, R1, fd_off, fd_size);
@@ -223,7 +263,7 @@ static int enter_prog(struct prog *p, const struct maps *m, int op,
 	 */
 	emit(p, ALU_IMM(BPF_LSH, R1, 32));
 	emit(p, ALU_IMM(BPF_RSH, R1, 32));
-	emit(p, MOV_IMM(R2, op));
+	emit(p, MOV_REG(R2, R8));
 	emit(p, ALU_IMM(BPF_LSH, R2, 32));
 	emit(p, ALU_REG(BPF_OR, R1, R2));
 	emit(p, STX(BPF_DW, R10, R1, S_FDOP));
@@ -237,7 +277,24 @@ static int enter_prog(struct prog *p, const struct maps *m, int op,
 	emit(p, ALU_IMM(BPF_ADD, R3, S_TS));
 	emit(p, MOV_IMM(R4, BPF_ANY));
 	emit(p, CALL(BPF_FUNC_map_update_elem));
-	jump(p, JMP_IMM(BPF_JEQ, R0, 0), out);
+	{
+		int full = new_label(p);
+
+		jump(p, JMP_IMM(BPF_JNE, R0, 0), full);
+		if (op != FL_PWRITE) {
+			/*
+			 * Tracked: count it as running until its exit finds
+			 * the entry. Untracked syncs are not counted at all,
+			 * so the count cannot drift.
+			 */
+			lookup_sync(p, m, out);
+			emit(p, MOV_IMM(R1, 1));
+			emit(p, ATOMIC_ADD(R0, R1, SYNC_RUNNING));
+			emit(p, ATOMIC_ADD(R0, R1, SYNC_BEGUN));
+		}
+		jump(p, JA(), out);
+		here(p, full);
+	}
 	/* "start" is full: this call is not measured, but it is counted. */
 	add_stat(p, m, 0, FL_UNTRACKED, 0, 1);
 	here(p, out);
@@ -246,9 +303,12 @@ static int enter_prog(struct prog *p, const struct maps *m, int op,
 	return finish(p);
 }
 
-/* variant 2 never submits the record it reserved: the verifier rejects it. */
+/*
+ * The exit program of a sync (pwrite 0) or of pwrite64 (pwrite 1).
+ * variant 2 never submits the record it reserved: the verifier rejects it.
+ */
 static int exit_prog(struct prog *p, const struct maps *m, int ret_off, int ret_size,
-		     int variant)
+		     int pwrite, int variant)
 {
 	int out = new_label(p), noerr = new_label(p), got = new_label(p);
 	static const int shifts[] = { 32, 16, 8, 4, 2, 1 };
@@ -268,10 +328,36 @@ static int exit_prog(struct prog *p, const struct maps *m, int ret_off, int ret_
 	emit(p, STX(BPF_DW, R10, R1, X_START));
 	emit(p, LDX(BPF_DW, R1, R0, 8));
 	emit(p, STX(BPF_DW, R10, R1, X_FDOP));
+	emit(p, LDX(BPF_DW, R1, R0, 16));
+	emit(p, STX(BPF_DW, R10, R1, X_SEQ));
 	ld_map(p, R1, m->start);
 	emit(p, MOV_REG(R2, R10));
 	emit(p, ALU_IMM(BPF_ADD, R2, S_XKEY));
 	emit(p, CALL(BPF_FUNC_map_delete_elem));
+	if (pwrite) {
+		/* A sync began since: this pwrite overlapped it. */
+		int same = new_label(p);
+
+		lookup_sync(p, m, same);
+		emit(p, LDX(BPF_DW, R1, R0, SYNC_BEGUN));
+		emit(p, LDX(BPF_DW, R2, R10, X_SEQ));
+		jump(p, JMP_REG(BPF_JEQ, R1, R2), same);
+		emit(p, LDX(BPF_DW, R1, R10, X_FDOP));
+		emit(p, ALU_IMM(BPF_LSH, R1, 32));	/* keep the fd */
+		emit(p, ALU_IMM(BPF_RSH, R1, 32));
+		emit(p, MOV_IMM(R2, FL_PWRITE_SYNC));
+		emit(p, ALU_IMM(BPF_LSH, R2, 32));
+		emit(p, ALU_REG(BPF_OR, R1, R2));
+		emit(p, STX(BPF_DW, R10, R1, X_FDOP));
+		here(p, same);
+	} else {
+		int gone = new_label(p);
+
+		lookup_sync(p, m, gone);
+		emit(p, MOV_IMM(R1, -1));
+		emit(p, ATOMIC_ADD(R0, R1, SYNC_RUNNING));
+		here(p, gone);
+	}
 	emit(p, CALL(BPF_FUNC_ktime_get_ns));
 	emit(p, LDX(BPF_DW, R1, R10, X_START));
 	emit(p, ALU_REG(BPF_SUB, R0, R1));
@@ -531,17 +617,22 @@ static int possible_cpus(void)
 
 /* ---- The library ----------------------------------------------------- */
 
+#define MAX_PROGS 6
+
 struct fl {
 	struct maps m;
-	int prog[4], perf[4];
+	int prog[MAX_PROGS], perf[MAX_PROGS];
+	int nprog;
 	int epoll;
 	int cpus;
 	size_t rb_size, page;
 	void *cons, *prod;	/* consumer page; producer page + data twice */
 };
 
-static const char *const events[4] = {
-	"sys_enter_fsync", "sys_enter_fdatasync", "sys_exit_fsync", "sys_exit_fdatasync",
+/* Enter programs at even indexes, the matching exit right after. */
+static const char *const events[MAX_PROGS] = {
+	"sys_enter_fsync", "sys_exit_fsync", "sys_enter_fdatasync", "sys_exit_fdatasync",
+	"sys_enter_pwrite64", "sys_exit_pwrite64",
 };
 
 static int make_maps(struct maps *m, const struct fl_config *cfg, size_t rb_size)
@@ -549,17 +640,19 @@ static int make_maps(struct maps *m, const struct fl_config *cfg, size_t rb_size
 	unsigned int inflight = cfg && cfg->max_inflight ? cfg->max_inflight : 10240;
 
 	m->config = map_create(BPF_MAP_TYPE_ARRAY, "fl_config", 4, sizeof(struct fl_kcfg), 1);
-	m->start = map_create(BPF_MAP_TYPE_HASH, "fl_start", 8, 16, inflight);
+	m->start = map_create(BPF_MAP_TYPE_HASH, "fl_start", 8, 24, inflight);
+	m->sync = map_create(BPF_MAP_TYPE_ARRAY, "fl_sync", 4, 16, 1);
 	m->stats = map_create(BPF_MAP_TYPE_PERCPU_ARRAY, "fl_stats", 4, 8, FL_SLOTS);
 	m->events = rb_size ? map_create(BPF_MAP_TYPE_RINGBUF, "fl_events", 0, 0, rb_size) : -1;
-	if (m->config < 0 || m->start < 0 || m->stats < 0 || (rb_size && m->events < 0))
+	if (m->config < 0 || m->start < 0 || m->stats < 0 || m->sync < 0 ||
+	    (rb_size && m->events < 0))
 		return -1;
 	return 0;
 }
 
 static void close_maps(struct maps *m)
 {
-	int *fds[] = { &m->config, &m->start, &m->stats, &m->events };
+	int *fds[] = { &m->config, &m->start, &m->stats, &m->events, &m->sync };
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(fds); i++) {
@@ -575,7 +668,7 @@ void fl_close(struct fl *fl)
 
 	if (!fl)
 		return;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < MAX_PROGS; i++) {
 		if (fl->perf[i] >= 0)
 			close(fl->perf[i]);
 		if (fl->prog[i] >= 0)
@@ -602,11 +695,12 @@ struct fl *fl_open(const struct fl_config *cfg)
 
 	if (!fl)
 		return NULL;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < MAX_PROGS; i++) {
 		fl->prog[i] = -1;
 		fl->perf[i] = -1;
 	}
-	fl->m = (struct maps){ -1, -1, -1, -1 };
+	fl->nprog = cfg && cfg->pwrite ? 6 : 4;
+	fl->m = (struct maps){ -1, -1, -1, -1, -1 };
 	fl->epoll = -1;
 	fl->page = sysconf(_SC_PAGESIZE);
 	if (pages & (pages - 1)) {
@@ -622,30 +716,39 @@ struct fl *fl_open(const struct fl_config *cfg)
 	if (map_update(fl->m.config, &zero, &k) < 0)
 		goto fail;
 
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < fl->nprog; i++) {
+		static const int op_of[MAX_PROGS / 2] = { FL_FSYNC, FL_FDATASYNC, FL_PWRITE };
 		struct prog *p = calloc(1, sizeof(*p));
-		int off, size, r;
+		int off, size, r, enter = i % 2 == 0, op = op_of[i / 2];
 
 		if (!p)
 			goto fail;
-		if (i < 2)
+		if (enter)
 			r = field_of(events[i], "fd", &off, &size);
 		else
 			r = field_of(events[i], "ret", &off, &size);
 		/* The return value of a system call is a long. */
-		if (r == 0 && i >= 2 && size != 8)
+		if (r == 0 && !enter && size != 8)
 			r = (errno = ENOTSUP, -1);
 		if (r == 0)
-			r = i < 2 ? enter_prog(p, &fl->m, i, off, size, 0)
-				  : exit_prog(p, &fl->m, off, size, 0);
+			r = enter ? enter_prog(p, &fl->m, op, off, size, 0)
+				  : exit_prog(p, &fl->m, off, size, op == FL_PWRITE, 0);
 		if (r == 0)
 			fl->prog[i] = prog_load_or_log(p, events[i]);
 		free(p);
 		if (r < 0 || fl->prog[i] < 0)
 			goto fail;
 	}
-	/* Exit programs first: an enter without its exit would leak an entry. */
-	for (i = 3; i >= 0; i--) {
+	/*
+	 * Exit programs first: an enter without its exit would leak an entry
+	 * (and, for a sync, count it as running for ever).
+	 */
+	for (i = 1; i < fl->nprog; i += 2) {
+		fl->perf[i] = attach(fl->prog[i], events[i]);
+		if (fl->perf[i] < 0)
+			goto fail;
+	}
+	for (i = 0; i < fl->nprog; i += 2) {
 		fl->perf[i] = attach(fl->prog[i], events[i]);
 		if (fl->perf[i] < 0)
 			goto fail;
@@ -784,7 +887,7 @@ int fl_prog_ids(struct fl *fl, uint32_t *ids, int max)
 {
 	int i, n = 0;
 
-	for (i = 0; i < 4 && n < max; i++) {
+	for (i = 0; i < fl->nprog && n < max; i++) {
 		struct bpf_prog_info info;
 		union bpf_attr a;
 
@@ -800,9 +903,21 @@ int fl_prog_ids(struct fl *fl, uint32_t *ids, int max)
 	return n;
 }
 
+int fl_syncs(struct fl *fl, uint64_t *running, uint64_t *begun)
+{
+	uint64_t v[2];
+	uint32_t zero = 0;
+
+	if (map_lookup(fl->m.sync, &zero, v) < 0)
+		return -1;
+	*running = v[0];
+	*begun = v[1];
+	return 0;
+}
+
 int fl_load_variant(int variant, char *log, size_t log_size)
 {
-	struct maps m = { -1, -1, -1, -1 };
+	struct maps m = { -1, -1, -1, -1, -1 };
 	struct prog *p = calloc(1, sizeof(*p));
 	int off, size, fd = -1, err;
 
@@ -813,7 +928,7 @@ int fl_load_variant(int variant, char *log, size_t log_size)
 
 		if (variant == 2)
 			r = field_of("sys_exit_fsync", "ret", &off, &size) ||
-			    exit_prog(p, &m, off, size, variant);
+			    exit_prog(p, &m, off, size, 0, variant);
 		else
 			r = field_of("sys_enter_fsync", "fd", &off, &size) ||
 			    enter_prog(p, &m, FL_FSYNC, off, size, variant);

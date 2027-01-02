@@ -103,7 +103,7 @@ jobs:
         run: bash kernel/ebpf/test/build-kernel.sh ~/kernel-ebpf
       - name: Coding style (checkpatch --strict)
         # User-space code: <stdint.h> types, not the kernel's u64.
-        run: ~/kernel-ebpf/linux-6.12/scripts/checkpatch.pl --no-tree --strict --quiet --ignore PREFER_KERNEL_TYPES -f kernel/ebpf/fsynclat.c kernel/ebpf/fsynclat.h kernel/ebpf/main.c kernel/ebpf/test/fsynclat_test.c
+        run: ~/kernel-ebpf/linux-6.12/scripts/checkpatch.pl --no-tree --strict --quiet --ignore PREFER_KERNEL_TYPES -f kernel/ebpf/fsynclat.c kernel/ebpf/fsynclat.h kernel/ebpf/main.c kernel/ebpf/test/fsynclat_test.c kernel/ebpf/test/pwbench.c
       - name: eBPF tests in QEMU (JIT and interpreter)
         run: KDIR=$HOME/kernel-ebpf/linux-6.12 bash kernel/ebpf/test/run-qemu.sh
 

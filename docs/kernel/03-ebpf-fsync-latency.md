@@ -526,6 +526,71 @@ Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TP
 
 Đo thời gian giữ slot cho thấy chạy lại chỉ chiếm 2,5–7%, còn ghi WAL chiếm 53–79%, chủ yếu là CRC32 trên trang 8 KiB. Vì vậy bước tiếp theo không phải kiểm theo dòng. Thay vào đó, CRC32 đổi sang slicing-by-8, và trang được băm trước khi lấy slot ([loopdb 26 §5.2](../loopdb/26-optimistic-transactions.md)). Kết quả: `update-opt` với 64 kết nối tăng từ 2.569 lên 3.600 commit/s trên RAM disk, và từ 1.565 lên 1.923 trên virtio. Sau đó thêm CRC bằng PCLMULQDQ (nhanh 20 lần), nhưng commit/s gần như không đổi: phần còn lại trong slot là chính `pwrite`, ~100 µs mỗi lần khi fsync đang chạy (bài tập 7).
 
+## 15. Độ trễ `pwrite`: vì sao ghi WAL chậm
+
+[loopdb 26 §5.3](../loopdb/26-optimistic-transactions.md) để lại một câu hỏi. CRC đã nhanh 20 lần, nhưng phần lớn thời gian giữ slot vẫn là một `pwrite` 8–24 KiB vào WAL: ~130 µs trên RAM disk, ~90 µs trên virtio. Giả thuyết lúc đó là `pwrite` bị chặn bởi fsync đang chạy trên cùng file.
+
+### 15.1. `fsynclat -w`
+
+fsynclat có thêm hai chương trình trên `sys_enter_pwrite64`/`sys_exit_pwrite64` (bật bằng `-w`, hay `fl_config.pwrite`). Histogram của `pwrite` được tách làm đôi:
+
+- `pwrite`: trong suốt lúc nó chạy, không có fsync/fdatasync nào của tiến trình được theo dõi đang chạy;
+- `pwrite_during_sync`: có một sync **đang chạy** lúc nó bắt đầu, hoặc một sync **bắt đầu** trước khi nó xong.
+
+Để biết điều đó, có một map mới, `fl_sync`: một `ARRAY` dùng chung cho mọi CPU (không phải per-CPU), giữ hai số, "sync đang chạy" và "sync đã bắt đầu". Chương trình enter của sync cộng 1 vào cả hai, exit trừ 1 ở số thứ nhất. Các phép cộng này là lệnh `BPF_ATOMIC | BPF_ADD` (nguyên tử, vì nhiều CPU cùng sửa một giá trị; `stats` không cần vì nó per-CPU). Enter của `pwrite` đọc cả hai số và lưu số "đã bắt đầu" vào entry của nó trong `start` (giá trị giờ 24 byte). Exit so sánh lại: số đó thay đổi tức là có sync bắt đầu trong lúc `pwrite` chạy.
+
+Hai chi tiết:
+- Chỉ đếm sync đã được ghi vào `start`. Sync không được theo dõi (map đầy) cũng không được cộng, nên exit của nó (không tìm thấy entry) không trừ. Nếu cộng mà không trừ, số "đang chạy" lệch mãi.
+- Exit được gắn trước enter, như trước. Một sync bắt đầu trước lúc gắn thì không có entry, nên không được cộng và không bị trừ.
+
+### 15.2. Kiểm chứng
+
+Ba test mới trong [fsynclat_test.c](../../kernel/ebpf/test/fsynclat_test.c), chạy với cả JIT và trình thông dịch:
+
+- `pwrite_alone_is_not_during_a_sync`: một thread, `pwrite` và sync xen kẽ, nên không `pwrite` nào chồng lên sync: đúng 80 `pwrite` trong `pwrite`, 0 trong `pwrite_during_sync`. Số sync đang chạy về 0, đã bắt đầu đúng 80. Một tracer không bật `-w` cùng lúc vẫn thấy các sync như trước.
+- `pwrite_during_a_sync`: một thread `pwrite` 3.000 lần, một thread khác fdatasync liên tục. Mỗi `pwrite` được đếm đúng một lần, trong một trong hai histogram, và có ít nhất một lần chồng nhau (thử lại đến 10 lượt, vì việc chồng nhau tùy bộ lập lịch). Số sync đã bắt đầu bằng `syscfs` của `task_io_stat` (K2).
+- `a_sync_begun_during_a_pwrite`: một `pwrite` bị **giữ lại trong kernel** bằng `userfaultfd`. Trang nguồn của nó chưa có, nên việc chép từ user space chặn cho tới khi test cấp trang (`UFFDIO_COPY`). Trong lúc đó một fsync chạy trọn vẹn, từ đầu tới cuối. `pwrite` đó phải được tính là chồng lên sync, dù lúc nó bắt đầu và lúc nó xong đều không có sync nào đang chạy. Kernel test giờ bật `CONFIG_USERFAULTFD`.
+
+Mutation, mỗi mutant một lần chạy QEMU. 5/6 bị giết: không trừ khi sync xong, không đếm sync đã bắt đầu, đọc sai offset của entry, đếm cả sync không được theo dõi, và exit của `pwrite` bỏ qua số đã bắt đầu (chỉ test `userfaultfd` giết được mutant này). Lần đầu có ba mutant "bị giết" giả: thay lệnh nhảy có điều kiện bằng `JA` làm một đoạn code thành không tới được, và verifier từ chối chương trình (`EINVAL`) trước khi test nào chạy. Bản đúng dùng lệnh nhảy có điều kiện luôn đúng.
+
+Mutant còn sống: enter của `pwrite` bỏ qua "sync đang chạy". Muốn giết nó, phải giữ một fsync ở giữa hai tracepoint lâu tùy ý. Fsync không đọc bộ nhớ user nên `userfaultfd` không giữ được nó. Ý định ban đầu là để một `pwrite` bị giữ trên cùng file giữ khóa inode, làm fsync phải chờ. Đọc mã nguồn 6.12 thì thấy fsync của ext2 (`generic_buffers_fsync_noflush`, "for simple filesystems with no inode lock") **không lấy khóa inode**. Vậy giả thuyết ở loopdb 26 §5.3 về ext2 là sai, và đọc mã nguồn trước khi đo đã cho biết điều đó.
+
+### 15.3. Đo loopdb
+
+`loopdb-server`, 64 kết nối, `PWRITE=1` (groupcommit.sh chạy `fsynclat -w`). Số là độ trễ trung bình của `pwrite`, và số lần gọi:
+
+| FS | kiểu | `pwrite` | `pwrite_during_sync` |
+|---|---|---|---|
+| virtio (ext4) | `update-opt` | 10,9 µs (5.484) | 85,6 µs (10.433) |
+| virtio | `txn-opt` | 46,7 µs (430) | 92,7 µs (10.748) |
+| RAM disk (ext2) | `update-opt` | 51,0 µs (16.364) | 122,6 µs (12.754) |
+| RAM disk | `txn` (một writer) | 114,6 µs (9.938) | 112,9 µs (456) |
+
+Nhìn virtio thì tưởng xác nhận giả thuyết: chồng lên sync thì chậm gấp 8. Nhưng dòng cuối bác bỏ nó. Với `txn` trên RAM disk, hầu như không `pwrite` nào chồng lên sync, mà vẫn tốn 115 µs, và histogram hẹp: 75% nằm trong 65–131 µs. Vậy là chính lệnh `pwrite` chậm. Số liệu loopdb cũng bị nhiễu: trên virtio, fsync ~10 ms gần như lúc nào cũng đang chạy, nên mọi lần ghi WAL đều rơi vào `pwrite_during_sync`, còn `pwrite` "một mình" phần lớn là checkpoint **ghi đè** trang của file database.
+
+### 15.4. Một bài đo có kiểm soát: `pwbench`
+
+[pwbench.c](../../kernel/ebpf/test/pwbench.c) ghi các bản ghi 8.216 byte nối nhau (đúng một frame WAL, không thẳng hàng với trang 4 KiB), đo trong user space, theo hai biến:
+
+- `append`: file lớn dần, về rỗng (`ftruncate`) mỗi 64 MiB, như `Wal::reset`. Mỗi bản ghi cần block mới.
+- `overwrite`: cùng 64 MiB đó, ghi trước một lần rồi fdatasync, sau đó ghi đè vòng quanh. Không cấp phát block nào.
+- Có hay không một thread fdatasync liên tục trên một file descriptor khác của cùng file, như `Inner::wal_sync`.
+
+`BENCH=pwrite`, 2 lượt × 4 giây, trung bình (µs):
+
+| | append | append + sync | **overwrite** | **overwrite + sync** |
+|---|---|---|---|---|
+| RAM disk (ext2) | 82,8–85,1 | 88,1–89,5 | **7,6–7,7** | **8,5–9,0** |
+| virtio (ext4) | 31,5–51,1 | 37,1–52,3 | **7,1–7,6** | **8,7–9,1** |
+
+fsynclat và `pwbench` đồng ý với nhau (84,0 so với 85,1 µs, ...). Kết luận:
+
+- **Cái đắt là làm file lớn ra, không phải fsync chạy song song.** Ghi đè nhanh hơn 10 lần trên ext2 và 4–6 lần trên ext4. Có sync song song chỉ thêm 3–20%.
+- ext2 cấp phát block ngay trong `write` (`ext2_get_block` với `create`, tìm trong bitmap). ext4 hoãn cấp phát tới lúc writeback (delalloc), nhưng vẫn phải giữ chỗ và cập nhật kích thước file và inode trong một handle journal, nên vẫn chậm hơn ghi đè 4 lần.
+- Cả hai đều đo trên **kernel debug** (KASAN, lockdep, kmemleak), nên số tuyệt đối bị thổi phồng. Chỉ nên tin tỷ lệ.
+
+Vì vậy `Wal::reset` là chỗ cần sửa: nó cắt WAL về 0 byte (`set_len(0)`), nên thế hệ WAL sau lại phải cấp phát mọi block. SQLite không cắt. Nó giữ file, ghi header với salt mới, rồi ghi đè frame cũ từ đầu. Frame còn sót của thế hệ trước mang salt cũ nên bị bỏ qua khi phục hồi (loopdb cũng kiểm salt ở `check_frame`). Cắt file chỉ xảy ra khi WAL vượt quá `journal_size_limit`. Đó là bước tiếp theo, và nó đụng tới phục hồi sau crash, nên cần test power-loss riêng.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
@@ -538,6 +603,9 @@ Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TP
 8. Ở §12.2, `txn` với 64 kết nối cho 12,8 commit mỗi fsync trên đĩa virtio, nhưng `batch` cho 28,9, dù cả hai chạy cùng ba câu lệnh. Dùng thời gian giữ slot để giải thích. Vì sao throughput của `txn` gần như bằng nhau trên virtio và trên RAM disk?
 9. Trên RAM disk, 1 kết nối `autocommit` đạt 1.393 commit/s còn `engine` 2.957, nhưng ở 8 kết nối thì hai bên ngang nhau. Phần nào của 0,4 ms chạy song song được giữa các kết nối, và phần nào không?
 10. Vì sao server không thể "đọc trước" `COMMIT` cho client `txn`? Điều kiện nào ở `ready()` giữ cho pipeline không bao giờ treo, và test nào bắt được điều kiện sai?
+11. Vì sao `fl_sync` phải là `ARRAY` dùng chung với phép cộng nguyên tử, trong khi `stats` là `PERCPU_ARRAY` cộng không nguyên tử? Điều gì hỏng nếu `fl_sync` cũng per-CPU?
+12. Quy tắc "chồng lên sync" có hai nửa: đang chạy lúc bắt đầu, và có sync bắt đầu trong lúc chạy. Cho một ví dụ mà chỉ nửa thứ nhất bắt được, và một ví dụ mà chỉ nửa thứ hai bắt được. Vì sao test `userfaultfd` chỉ kiểm được nửa thứ hai?
+13. Ở §15.3, trên virtio `pwrite_during_sync` chậm gấp 8 `pwrite`. Vì sao đó **không** phải bằng chứng rằng fsync làm `pwrite` chậm đi? Biến nào bị lẫn vào?
 
 ## Bài tập
 
@@ -547,4 +615,4 @@ Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TP
 4. **Group commit của loopdb.** (Đã làm: §10–§13.) Tiếp theo: thử một tải vòng mở, với client gửi theo tốc độ cố định như `pgbench --rate`. Trên đó `commit_delay` có lợi hơn không?
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?
 6. **Concurrency lạc quan cho `txn`.** (Đã làm: §14, [loopdb 26](../loopdb/26-optimistic-transactions.md). Kiểm bằng cách chạy lại chứ không theo tập đã đọc, vì mọi `INSERT` đều chạm cùng một lá.)
-7. **Vì sao `pwrite` chậm khi fsync đang chạy.** Sau [loopdb 26 §5.3](../loopdb/26-optimistic-transactions.md), phần lớn thời gian giữ slot là một `pwrite` 8–24 KiB vào WAL: ~130 µs trên RAM disk (ext2), ~90 µs trên virtio (ext4), trong khi fsync chạy song song trên một file handle khác. Viết một chương trình BPF như fsynclat cho `sys_enter_pwrite64`/`sys_exit_pwrite64`, lấy histogram, rồi tách theo "có fsync nào đang chạy trên cùng file không" (dùng `fl_inflight`). Kiểm hai giả thuyết: ext2 giữ `i_rwsem` suốt `__generic_file_fsync`, và ext4 chặn ở `jbd2__journal_start` khi journal đang commit (kprobe trên hàm đó). Nếu đúng, `O_DIRECT` hay `fallocate` trước (để `pwrite` không phải đổi kích thước file) có giúp không?
+7. **Vì sao `pwrite` chậm khi fsync đang chạy.** (Đã làm: §15. Câu trả lời: nó chậm vì file lớn ra, không phải vì fsync.) Sau [loopdb 26 §5.3](../loopdb/26-optimistic-transactions.md), phần lớn thời gian giữ slot là một `pwrite` 8–24 KiB vào WAL: ~130 µs trên RAM disk (ext2), ~90 µs trên virtio (ext4), trong khi fsync chạy song song trên một file handle khác. Viết một chương trình BPF như fsynclat cho `sys_enter_pwrite64`/`sys_exit_pwrite64`, lấy histogram, rồi tách theo "có fsync nào đang chạy trên cùng file không" (dùng `fl_inflight`). Kiểm hai giả thuyết: ext2 giữ `i_rwsem` suốt `__generic_file_fsync`, và ext4 chặn ở `jbd2__journal_start` khi journal đang commit (kprobe trên hàm đó). Nếu đúng, `O_DIRECT` hay `fallocate` trước (để `pwrite` không phải đổi kích thước file) có giúp không?

@@ -39,12 +39,12 @@ cd "linux-$V"
   -e TASKSTATS -e TASK_XACCT -e TASK_IO_ACCOUNTING -e BLK_DEV_RAM \
   -e BPF_SYSCALL -e BPF_JIT -d BPF_JIT_ALWAYS_ON -e BPF_UNPRIV_DEFAULT_OFF \
   -e PERF_EVENTS -e FTRACE -e FTRACE_SYSCALLS -e KPROBES -e KPROBE_EVENTS \
-  -e BPF_EVENTS \
+  -e BPF_EVENTS -e USERFAULTFD \
   -e KASAN -e KASAN_GENERIC -e DEBUG_KMEMLEAK -e PROVE_LOCKING \
   -e DEBUG_ATOMIC_SLEEP -e BUG_ON_DATA_CORRUPTION -d WERROR
 make -s olddefconfig
 # olddefconfig drops what a dependency rules out: check what we rely on.
-for opt in BPF_SYSCALL BPF_JIT BPF_EVENTS FTRACE_SYSCALLS KASAN PROVE_LOCKING; do
+for opt in BPF_SYSCALL BPF_JIT BPF_EVENTS FTRACE_SYSCALLS KASAN PROVE_LOCKING USERFAULTFD; do
   grep -q "^CONFIG_$opt=y" .config || { echo "CONFIG_$opt is not set" >&2; exit 1; }
 done
 make -s -j"$(nproc)"

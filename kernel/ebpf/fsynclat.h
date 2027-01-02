@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * fsynclat: fsync() and fdatasync() latency, measured in the kernel by
- * eBPF programs on the syscall tracepoints. No libbpf, no clang: the
+ * eBPF programs on the syscall tracepoints; optionally pwrite64() too, split
+ * by whether an fsync or fdatasync was running at the same time. No libbpf, no clang: the
  * programs are written as BPF instructions in fsynclat.c and loaded with
  * the bpf(2) system call. See docs/kernel/03-ebpf-fsync-latency.md.
  */
@@ -11,7 +12,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum fl_op { FL_FSYNC, FL_FDATASYNC, FL_OPS };
+/*
+ * FL_PWRITE: a pwrite64 during which no traced fsync/fdatasync ran.
+ * FL_PWRITE_SYNC: one was already running when it began, or one began
+ * before it ended. Only with fl_config.pwrite.
+ */
+enum fl_op { FL_FSYNC, FL_FDATASYNC, FL_PWRITE, FL_PWRITE_SYNC, FL_OPS };
 
 /* Latency buckets: bucket k holds [2^k, 2^(k+1)) ns; bucket 0 also 0. */
 #define FL_BUCKETS 64
@@ -41,6 +47,7 @@ struct fl_config {
 	uint64_t min_ns;	/* report calls at least this slow; UINT64_MAX = none */
 	uint32_t ringbuf_pages;	/* ring buffer size, a power of 2 (0 = 64) */
 	uint32_t max_inflight;	/* calls tracked at once (0 = 10240) */
+	uint32_t pwrite;	/* also trace pwrite64 (two more programs) */
 };
 
 struct fl_stats {
@@ -70,6 +77,12 @@ void fl_close(struct fl *fl);
 
 /* Calls begun and not yet ended (entries of "start"), or -1 and errno. */
 int fl_inflight(struct fl *fl);
+
+/*
+ * With fl_config.pwrite: the fsync/fdatasync calls running now and begun
+ * so far, as the programs count them to classify pwrites. 0, or -1 and errno.
+ */
+int fl_syncs(struct fl *fl, uint64_t *running, uint64_t *begun);
 
 /* IDs of the loaded programs (for tests): fills ids, returns the count. */
 int fl_prog_ids(struct fl *fl, uint32_t *ids, int max);

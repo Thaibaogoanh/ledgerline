@@ -19,7 +19,9 @@ ifconfig lo 127.0.0.1 up
 # One traced run: start fsynclat, wait until it is attached, run "$@",
 # stop it and print what it saw.
 traced() {
-  /fsynclat > /tmp/lat 2> /tmp/err &
+  wflag=""
+  [ "$PWRITE" = 1 ] && wflag=-w
+  /fsynclat $wflag > /tmp/lat 2> /tmp/err &
   tracer=$!
   for i in $(seq 100); do grep -q '^Tracing' /tmp/err && break; sleep 0.1; done
   "$@"
@@ -27,6 +29,22 @@ traced() {
   wait $tracer
   cat /tmp/lat
 }
+
+if [ "$BENCH" = pwrite ]; then
+  for rep in $(seq "$REPEAT"); do
+    for fs in $FSES; do
+      for mode in append overwrite; do
+        for sync in 0 1; do
+          echo "### fs=$fs pwbench=$mode sync=$sync rep=$rep"
+          rm -rf "/mnt/$fs/bench" && mkdir -p "/mnt/$fs/bench"
+          traced /pwbench "$mode" "$sync" "/mnt/$fs/bench" "$SECONDS_PER_RUN"
+        done
+      done
+    done
+  done
+  echo "GROUPCOMMIT DONE"
+  poweroff -f
+fi
 
 if [ "$BENCH" = server ]; then
   for rep in $(seq "$REPEAT"); do

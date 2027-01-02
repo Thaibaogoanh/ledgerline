@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -23,6 +26,7 @@
 
 #include <linux/bpf.h>
 #include <linux/task_io_stat.h>
+#include <linux/userfaultfd.h>
 
 #include "../fsynclat.h"
 
@@ -620,6 +624,216 @@ static int prog_exists(uint32_t id)
 	return errno == ENOENT ? 0 : -1;
 }
 
+/* ---- pwrite64 (fl_config.pwrite) ---- */
+
+/*
+ * One thread: pwrite and fsync/fdatasync in turn, so no pwrite can overlap
+ * a sync. Every pwrite lands in FL_PWRITE, the sync counts return to 0
+ * running, and the syncs keep their own histograms as before.
+ */
+static void test_pwrite_alone_is_not_during_a_sync(void)
+{
+	struct mix m = { .fsyncs = 50, .fdatasyncs = 30, .ebadf = 0, .einval = 0 };
+	struct child c = spawn(run_mix, &m);
+	struct fl_config cfg = { .tgid = c.pid, .min_ns = UINT64_MAX, .pwrite = 1 };
+	struct fl *fl = open_or_die(&cfg);
+	struct fl_config plain = { .tgid = c.pid, .min_ns = UINT64_MAX };
+	struct fl *fl0 = open_or_die(&plain);
+	uint64_t running = 9, begun = 9;
+	struct fl_stats st, st0;
+	uint32_t ids[8];
+
+	CHECK(fl_prog_ids(fl, ids, 8) == 6, "%d programs", fl_prog_ids(fl, ids, 8));
+	go(&c);
+	finish(&c);
+	st = stats(fl);
+	st0 = stats(fl0);
+	/* run_mix dirties the file with one pwrite before each sync. */
+	CHECK(st.calls[FL_PWRITE] == 80, "pwrite %llu", U(st.calls[FL_PWRITE]));
+	CHECK(st.calls[FL_PWRITE_SYNC] == 0, "pwrite during sync %llu",
+	      U(st.calls[FL_PWRITE_SYNC]));
+	CHECK(st.calls[FL_FSYNC] == 50 && st.calls[FL_FDATASYNC] == 30, "syncs %llu %llu",
+	      U(st.calls[FL_FSYNC]), U(st.calls[FL_FDATASYNC]));
+	CHECK(st.ns[FL_PWRITE] > 0, "pwrite ns %llu", U(st.ns[FL_PWRITE]));
+	CHECK(fl_syncs(fl, &running, &begun) == 0 && running == 0 && begun == 80,
+	      "running %llu begun %llu", U(running), U(begun));
+	CHECK(fl_inflight(fl) == 0, "%d calls in flight", fl_inflight(fl));
+	/* A tracer without pwrite sees the same syncs and no pwrite. */
+	CHECK(st0.calls[FL_FSYNC] == 50 && st0.calls[FL_FDATASYNC] == 30 &&
+	      st0.calls[FL_PWRITE] == 0 && st0.calls[FL_PWRITE_SYNC] == 0,
+	      "plain %llu %llu %llu %llu", U(st0.calls[FL_FSYNC]), U(st0.calls[FL_FDATASYNC]),
+	      U(st0.calls[FL_PWRITE]), U(st0.calls[FL_PWRITE_SYNC]));
+	reap(&c);
+	fl_close(fl0);
+	fl_close(fl);
+}
+
+#define PWRITES 3000
+
+struct overlap {
+	int stop;
+	long syncs;
+};
+
+static void *sync_loop(void *arg)
+{
+	struct overlap *o = arg;
+	int fd = data_file("sync");
+	char buf[64 * 1024];
+
+	memset(buf, 's', sizeof(buf));
+	/* write(), not pwrite: only the other thread's pwrites are counted. */
+	while (!__atomic_load_n(&o->stop, __ATOMIC_RELAXED)) {
+		if (lseek(fd, 0, SEEK_SET) < 0 || write(fd, buf, sizeof(buf)) != sizeof(buf) ||
+		    fdatasync(fd) < 0)
+			_exit(5);
+		o->syncs++;
+	}
+	return NULL;
+}
+
+static void run_overlap(void *arg)
+{
+	struct overlap o = { 0, 0 };
+	int fd = data_file("pw"), i;
+	char buf[8192];
+	pthread_t t;
+
+	(void)arg;
+	memset(buf, 'p', sizeof(buf));
+	pthread_create(&t, NULL, sync_loop, &o);
+	for (i = 0; i < PWRITES; i++)
+		if (pwrite(fd, buf, sizeof(buf), (off_t)(i % 64) * sizeof(buf)) != sizeof(buf))
+			_exit(3);
+	__atomic_store_n(&o.stop, 1, __ATOMIC_RELAXED);
+	pthread_join(t, NULL);
+}
+
+/*
+ * One thread pwrites while another fdatasyncs in a loop: every pwrite is
+ * counted once, in one of the two histograms, and some of them overlap a
+ * sync (up to the scheduler: try a few times). The running count returns
+ * to 0, and the syncs begun agree with the kernel's syscfs.
+ */
+static void test_pwrite_during_a_sync(void)
+{
+	int round;
+
+	for (round = 0; round < 10; round++) {
+		struct child c = spawn(run_overlap, NULL);
+		struct fl_config cfg = { .tgid = c.pid, .min_ns = UINT64_MAX, .pwrite = 1 };
+		struct fl *fl = open_or_die(&cfg);
+		uint64_t running = 9, begun = 0;
+		struct fl_stats st;
+
+		go(&c);
+		finish(&c);
+		st = stats(fl);
+		CHECK(st.calls[FL_PWRITE] + st.calls[FL_PWRITE_SYNC] == PWRITES,
+		      "pwrite %llu + %llu", U(st.calls[FL_PWRITE]), U(st.calls[FL_PWRITE_SYNC]));
+		CHECK(fl_syncs(fl, &running, &begun) == 0 && running == 0, "running %llu",
+		      U(running));
+		CHECK(begun == st.calls[FL_FDATASYNC] && begun == syscfs(c.pid),
+		      "begun %llu, fdatasync %llu, syscfs %llu", U(begun),
+		      U(st.calls[FL_FDATASYNC]), U(syscfs(c.pid)));
+		CHECK(st.errors == 0 && st.untracked == 0, "errors %llu untracked %llu",
+		      U(st.errors), U(st.untracked));
+		reap(&c);
+		fl_close(fl);
+		if (failures || st.calls[FL_PWRITE_SYNC])
+			return;
+	}
+	CHECK(0, "no pwrite overlapped an fdatasync in 10 rounds");
+}
+
+struct held {
+	int fd;
+	char *page;
+};
+
+static void *held_pwrite(void *arg)
+{
+	struct held *h = arg;
+
+	if (pwrite(h->fd, h->page, 4096, 0) != 4096)
+		_exit(3);
+	return NULL;
+}
+
+/*
+ * A pwrite held inside the kernel: its source page is registered with
+ * userfaultfd, so copying from it blocks until we supply the page. While
+ * it waits, a whole fsync runs (begins and ends). The pwrite must count as
+ * during a sync although no sync was running when it began or ended:
+ * that is the "begun" half of the rule, and only it can see this case.
+ */
+static void run_held(void *arg)
+{
+	long psize = sysconf(_SC_PAGESIZE);
+	int uffd = syscall(__NR_userfaultfd, O_CLOEXEC), other = data_file("held-sync");
+	struct uffdio_api api = { .api = UFFD_API };
+	struct held h = { .fd = data_file("held") };
+	struct uffdio_register reg;
+	struct uffdio_copy copy;
+	struct uffd_msg msg;
+	struct pollfd pfd;
+	char *src;
+	pthread_t t;
+
+	(void)arg;
+	if (uffd < 0 || ioctl(uffd, UFFDIO_API, &api) < 0)
+		_exit(20);
+	h.page = mmap(NULL, psize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	src = malloc(psize);
+	if (h.page == MAP_FAILED || !src)
+		_exit(21);
+	memset(src, 'u', psize);
+	reg = (struct uffdio_register){
+		.range = { .start = (uintptr_t)h.page, .len = psize },
+		.mode = UFFDIO_REGISTER_MODE_MISSING,
+	};
+	if (ioctl(uffd, UFFDIO_REGISTER, &reg) < 0)
+		_exit(22);
+	pthread_create(&t, NULL, held_pwrite, &h);
+	/* The fault arrives once the pwrite is inside the kernel. */
+	pfd = (struct pollfd){ .fd = uffd, .events = POLLIN };
+	if (poll(&pfd, 1, 10000) != 1 || read(uffd, &msg, sizeof(msg)) != sizeof(msg) ||
+	    msg.event != UFFD_EVENT_PAGEFAULT)
+		_exit(23);
+	/* write(), not pwrite: dirty the other file, sync it, all while held. */
+	if (write(other, src, 512) != 512 || fsync(other) < 0)
+		_exit(24);
+	copy = (struct uffdio_copy){
+		.dst = (uintptr_t)h.page, .src = (uintptr_t)src, .len = psize,
+	};
+	if (ioctl(uffd, UFFDIO_COPY, &copy) < 0)
+		_exit(25);
+	pthread_join(t, NULL);
+	/* And one pwrite with no sync anywhere near it. */
+	if (pwrite(h.fd, src, 4096, 0) != 4096)
+		_exit(26);
+}
+
+static void test_a_sync_begun_during_a_pwrite(void)
+{
+	struct child c = spawn(run_held, NULL);
+	struct fl_config cfg = { .tgid = c.pid, .min_ns = UINT64_MAX, .pwrite = 1 };
+	struct fl *fl = open_or_die(&cfg);
+	uint64_t running = 9, begun = 0;
+	struct fl_stats st;
+
+	go(&c);
+	finish(&c);
+	st = stats(fl);
+	CHECK(st.calls[FL_PWRITE_SYNC] == 1 && st.calls[FL_PWRITE] == 1,
+	      "during %llu, alone %llu", U(st.calls[FL_PWRITE_SYNC]), U(st.calls[FL_PWRITE]));
+	CHECK(st.calls[FL_FSYNC] == 1, "fsync %llu", U(st.calls[FL_FSYNC]));
+	CHECK(fl_syncs(fl, &running, &begun) == 0 && running == 0 && begun == 1,
+	      "running %llu begun %llu", U(running), U(begun));
+	reap(&c);
+	fl_close(fl);
+}
+
 /* Closing the tracer's file descriptors unloads its four programs. */
 static void test_unloaded_on_close(void)
 {
@@ -674,6 +888,9 @@ int main(void)
 		{ "threshold", test_threshold },
 		{ "ring_buffer_full", test_ring_buffer_full },
 		{ "verifier", test_verifier },
+		{ "pwrite_alone_is_not_during_a_sync", test_pwrite_alone_is_not_during_a_sync },
+		{ "pwrite_during_a_sync", test_pwrite_during_a_sync },
+		{ "a_sync_begun_during_a_pwrite", test_a_sync_begun_during_a_pwrite },
 		{ "unloaded_on_close", test_unloaded_on_close },
 		{ "unprivileged", test_unprivileged },
 	};

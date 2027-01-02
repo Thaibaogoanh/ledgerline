@@ -31,6 +31,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use super::ast::Statement;
@@ -44,7 +45,8 @@ use super::plan::{plan_with, ColumnInfo, Plan, PlanKind};
 use super::value::{DataType, Value};
 use crate::db::{Database, ReadTxn, WriteTxn};
 use crate::error::{Error, Result};
-use crate::store::{PageRead, PageWrite};
+use crate::page::PageId;
+use crate::store::{PageRead, PageRef, PageWrite};
 
 pub const SERVER_VERSION: &str = "16.0 (loopdb 0.2)";
 
@@ -140,6 +142,21 @@ pub struct Session {
     txn_optimistic: bool,
     /// Statements of the open optimistic transaction.
     log: Vec<Logged>,
+    /// Pages the open optimistic transaction read before its first write.
+    read_pages: RefCell<HashSet<PageId>>,
+}
+
+/// A read transaction that remembers which pages it read.
+struct Recording<'a, T> {
+    inner: &'a T,
+    pages: &'a RefCell<HashSet<PageId>>,
+}
+
+impl<T: PageRead> PageRead for Recording<'_, T> {
+    fn page(&self, id: PageId) -> Result<PageRef<'_>> {
+        self.pages.borrow_mut().insert(id);
+        self.inner.page(id)
+    }
 }
 
 fn is_write(stmt: &Statement) -> bool {
@@ -246,6 +263,7 @@ impl Session {
             optimistic: false,
             txn_optimistic: false,
             log: Vec::new(),
+            read_pages: RefCell::new(HashSet::new()),
         }
     }
 
@@ -285,6 +303,7 @@ impl Session {
     pub fn abort(&mut self) {
         self.state = TxnState::Idle;
         self.log.clear();
+        self.read_pages.take();
     }
 
     /// Parse exactly one statement (extended protocol `Parse`).
@@ -364,6 +383,7 @@ impl Session {
                         self.state = TxnState::Begun;
                         self.txn_optimistic = self.optimistic;
                         self.log.clear();
+                        self.read_pages.take();
                     }
                     _ => {}
                 }
@@ -372,6 +392,7 @@ impl Session {
             Statement::Commit => {
                 let state = std::mem::replace(&mut self.state, TxnState::Idle);
                 let log = std::mem::take(&mut self.log);
+                self.read_pages.take();
                 return match state {
                     TxnState::InWrite(w) => w.commit().map(|_| Outcome::Command("COMMIT".into())),
                     TxnState::InSpec(w) => {
@@ -387,6 +408,7 @@ impl Session {
             Statement::Rollback => {
                 let state = std::mem::replace(&mut self.state, TxnState::Idle);
                 self.log.clear();
+                self.read_pages.take();
                 if let TxnState::InWrite(w) | TxnState::InSpec(w) = state {
                     w.rollback()?; // discards its pages
                 }
@@ -437,6 +459,7 @@ impl Session {
             // slot and private pages are released right away.
             let state = std::mem::replace(&mut self.state, TxnState::Failed);
             self.log.clear();
+            self.read_pages.take();
             if let TxnState::InWrite(w) | TxnState::InSpec(w) = state {
                 // The client may act on this error (a duplicate key means
                 // "already done"), so what caused it must be durable first.
@@ -475,6 +498,18 @@ impl Session {
                 } else if name == "join_collapse_limit" {
                     limit = settings.join_collapse_limit.to_string();
                     limit.as_str()
+                } else if name == "loopdb_optimistic" {
+                    // loopdb only: how optimistic commits went (loopdb 26).
+                    let st = self.db.stats();
+                    limit = format!(
+                        "unchanged={} validated={} replayed={} conflicts={} expiries={}",
+                        st.optimistic_unchanged,
+                        st.optimistic_validated,
+                        st.optimistic_replayed,
+                        st.optimistic_conflicts,
+                        st.speculative_expiries
+                    );
+                    limit.as_str()
                 } else if name == "is_superuser" {
                     if self.identity.superuser {
                         "on"
@@ -504,6 +539,7 @@ impl Session {
                     // log, and replayed too.
                     TxnState::InRead(r) => {
                         let w = self.db.begin_speculative(Some(r.snapshot()))?;
+                        w.note_reads(self.read_pages.take());
                         self.state = TxnState::InSpec(w);
                     }
                     _ => {}
@@ -552,6 +588,15 @@ impl Session {
             let id = &self.identity;
             let settings = &self.env;
             match &self.state {
+                TxnState::InRead(r) if self.txn_optimistic => {
+                    // It may become a write transaction, validated against
+                    // the pages it read (`WriteTxn::note_reads`).
+                    let r = Recording {
+                        inner: r,
+                        pages: &self.read_pages,
+                    };
+                    run_read_stmt(&r, id, settings, stmt, params, on_columns, sink)
+                }
                 TxnState::InRead(r) => {
                     run_read_stmt(r, id, settings, stmt, params, on_columns, sink)
                 }

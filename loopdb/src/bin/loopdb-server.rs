@@ -44,6 +44,8 @@ fn main() -> ExitCode {
         match a.as_str() {
             "--data" => data = Some(value("--data")),
             "--optimistic-txn" => optimistic = true,
+            // Measurement only: replay every overtaken commit (loopdb 26 §5.1).
+            "--optimistic-replay-only" => opts.optimistic_page_check = false,
             "--auth-file" => auth_file = Some(value("--auth-file")),
             "--listen" => listen = value("--listen"),
             "--max-connections" => {
@@ -162,7 +164,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("error: {msg}");
     }
     eprintln!(
-        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32] [--commit-delay-us 0] [--commit-siblings 5] [--optimistic-txn]"
+        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32] [--commit-delay-us 0] [--commit-siblings 5] [--optimistic-txn [--optimistic-replay-only]]"
     );
     std::process::exit(2)
 }

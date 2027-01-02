@@ -522,6 +522,8 @@ Cùng client `txn` như §12, 64 kết nối, fsync của host ~6,5 ms:
 
 Lần đo đầu cho kết quả ngược lại: 237 commit/s, và p99 3,4 giây. Thủ phạm là một lỗi checkpoint có từ trước: khi WAL không reset được vì còn snapshot cũ, **mọi** commit sau đó checkpoint lại, và chờ hai fsync trong lúc giữ slot. Sửa lỗi đó xong thì lộ lỗi thứ hai: WAL dài 100 MiB sau 5 giây, vì các giao dịch lạc quan chồng nhau không bao giờ để WAL reset. Cả hai được sửa ở loopdb 26 §2.1. WAL giờ nằm ở 3–5 MiB.
 
+Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TPC-B của pgbench), 64 kết nối: 803 → 1.763 commit/s trên virtio. 93% commit được nhận nhờ kiểm theo trang, không cần chạy lại ([loopdb 26 §5.1](../loopdb/26-optimistic-transactions.md)). Riêng phần kiểm theo trang chỉ thêm 4–11%, vì chạy lại một câu lệnh đã rẻ.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.

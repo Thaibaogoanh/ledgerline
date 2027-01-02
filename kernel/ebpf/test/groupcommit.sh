@@ -27,6 +27,8 @@ SIBLINGS=${SIBLINGS:-5}
 BENCH=${BENCH:-engine}
 # With BENCH=server: engine is loopdb-bench, the rest are loopdb-pgbench --mode.
 MODES=${MODES:-engine autocommit batch txn}
+# Rows of the accounts table for the update modes.
+ACCOUNTS=${ACCOUNTS:-20000}
 
 make -s -C "$KDIR" headers_install INSTALL_HDR_PATH="$work/hdr"
 gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
@@ -46,8 +48,8 @@ rel="$work/target/x86_64-unknown-linux-gnu/release"
 cp "$work/fsynclat" "$rel/loopdb-bench" "$rel/loopdb-server" "$rel/loopdb-pgbench" "$work/root/"
 cp "$here/groupcommit-init.sh" "$work/root/init"
 chmod +x "$work/root/init"
-printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\n' \
-  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" \
+printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\nACCOUNTS=%s\n' \
+  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" "$ACCOUNTS" \
   > "$work/root/params"
 (cd "$work/root" && find . | cpio -o -H newc --quiet | gzip) > "$work/initramfs.gz"
 

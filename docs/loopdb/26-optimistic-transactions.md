@@ -82,9 +82,35 @@ Sửa: giao dịch lạc quan giữ snapshot trong một bảng riêng (`spec_re
 
 Trong bài đo, giao dịch bị hết hạn gần như luôn đang đứng giữa `INSERT` và `COMMIT`, tức không đọc gì thêm, nên không có lỗi nào. Giao dịch đọc thường (`ReadTxn`) vẫn giữ WAL như trước (`an_ordinary_reader_still_holds_the_wal_back`).
 
+## 2.2. Kiểm theo trang trước, chạy lại sau
+
+Chạy lại tốn thêm một lần chạy giao dịch dưới slot. Nhiều khi việc đó là thừa: nếu mọi commit từ lúc có snapshot chỉ đụng tới những trang giao dịch **không** đọc và **không** ghi, thì chạy lại sẽ đọc đúng những trang cũ và sinh đúng những trang riêng nó đang giữ. Nên lúc COMMIT, giữa đường nhanh (chưa ai commit) và chạy lại, có thêm một bước (`unchanged_since_snapshot`):
+
+```text
+COMMIT, dưới slot:
+  mx không đổi                                        → nhận trang riêng      (unchanged)
+  không trang nào đã đọc hay đã ghi có frame mới hơn  → nhận trang riêng      (validated)
+  còn lại                                             → chạy lại, so digest   (replayed / 40001)
+```
+
+**Tập đã đọc.** `WriteTxn::page` và `page_mut` ghi lại id mọi trang đọc từ snapshot. `State.index` giữ mọi phiên bản của mỗi trang theo số frame, nên "có ai đổi trang P kể từ snapshot không" chỉ là: frame cuối của P có lớn hơn `snap.mx` không.
+
+**Ba trường hợp "không biết", đều đi chạy lại:**
+- **WAL đã reset kể từ snapshot** (`frame_base > snap.mx`). Phiên bản cũ hơn lần reset không còn trong `index`, nên một trang bị đổi **trước** lần reset trông như chưa hề đổi. Test `a_wal_reset_since_the_snapshot_sends_the_transaction_to_the_replay`: `a` ghi một trang, `w` ghi cùng trang đó, rồi commit ở bảng khác cho tới khi WAL reset. Nếu bỏ điều kiện này, trang riêng của `a` được nhận và dòng của `w` mất.
+- **Cả hai đều cấp phát trang.** `allocate` lấy số từ `db_size` của snapshot, nên hai giao dịch cùng phát số 4, 5, 6, ... Phép kiểm trang đã ghi cũng bắt được trường hợp này (số trang trùng đã có frame mới), nên hai điều kiện che cho nhau. Mutant bỏ từng cái riêng lẻ sống sót, còn bỏ cả hai thì bị giết.
+- **Một trang đã đọc hay đã ghi có frame mới hơn.**
+
+**Kích thước database.** Khi nhận trang riêng, `db_size` là `max(mới nhất, của giao dịch)`. Nếu giao dịch không cấp phát gì mà lấy lại kích thước của snapshot, thì các trang người khác vừa cấp phát sẽ bị phát lại cho người sau (`a_validated_commit_keeps_the_latest_database_size`).
+
+**Lỗi test tìm ra: các lần đọc trước câu ghi đầu tiên.** Giao dịch bắt đầu bằng `SELECT` chạy ở `InRead`, trên một `ReadTxn` thường. Lúc đó chưa có `WriteTxn` nào để ghi lại tập đã đọc. Bản đầu tiên vì vậy bỏ sót đúng những lần đọc quan trọng nhất: đọc rồi mới ghi. `a_changed_read_page_sends_the_transaction_to_the_replay` thất bại ngay lần chạy đầu. Nếu không có test đó, giao dịch đọc 100, ghi ở lá khác, sẽ được nhận dù dòng nó đọc đã thành 110. Sửa: trong giao dịch lạc quan, `InRead` đọc qua `Recording` (một `PageRead` ghi lại id trang), và tập đó được trao cho `WriteTxn` lúc nâng cấp (`note_reads`). Giao dịch chỉ đọc vẫn là `ReadTxn`, nên vẫn không bị checkpoint làm hết hạn.
+
+**Vì sao vẫn serializable.** Mọi thứ một câu lệnh thấy (kết quả, lỗi, trang nó sinh) đều là hàm của nội dung các trang nó đọc. Các trang đó giống hệt ở snapshot và ở lúc COMMIT. Vậy chạy lại ở lúc COMMIT sẽ cho cùng kết quả và cùng trang, tức nhận trang riêng cũng chính là chạy giao dịch tại điểm COMMIT. Điều này chỉ đúng vì lớp SQL chỉ đọc trang, không đọc `db_size` hay trạng thái nào khác của engine. Thêm một thứ như thế thì phải đưa nó vào phép kiểm.
+
+**Giới hạn.** Kiểm theo trang thô hơn kiểm theo dòng. Hai `UPDATE` vào hai dòng cùng một lá vẫn phải chạy lại, dù không đụng nhau. Và mọi `INSERT` với id tăng dần đều rơi vào lá cuối, nên `txn` ở §5 gần như không bao giờ đi được đường này. Nó có ích khi giao dịch rải ra nhiều trang, như `UPDATE` một tài khoản ngẫu nhiên (§5.1).
+
 ## 3. Cái giá
 
-- **CPU gấp đôi** khi có người commit trước: mỗi câu lệnh chạy hai lần. Lần thứ hai chạy dưới slot, nên một giao dịch dài (quét lớn) giữ slot lâu đúng bằng thời gian chạy lại nó. Vẫn tốt hơn giữ slot qua mạng, nhưng không miễn phí.
+- **CPU gấp đôi** khi có người commit trước và một trang giao dịch đã đụng bị đổi (§2.2): mỗi câu lệnh chạy hai lần. Lần thứ hai chạy dưới slot, nên một giao dịch dài (quét lớn) giữ slot lâu đúng bằng thời gian chạy lại nó. Vẫn tốt hơn giữ slot qua mạng, nhưng không miễn phí.
 - **Lỗi đến muộn.** Trùng khóa với một giao dịch **chưa commit** không được báo ở `INSERT` (`23505`), mà ở COMMIT, dưới dạng `40001`. Ứng dụng phải thử lại cả giao dịch, giống SERIALIZABLE của PostgreSQL.
 - **Kết quả không có thứ tự.** Một `SELECT` không `ORDER BY` có thể trả dòng theo thứ tự khác ở lần chạy lại (ví dụ nếu bảng thống kê mới làm planner đổi kế hoạch). Đó là "kết quả khác", nên có thể gây một `40001` thừa. An toàn, nhưng thừa.
 - **Hàm không tất định.** loopdb chưa có `now()` hay `random()`. Nếu có, một kết quả chứa chúng sẽ luôn khác khi chạy lại (tức `40001` thừa). Một giá trị chỉ được ghi xuống mà không trả về thì vẫn hợp lệ: client không thấy nó.
@@ -123,12 +149,31 @@ Cách của loopdb gần với việc "chạy lại tất định" của Calvin,
 - **`40001`: 5 lần trên khoảng 200.000 giao dịch `txn-opt`.** Mọi khóa đều khác nhau, nên lần chạy lại không bao giờ cho kết quả khác. Đó là những giao dịch đang đọc trang giữa chừng `INSERT` thì một checkpoint làm snapshot của chúng hết hạn (§2.1).
 - **WAL lúc xong: 3–5 MiB**, như các kiểu khác. Trước khi sửa lỗi 2 ở §2.1 thì là 74–100 MiB.
 
+### 5.1. `UPDATE` một tài khoản ngẫu nhiên: kiểm theo trang có đáng không
+
+`txn` ở trên luôn chèn vào lá cuối, nên 97% commit phải chạy lại. Để thử §2.2 cần một tải rải ra nhiều trang. `loopdb-pgbench --mode update` giống giao dịch TPC-B của pgbench: `BEGIN`, rồi `UPDATE accounts SET abalance = abalance + d WHERE aid = <ngẫu nhiên>`, rồi `COMMIT`, ba message như `txn`. Bảng có 20.000 dòng khoảng 100 byte (khoảng 500 lá), tạo bằng `--setup --accounts 20000`.
+
+So sánh A/B trên cùng tải. `update-optr` là server `--optimistic-txn --optimistic-replay-only`, tức tắt kiểm theo trang (`Options::optimistic_page_check`, chỉ để đo). `update-opt` là đầy đủ. Số cuối dòng lấy từ `SHOW loopdb_optimistic` (mới, riêng của loopdb). 5 lượt × 5 giây, đo xen kẽ, fsync của host ~7–10 ms.
+
+| FS | conn | một writer | chỉ chạy lại | **kiểm trang** | commit/fsync | không đổi / kiểm trang / chạy lại |
+|---|---|---|---|---|---|---|
+| virtio | 8 | 308 | 387 | 372 | 3,99 | 27% / 72% / 0% |
+| virtio | 64 | 803 (p50 71,9 ms) | 1.590 (30,5 ms) | **1.763** (28,0 ms) | 8,2 → 24,2 | 4% / 93% / 3% |
+| RAM disk | 8 | 1.129 | 2.026 | 2.124 | 1,15 | 3% / 96% / 1% |
+| RAM disk | 64 | 1.014 | 2.024 | 2.101 | 1,26 | 3% / 82% / 14% |
+
+- **Giao dịch lạc quan gấp đôi một writer** (803 → 1.763 trên virtio, 1.014 → 2.101 trên RAM disk), như với `txn`.
+- **Kiểm theo trang bỏ được gần hết các lần chạy lại.** 93–96% commit được nhận nhờ kiểm trang. Số phải chạy lại tăng khi có nhiều kết nối: ở 64 kết nối trên RAM disk, mỗi giao dịch có khoảng 64 commit chen vào trong lúc nó mở. Với 500 lá, xác suất một trong số đó trùng lá của nó là cỡ 64/500 ≈ 12%, và đo được 14%.
+- **Nhưng throughput chỉ tăng thêm 4–11%.** Chạy lại một `UPDATE` một dòng vốn đã rẻ, nên bớt nó không thay đổi mấy. Cái đắt là giữ slot qua mạng, và chế độ lạc quan đã bỏ được cái đó ở cả hai phiên bản. Kiểm theo trang sẽ đáng hơn với giao dịch dài (nhiều câu lệnh, hay một quét lớn), vì lúc đó chạy lại giữ slot lâu.
+- **0 xung đột thật.** Số dư thay đổi, nhưng mỗi giao dịch chỉ cho client thấy `UPDATE 1`, nên chạy lại luôn ra cùng kết quả. 3–7 lần `40001` mỗi cấu hình đến từ snapshot hết hạn (40–57 lần hết hạn), không phải từ xung đột.
+
 ## 6. Kiểm chứng
 
-- 13 test trong [optimistic.rs](../../loopdb/tests/optimistic.rs). Ba test cuối kiểm checkpoint: giao dịch lạc quan đang mở không chặn reset WAL, nhưng đọc trên snapshot đã hết hạn thì nhận `40001`, và reader thường vẫn chặn reset như trước. Thêm `a_checkpoint_blocked_by_a_reader_is_not_retried_at_every_commit` trong [snapshots.rs](../../loopdb/tests/snapshots.rs).
+- 19 test trong [optimistic.rs](../../loopdb/tests/optimistic.rs). 6 test mới cho §2.2: lá khác nhau thì không chạy lại; trang đã đọc bị đổi thì đi chạy lại; write skew (hai bác sĩ trực) bị từ chối; cả hai cùng cấp phát trang; giữ kích thước database mới nhất; WAL reset kể từ snapshot. Ba test cuối kiểm checkpoint: giao dịch lạc quan đang mở không chặn reset WAL, nhưng đọc trên snapshot đã hết hạn thì nhận `40001`, và reader thường vẫn chặn reset như trước. Thêm `a_checkpoint_blocked_by_a_reader_is_not_retried_at_every_commit` trong [snapshots.rs](../../loopdb/tests/snapshots.rs).
 - Mười test đầu: hai session trong một thread cho từng kiểu xen kẽ chính xác. Test cuối cho 8 thread cùng đọc-sửa-ghi một số dư, mỗi lần `SELECT` rồi `UPDATE` với giá trị do client tính, thử lại khi gặp `40001`. Số dư cuối phải đúng 100 + 8 × 25, tức không mất lần cộng nào. Số `40001` phải bằng `optimistic_conflicts`.
 - 1 test giao thức ([pgwire.rs](../../loopdb/tests/pgwire.rs)): hai kết nối cùng ghi trong giao dịch mở mà không chờ nhau, và `40001` cho khóa trùng.
-- Mutation 12/12. Chín mutant về giao dịch lạc quan (chi tiết bên dưới), và ba về checkpoint: không bao giờ làm hết hạn, không kiểm epoch, và đếm giao dịch lạc quan như reader thường. Mutant "không bao giờ làm hết hạn" đáng chú ý: WAL **vẫn reset**, vì checkpoint đã bỏ qua `spec_readers`. Reset đó không an toàn, và chỉ test đọc trên snapshot hết hạn bắt được, vì lần đọc đó trả về dòng từ file chính đã mới hơn. Chín mutant về giao dịch lạc quan:
+- Mutation cho §2.2: 6/6 sau khi thêm test. Lần đầu 3/6: hai điều kiện "cùng cấp phát" và "trang đã ghi có frame mới" che cho nhau (bỏ cả hai thì bị giết), còn "WAL reset" cần một test mới, trong đó lần reset xảy ra **sau** commit cuối cùng đụng tới trang.
+- Mutation 12/12 cho phần còn lại. Chín mutant về giao dịch lạc quan (chi tiết bên dưới), và ba về checkpoint: không bao giờ làm hết hạn, không kiểm epoch, và đếm giao dịch lạc quan như reader thường. Mutant "không bao giờ làm hết hạn" đáng chú ý: WAL **vẫn reset**, vì checkpoint đã bỏ qua `spec_readers`. Reset đó không an toàn, và chỉ test đọc trên snapshot hết hạn bắt được, vì lần đọc đó trả về dòng từ file chính đã mới hơn. Chín mutant về giao dịch lạc quan:
   - không so digest;
   - luôn hay không bao giờ nhận trang riêng;
   - không ghi lại các lần đọc;
@@ -151,6 +196,6 @@ Cách của loopdb gần với việc "chạy lại tất định" của Calvin,
 ## Bài tập
 
 1. **Giữ dòng thay vì digest** khi kết quả nhỏ, và chỉ băm khi lớn. Đo bộ nhớ và CPU so với băm luôn.
-2. **Nhận trang riêng cả khi có người commit trước**, nếu không trang nào giao dịch đã đọc hay ghi bị đổi (theo `State.index`). Lúc đó không cần chạy lại. Ghi lại tập trang đã đọc trong `WriteTxn::page`. Bao nhiêu phần trăm giao dịch ở §5 đi được đường này?
+2. **Nhận trang riêng cả khi có người commit trước.** (Đã làm: §2.2 và §5.1.) Tiếp theo: kiểm theo **dòng** thay vì theo trang. Ghi lại khóa đã đọc, đã ghi, và các khoảng đã quét (để bắt dòng ma), rồi so với các khóa mà các commit sau snapshot đã đổi. Cần giữ gì cho mỗi commit, và giữ bao lâu?
 3. **`now()`**: thêm hàm thời gian. Nó nên lấy giá trị lúc BEGIN, lúc câu lệnh chạy, hay lúc COMMIT, để chạy lại cho cùng kết quả?
 4. **Thử lại ở server.** Với giao dịch gửi trọn trong một message (`batch`), server có thể tự chạy lại khi gặp `40001`, vì client chưa thấy gì. Với `txn` thì không. Vì sao?

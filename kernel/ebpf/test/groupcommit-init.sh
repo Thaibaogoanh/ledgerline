@@ -42,15 +42,21 @@ if [ "$BENCH" = server ]; then
               continue
             fi
             # MODE-opt: the same client, against a server with
-            # --optimistic-txn.
+            # --optimistic-txn (MODE-optr: and --optimistic-replay-only).
             flags=""
-            case $mode in *-opt) flags=--optimistic-txn ;; esac
+            case $mode in
+              *-opt) flags=--optimistic-txn ;;
+              # -optr: replay every overtaken commit, no page check.
+              *-optr) flags="--optimistic-txn --optimistic-replay-only" ;;
+            esac
+            acct=""
+            case $mode in update*) acct="--accounts $ACCOUNTS" ;; esac
             /loopdb-server --data "/mnt/$fs/bench/db" --listen 127.0.0.1:5433 \
               --max-connections 128 --commit-delay-us "$delay" \
               --commit-siblings "$SIBLINGS" $flags > /tmp/server.log 2>&1 &
             server=$!
-            /loopdb-pgbench --setup > /dev/null || cat /tmp/server.log
-            traced /loopdb-pgbench --mode "${mode%-opt}" "$SECONDS_PER_RUN" "$threads"
+            /loopdb-pgbench --setup $acct > /dev/null || cat /tmp/server.log
+            traced /loopdb-pgbench $acct --mode "${mode%-opt*}" "$SECONDS_PER_RUN" "$threads"
             # A WAL that no checkpoint could reset keeps growing.
             echo "wal bytes: $(wc -c < "/mnt/$fs/bench/db-wal")"
             kill $server

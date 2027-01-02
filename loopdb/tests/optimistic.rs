@@ -193,14 +193,16 @@ fn a_read_of_untouched_data_survives_a_concurrent_commit() {
     );
     ok(&mut a, "ROLLBACK");
 
-    // Optimistic: the replay reads acct 2 again, finds 100 again, commits.
+    // Optimistic: the commit touched only `other`'s pages, none that this
+    // transaction read or wrote, so its pages are taken without a replay.
     let mut a = session(&db, true);
     ok(&mut a, "BEGIN");
     assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 2"), 100);
     ok(&mut w, "INSERT INTO other VALUES (8)");
     ok(&mut a, "UPDATE acct SET bal = 90 WHERE id = 2");
     ok(&mut a, "COMMIT");
-    assert_eq!(db.stats().optimistic_replayed, 1);
+    let st = db.stats();
+    assert_eq!((st.optimistic_validated, st.optimistic_replayed), (1, 0));
     assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 2"), 90);
 }
 
@@ -382,4 +384,185 @@ fn an_ordinary_reader_still_holds_the_wal_back() {
     // Still its snapshot, still consistent.
     assert_eq!(int(&mut r, "SELECT count(*) FROM other"), 0);
     ok(&mut r, "COMMIT");
+}
+
+/// A table of `n` rows with 80-byte fillers: about 40 rows per leaf.
+fn big_table(db: &Database, name: &str, n: i64) {
+    let mut s = session(db, false);
+    ok(
+        &mut s,
+        &format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, v BIGINT, f TEXT)"),
+    );
+    for k in (0..n).step_by(100) {
+        let rows: Vec<String> = (k..(k + 100).min(n))
+            .map(|i| format!("({i}, 0, '{}')", "x".repeat(80)))
+            .collect();
+        ok(
+            &mut s,
+            &format!("INSERT INTO {name} VALUES {}", rows.join(", ")),
+        );
+    }
+}
+
+fn stats(db: &Database) -> (u64, u64, u64, u64) {
+    let st = db.stats();
+    (
+        st.optimistic_unchanged,
+        st.optimistic_validated,
+        st.optimistic_replayed,
+        st.optimistic_conflicts,
+    )
+}
+
+#[test]
+fn writers_on_different_leaves_commit_without_a_replay() {
+    let dir = TempDir::new("opt-disjoint");
+    let db = open(&dir);
+    big_table(&db, "big", 2000);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE big SET v = v + 1 WHERE id = 5");
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "UPDATE big SET v = v + 2 WHERE id = 1905");
+    ok(&mut a, "COMMIT");
+    ok(&mut b, "COMMIT");
+    assert_eq!(stats(&db), (1, 1, 0, 0));
+    let r = a.query("SHOW loopdb_optimistic").unwrap();
+    assert_eq!(
+        r[0].rows[0][0],
+        Value::Text("unchanged=1 validated=1 replayed=0 conflicts=0 expiries=0".into())
+    );
+    assert_eq!(int(&mut a, "SELECT v FROM big WHERE id = 5"), 1);
+    assert_eq!(int(&mut a, "SELECT v FROM big WHERE id = 1905"), 2);
+}
+
+#[test]
+fn a_changed_read_page_sends_the_transaction_to_the_replay() {
+    let dir = TempDir::new("opt-readpage");
+    let db = open(&dir);
+    big_table(&db, "big", 2000);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    // b reads row 5, writes row 1905 (another leaf).
+    ok(&mut b, "BEGIN");
+    assert_eq!(int(&mut b, "SELECT v FROM big WHERE id = 5"), 0);
+    ok(&mut b, "UPDATE big SET v = 9 WHERE id = 1905");
+    // a changes row 6: the leaf b read, not the row.
+    ok(&mut a, "UPDATE big SET v = 1 WHERE id = 6");
+    // The page changed, so b cannot be taken as it is; the replay reads
+    // row 5 again, still 0, and commits.
+    ok(&mut b, "COMMIT");
+    assert_eq!(stats(&db).2, 1);
+    // Now the row b reads itself changes: the replay sees it, 40001.
+    ok(&mut b, "BEGIN");
+    assert_eq!(int(&mut b, "SELECT v FROM big WHERE id = 5"), 0);
+    ok(&mut b, "UPDATE big SET v = 10 WHERE id = 1905");
+    ok(&mut a, "UPDATE big SET v = 1 WHERE id = 5");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(int(&mut a, "SELECT v FROM big WHERE id = 1905"), 9);
+}
+
+#[test]
+fn write_skew_is_refused() {
+    // Two doctors on call; each may leave if the other stays. Under
+    // snapshot isolation both leave (each saw two on call). Serializable
+    // must refuse one.
+    let dir = TempDir::new("opt-skew");
+    let db = open(&dir);
+    let mut s = session(&db, false);
+    ok(
+        &mut s,
+        "CREATE TABLE oncall (id BIGINT PRIMARY KEY, here BIGINT)",
+    );
+    ok(&mut s, "INSERT INTO oncall VALUES (1, 1), (2, 1)");
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    for (c, id) in [(&mut a, 1), (&mut b, 2)] {
+        ok(c, "BEGIN");
+        assert_eq!(int(c, "SELECT count(*) FROM oncall WHERE here = 1"), 2);
+        ok(c, &format!("UPDATE oncall SET here = 0 WHERE id = {id}"));
+    }
+    ok(&mut a, "COMMIT");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(int(&mut s, "SELECT count(*) FROM oncall WHERE here = 1"), 1);
+}
+
+#[test]
+fn pages_allocated_by_both_go_to_the_replay() {
+    let dir = TempDir::new("opt-alloc");
+    let db = open(&dir);
+    big_table(&db, "t1", 10);
+    big_table(&db, "t2", 10);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    let many = |t: &str, from: i64| {
+        let rows: Vec<String> = (from..from + 200)
+            .map(|i| format!("({i}, 0, '{}')", "y".repeat(80)))
+            .collect();
+        format!("INSERT INTO {t} VALUES {}", rows.join(", "))
+    };
+    // Each splits its own tree, numbering new pages from the same size.
+    ok(&mut a, "BEGIN");
+    ok(&mut a, &many("t1", 100));
+    ok(&mut b, "BEGIN");
+    ok(&mut b, &many("t2", 100));
+    ok(&mut a, "COMMIT");
+    ok(&mut b, "COMMIT");
+    assert_eq!(stats(&db), (1, 0, 1, 0));
+    assert_eq!(int(&mut a, "SELECT count(*) FROM t1"), 210);
+    assert_eq!(int(&mut a, "SELECT count(*) FROM t2"), 210);
+}
+
+#[test]
+fn a_validated_commit_keeps_the_latest_database_size() {
+    let dir = TempDir::new("opt-size");
+    let db = open(&dir);
+    big_table(&db, "t1", 10);
+    big_table(&db, "t2", 10);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "UPDATE t2 SET v = 1 WHERE id = 3"); // allocates nothing
+                                                    // a grows the database.
+    let rows: Vec<String> = (100..300)
+        .map(|i| format!("({i}, 0, '{}')", "y".repeat(80)))
+        .collect();
+    ok(
+        &mut a,
+        &format!("INSERT INTO t1 VALUES {}", rows.join(", ")),
+    );
+    let size = db.stats().db_size_pages;
+    ok(&mut b, "COMMIT");
+    assert_eq!(stats(&db).1, 1);
+    // Taking b's snapshot size would hand a's pages out again.
+    assert_eq!(db.stats().db_size_pages, size);
+    let rows: Vec<String> = (100..300)
+        .map(|i| format!("({i}, 0, '{}')", "z".repeat(80)))
+        .collect();
+    ok(
+        &mut b,
+        &format!("INSERT INTO t2 VALUES {}", rows.join(", ")),
+    );
+    assert_eq!(int(&mut a, "SELECT count(*) FROM t1"), 210);
+    assert_eq!(int(&mut a, "SELECT count(*) FROM t2"), 210);
+    assert_eq!(int(&mut a, "SELECT v FROM t2 WHERE id = 3"), 1);
+}
+
+#[test]
+fn a_wal_reset_since_the_snapshot_sends_the_transaction_to_the_replay() {
+    let dir = TempDir::new("opt-reset");
+    let db = open_checkpointing(&dir);
+    setup(&db);
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (100)");
+    let mut w = session(&db, false);
+    ok(&mut w, "INSERT INTO other VALUES (1)"); // the page a wrote
+    let resets = db.stats().wal_resets;
+    // Enough commits elsewhere for checkpoints to reset the WAL: the frame
+    // that changed `other` is no longer indexed, as if nothing had.
+    for i in 10..40 {
+        ok(&mut w, &format!("INSERT INTO acct VALUES ({i}, 0)"));
+    }
+    assert!(db.stats().wal_resets > resets);
+    ok(&mut a, "COMMIT");
+    // Taking a's page as it was would drop row 1.
+    assert_eq!(stats(&db).2, 1);
+    assert_eq!(int(&mut w, "SELECT count(*) FROM other"), 2);
 }

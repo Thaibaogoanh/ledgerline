@@ -21,7 +21,8 @@
 //! Lock order (always acquired in this order): writer slot → wal_gen → state
 //! → wal → cache.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -57,6 +58,10 @@ pub struct Options {
     /// Wait only if at least this many other write transactions are open
     /// (PostgreSQL's `commit_siblings`): a lone client never waits.
     pub commit_siblings: usize,
+    /// Let an optimistic commit skip the replay when no page it read or
+    /// wrote changed since its snapshot (docs/loopdb/26 §2.2). Off: every
+    /// commit that others overtook is replayed; for measuring the check.
+    pub optimistic_page_check: bool,
 }
 
 impl Default for Options {
@@ -67,6 +72,7 @@ impl Default for Options {
             writer_wait: Duration::from_secs(5),
             commit_delay: Duration::ZERO,
             commit_siblings: 5, // PostgreSQL's default
+            optimistic_page_check: true,
         }
     }
 }
@@ -103,6 +109,9 @@ pub struct Stats {
     /// Optimistic commits (`WriteTxn::commit_optimistic`): nobody had
     /// committed since the snapshot, so the pages were taken as they were...
     pub optimistic_unchanged: u64,
+    /// ... or others had committed, but no page it read or wrote has a
+    /// newer version: taken as they were, without a replay ...
+    pub optimistic_validated: u64,
     /// ... replayed on the latest state, with the same results ...
     pub optimistic_replayed: u64,
     /// ... or replayed with a different result: refused with 40001.
@@ -167,7 +176,8 @@ struct Inner {
     commits: AtomicU64,
     commit_fsyncs: AtomicU64,
     commit_delays: AtomicU64,
-    optimistic: [AtomicU64; 3],
+    /// unchanged, replayed, conflicts, validated (see `Stats`).
+    optimistic: [AtomicU64; 4],
     /// WAL size (frames) at which a commit checkpoints next. A checkpoint
     /// that cannot reset the WAL (a reader still needs old frames) moves it
     /// `checkpoint_after_frames` further, rather than leaving every later
@@ -377,6 +387,7 @@ impl Database {
             finished: false,
             slot: true,
             epoch: None,
+            read: None,
         })
     }
 
@@ -405,6 +416,7 @@ impl Database {
             finished: false,
             slot: false,
             epoch: Some(epoch),
+            read: Some(RefCell::new(HashSet::new())),
         })
     }
 
@@ -449,6 +461,7 @@ impl Database {
             optimistic_unchanged: self.inner.optimistic[0].load(Ordering::Relaxed),
             optimistic_replayed: self.inner.optimistic[1].load(Ordering::Relaxed),
             optimistic_conflicts: self.inner.optimistic[2].load(Ordering::Relaxed),
+            optimistic_validated: self.inner.optimistic[3].load(Ordering::Relaxed),
             speculative_expiries: self.inner.spec_expiries.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.load(Ordering::Relaxed),
             wal_resets: self.inner.wal_resets.load(Ordering::Relaxed),
@@ -773,6 +786,9 @@ pub struct WriteTxn {
     slot: bool,
     /// Speculative: the epoch its snapshot belongs to (`Inner::spec_epoch`).
     epoch: Option<u64>,
+    /// Speculative: every page read from the snapshot (the pages it wrote
+    /// are the keys of `dirty`), for `unchanged_since_snapshot`.
+    read: Option<RefCell<HashSet<PageId>>>,
 }
 
 impl WriteTxn {
@@ -888,10 +904,57 @@ impl WriteTxn {
         }
     }
 
+    /// Pages this speculative transaction read before it existed: by the
+    /// read transaction it continues (`begin_speculative(Some(..))`), on the
+    /// same snapshot. Validation needs them like its own reads.
+    pub fn note_reads(&self, pages: impl IntoIterator<Item = PageId>) {
+        if let Some(read) = &self.read {
+            read.borrow_mut().extend(pages);
+        }
+    }
+
+    /// Whether the commits since this speculative transaction's snapshot
+    /// left every page it read or wrote as it was. Then running it now, on
+    /// the latest state, would read the same pages and write the same ones:
+    /// its private pages are exactly what a replay would produce. Called
+    /// under the writer slot, so no commit can slip in before ours.
+    ///
+    /// Three ways to say "cannot tell", each sending it to the replay:
+    /// - the WAL was reset since the snapshot: versions older than the
+    ///   reset are no longer indexed;
+    /// - it allocated pages and the database grew meanwhile: someone else
+    ///   got the same page numbers;
+    /// - a page it touched has a frame newer than the snapshot.
+    fn unchanged_since_snapshot(&self) -> bool {
+        let Some(read) = &self.read else {
+            return false;
+        };
+        if !self.inner.opts.optimistic_page_check {
+            return false;
+        }
+        let st = lock(&self.inner.state);
+        if st.frame_base > self.snap.mx {
+            return false;
+        }
+        if self.db_size != self.snap.db_size && st.db_size != self.snap.db_size {
+            return false;
+        }
+        let newer = |id: &PageId| {
+            st.index
+                .get(id)
+                .and_then(|v| v.last())
+                .is_some_and(|&g| g > self.snap.mx)
+        };
+        let read = read.borrow();
+        !read.iter().any(newer) && !self.dirty.keys().any(newer)
+    }
+
     /// Commit a speculative transaction (`begin_speculative`). Takes the
     /// writer slot, then:
     /// - if nobody committed since its snapshot, its pages are what the
     ///   single writer would have produced: they are committed as they are;
+    /// - if others committed but none of them changed a page it read or
+    ///   wrote (`unchanged_since_snapshot`), the same holds;
     /// - otherwise `replay` runs the transaction again on a fresh write
     ///   transaction over the latest state, under the slot. It answers
     ///   whether every statement gave the client the same result as the
@@ -918,12 +981,21 @@ impl WriteTxn {
         };
         let mut w = db.begin_write()?;
         let counter = &db.inner.optimistic;
-        if w.snap.mx == self.snap.mx {
+        let path = if w.snap.mx == self.snap.mx {
+            Some(0)
+        } else if self.unchanged_since_snapshot() {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(path) = path {
             let mut spec = self;
             w.dirty = std::mem::take(&mut spec.dirty);
-            w.db_size = spec.db_size;
+            // Pages it allocated imply the size did not move (checked);
+            // otherwise keep the latest size, which others may have grown.
+            w.db_size = w.db_size.max(spec.db_size);
             drop(spec); // no longer an open transaction of its own
-            counter[0].fetch_add(1, Ordering::Relaxed);
+            counter[path].fetch_add(1, Ordering::Relaxed);
             return w.commit();
         }
         drop(self);
@@ -1007,6 +1079,9 @@ impl PageRead for WriteTxn {
         }
         let p = self.inner.read_page(&self.snap, id)?;
         self.check_epoch()?;
+        if let Some(read) = &self.read {
+            read.borrow_mut().insert(id);
+        }
         Ok(PageRef::Shared(p))
     }
 }
@@ -1016,6 +1091,9 @@ impl PageWrite for WriteTxn {
         if !self.dirty.contains_key(&id) {
             let base = self.inner.read_page(&self.snap, id)?;
             self.check_epoch()?;
+            if let Some(read) = &self.read {
+                read.borrow_mut().insert(id);
+            }
             self.dirty.insert(id, (*base).clone());
         }
         Ok(self.dirty.get_mut(&id).expect("just inserted"))

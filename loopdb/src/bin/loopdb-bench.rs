@@ -1,7 +1,8 @@
 //! Commit throughput of the storage engine under concurrent writers.
 //!
 //! ```text
-//! cargo run --release --bin loopdb-bench -- <dir> [seconds per step] [threads...]
+//! cargo run --release --bin loopdb-bench -- [--commit-delay-us N] [--commit-siblings N] \
+//!     <dir> [seconds per step] [threads...]
 //! ```
 //!
 //! Every thread loops: begin, insert one 100-byte row, commit (durable). The
@@ -13,7 +14,18 @@ use std::time::{Duration, Instant};
 use loopdb::{BTree, Database, Options, CATALOG_ROOT};
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut delay = Duration::ZERO;
+    let mut siblings = Options::default().commit_siblings;
+    while args.len() > 2 && args[1].starts_with("--") {
+        let value: u64 = args[2].parse().expect("a number");
+        match args[1].as_str() {
+            "--commit-delay-us" => delay = Duration::from_micros(value),
+            "--commit-siblings" => siblings = value as usize,
+            other => panic!("unknown option {other}"),
+        }
+        args.drain(1..3);
+    }
     let dir = args.get(1).cloned().unwrap_or_else(|| "bench-data".into());
     let secs: u64 = args.get(2).map_or(5, |s| s.parse().expect("seconds"));
     let mut steps: Vec<usize> = args
@@ -26,11 +38,17 @@ fn main() {
     }
     std::fs::create_dir_all(&dir).unwrap();
 
-    println!("threads  commits/s   p50 ms   p99 ms  commits  commit fsyncs  commits/fsync");
+    println!(
+        "commit_delay {} us, commit_siblings {siblings}",
+        delay.as_micros()
+    );
+    println!("threads  commits/s   p50 ms   p99 ms  commits  commit fsyncs  commits/fsync  delays");
     for threads in steps {
         let path = format!("{dir}/bench-{}-{threads}.db", std::process::id());
         let opts = Options {
             writer_wait: Duration::from_secs(60),
+            commit_delay: delay,
+            commit_siblings: siblings,
             ..Options::default()
         };
         let db = Database::open(&path, opts).expect("open");
@@ -73,13 +91,14 @@ fn main() {
         // commits when group commit shared them (docs/loopdb/11).
         let st = db.stats();
         println!(
-            "{threads:7}  {:9.0}  {:7.2}  {:7.2}  {:7}  {:13}  {:13.2}",
+            "{threads:7}  {:9.0}  {:7.2}  {:7.2}  {:7}  {:13}  {:13.2}  {:6}",
             lat.len() as f64 / elapsed,
             p(0.5),
             p(0.99),
             st.commits,
             st.commit_fsyncs,
-            st.commits as f64 / st.commit_fsyncs.max(1) as f64
+            st.commits as f64 / st.commit_fsyncs.max(1) as f64,
+            st.commit_delays
         );
         drop(db);
         let _ = std::fs::remove_file(&path);

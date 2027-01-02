@@ -313,13 +313,81 @@ Mỗi commit chờ hai fsync: fsync đang chạy khi nó tới, rồi fsync củ
 
 ### 10.4. Vì sao không phải n commit mỗi fsync
 
-Muốn một nhóm chứa cả n giao dịch thì leader phải **chờ** trước khi fsync, để các giao dịch vừa được ACK kịp append. PostgreSQL có đúng nút này: `commit_delay` (µs chờ trước khi flush WAL), chỉ áp dụng khi có ít nhất `commit_siblings` giao dịch khác đang mở. loopdb cố ý không chờ (loopdb 11 §2), để một client đơn lẻ không bị chậm thêm. Bảng trên cho thấy cái giá: ở 8 thread, độ trễ là 2 fsync thay vì 1 + thời gian chờ. Nếu leader chờ đủ lâu để các giao dịch vừa được ACK kịp append (dưới kernel debug, mỗi giao dịch cần khoảng 0,3 ms CPU: RAM disk cho ~3.300 commit/s), nhóm có thể gần gấp đôi, và throughput cũng vậy. Cái giá là commit đơn lẻ chậm thêm đúng khoảng chờ đó. Đó là câu hỏi 6 dưới đây.
+Muốn một nhóm chứa cả n giao dịch thì leader phải **chờ** trước khi fsync, để các giao dịch vừa được ACK kịp append. PostgreSQL có đúng nút này: `commit_delay` (µs chờ trước khi flush WAL), chỉ áp dụng khi có ít nhất `commit_siblings` giao dịch khác đang mở. loopdb cố ý không chờ (loopdb 11 §2), để một client đơn lẻ không bị chậm thêm. Bảng trên cho thấy cái giá: ở 8 thread, độ trễ là 2 fsync thay vì 1 + thời gian chờ. §11 thử đúng nút này. Nếu leader chờ đủ lâu để các giao dịch vừa được ACK kịp append (dưới kernel debug, mỗi giao dịch cần khoảng 0,3 ms CPU: RAM disk cho ~3.300 commit/s), nhóm có thể gần gấp đôi, và throughput cũng vậy. Cái giá là commit đơn lẻ chậm thêm đúng khoảng chờ đó. Đó là câu hỏi 6 dưới đây.
 
 ### 10.5. Giới hạn của phép đo
 
 - Kernel debug: KASAN làm phần CPU chậm nhiều lần. Các hàng `ram` là số của kernel debug, không phải của máy thật.
 - `virtio` đo cả đường QEMU → WSL2 → Hyper-V → NTFS. Nó không phải số của một ổ đĩa, và dao động theo tải của Windows.
 - Chỉ đo storage engine (`loopdb-bench` trong tiến trình), không qua SQL và TCP như loopdb 11 §7.
+
+## 11. Thử `commit_delay`
+
+§10.4 đặt câu hỏi: nếu leader chờ một chút trước khi fsync thì sao? Giờ loopdb có đúng hai nút của PostgreSQL:
+
+- `Options::commit_delay` (mặc định 0, tức không bao giờ chờ). `loopdb-server --commit-delay-us`, `loopdb-bench --commit-delay-us`;
+- `Options::commit_siblings` (mặc định 5, như PostgreSQL): chỉ chờ khi có ít nhất ngần ấy giao dịch ghi **khác** đang mở.
+
+### 11.1. Cách làm
+
+Trong `wait_durable`, thread vừa trở thành leader đặt `syncing = true`. Nếu `commit_delay > 0` và số giao dịch ghi khác đang mở đạt `commit_siblings`, nó nhả mutex và ngủ. Sau đó nó mới chốt `goal` và fsync.
+
+```rust
+st.syncing = true;
+if !delay.is_zero() {
+    let others = self.writers_active.load(SeqCst).saturating_sub(1);
+    if others >= self.opts.commit_siblings {
+        self.commit_delays.fetch_add(1, Relaxed);
+        drop(st);
+        std::thread::sleep(delay);   // người khác append, rồi ngủ như follower
+        st = lock(&self.state);
+    }
+}
+let goal = Snapshot { mx: st.mx, .. };   // chốt SAU khi chờ: phủ cả những gì vừa append
+```
+
+Vài điểm:
+- **"Đang mở" đếm thế nào.** `writers_active` tăng khi `begin_write` bắt đầu (kể cả lúc còn chờ slot ghi), và giảm khi `WriteTxn` bị drop, tức sau khi commit hay rollback đã chờ xong fsync của nó. Một guard (`Active`) giảm lại nếu `begin_write` thất bại (`Busy`, `Broken`). Leader trừ chính nó ra.
+- **Vẫn an toàn.** `goal` vẫn được chốt trước khi fsync bắt đầu (loopdb 11 §2), chỉ muộn hơn. Follower đến trong lúc leader ngủ thấy `syncing` và chờ như bình thường.
+- **`commit_delays`** trong `Stats` đếm số lần leader đã chờ, để thấy nút có tác dụng hay không (cột "fsync có chờ" ở bảng dưới).
+
+Test trong [group_commit.rs](../../loopdb/tests/group_commit.rs), dùng `Gate` có sẵn để giữ fsync "đang chạy", nên thứ tự xen kẽ được ép xảy ra:
+- `commit_delay_lets_a_transaction_about_to_commit_join_the_group`: `a` fsync một mình, `b` append trong lúc đó, `c` đang mở giao dịch khi fsync của `a` xong. Có `commit_delay` thì leader của `b` chờ, `c` append vào cùng nhóm: **3 commit, 2 fsync, 1 lần chờ**. Không có độ trễ: 3 fsync, 0 lần chờ. `commit_siblings = 2` với chỉ một giao dịch khác đang mở: không chờ.
+- `a_lone_writer_never_waits_for_commit_delay`: với `commit_delay = 2 s` và `commit_siblings = 1`, ba commit liên tiếp của một client xong trong dưới 2 giây, và không lần nào chờ. Một giao dịch bị bỏ (drop không commit) không còn được đếm là đang mở. `commit_siblings = 0` thì chờ cả khi một mình (3 lần chờ, ≥ 6 giây): nút thật sự có tác dụng.
+
+### 11.2. Kết quả
+
+[groupcommit.sh](../../kernel/ebpf/test/groupcommit.sh) với `DELAYS="0 1000 2000 4000"` (µs), `commit_siblings = 5`, đĩa virtio, 5 lượt × 5 giây. Đo ngày 2027-01-02, cùng máy như §10.
+
+**Bài học về cách đo trước.** Lần chạy đầu đo từng độ trễ liền một mạch (mọi lượt của độ trễ 0, rồi mọi lượt của 1.000, ...). fsync của máy host nhanh dần trong lúc đó, từ 12,5 xuống 7,1 ms. Ở 1 thread, nơi không bao giờ chờ (`commit_siblings`), "độ trễ 1.000 µs" trông nhanh hơn 74%, mà thật ra chỉ là đĩa đã nhanh hơn. Script giờ để lượt lặp ở vòng ngoài cùng, nên mỗi lượt chạy đủ mọi độ trễ ngay cạnh nhau, và mọi cấu hình chịu cùng một độ trôi. Bảng dưới là lần đo xen kẽ đó. Số là trung vị, trong ngoặc là thấp nhất đến cao nhất.
+
+| thread | commit_delay | commit/s | p50 | p99 | commit/fsync | fsync có chờ | fdatasync trung bình |
+|---|---|---|---|---|---|---|---|
+| 1 | 0 | 131 (82–132) | 7,99 ms | 11,2 ms | 1,00 | 0% | 7,16 ms |
+| 1 | 1 ms | 129 (79–138) | 8,12 ms | 10,7 ms | 1,00 | 0% | 7,24 ms |
+| 1 | 4 ms | 122 (79–138) | 8,39 ms | 10,7 ms | 1,00 | 0% | 7,64 ms |
+| 8 | 0 | 564 (328–640) | 13,5 ms | 23,1 ms | 4,00 | 0% | 6,56 ms |
+| 8 | 1 ms | **654** (381–707) | **10,0 ms** | 23,7 ms | 5,65 | 100% | 6,83 ms |
+| 8 | 2 ms | 648 (394–688) | 10,3 ms | 27,6 ms | 6,73 | 100% | 7,39 ms |
+| 8 | 4 ms | 575 (471–611) | 13,1 ms | 32,0 ms | 7,85 | 99% | 8,03 ms |
+| 64 | 0 | 3.448 (2.627–3.716) | 14,7 ms | 62,7 ms | 26,1 | 0% | 5,70 ms |
+| 64 | 1 ms | 3.656 (3.353–3.749) | 15,4 ms | 61,7 ms | 31,6 | 100% | 5,49 ms |
+| 64 | 2 ms | 3.508 (3.452–3.578) | 17,0 ms | 65,1 ms | 35,3 | 100% | 5,67 ms |
+| 64 | 4 ms | 3.338 (3.319–3.359) | 14,6 ms | 68,3 ms | 41,4 | 100% | 5,82 ms |
+
+Số `fdatasync` fsynclat thấy vẫn bằng đúng `commit_fsyncs` ở mọi lượt.
+
+Một lần đo trước đó trên RAM disk (không xen kẽ, 3 lượt), với `commit_delay = 2 ms`: ở 8 thread, commit/fsync lên 7,34 nhưng throughput **giảm** từ 3.477 xuống 2.447 commit/s (−30%). Ở 64 thread thì không đổi (3.525 và 3.512).
+
+### 11.3. Đọc kết quả
+
+- **Một client không bị ảnh hưởng.** Không lần nào chờ (`commit_siblings`). Chênh lệch giữa các hàng 1 thread (131 → 122) nằm trong khoảng dao động của chính chúng.
+- **8 thread, 1 ms: +16% throughput, p50 giảm 26%** (13,5 → 10,0 ms). Nhóm to lên (4,0 → 5,65 commit/fsync). Độ trễ giảm vì mỗi commit không còn chờ trọn hai fsync (hai nhóm thay phiên, §10.3). Phần lớn thời gian nó chờ một fsync cộng 1 ms.
+- **Chờ lâu hơn thì nhóm to hơn nhưng chậm hơn.** 4 ms cho gần đủ 8 commit mỗi fsync (7,85), nhưng mỗi vòng dài thêm 4 ms, nên throughput về lại mức không chờ và p99 xấu hơn. Điểm tốt nhất là khoảng 1 ms, tức cỡ 15% thời gian fsync: vừa đủ để vài giao dịch vừa được ACK kịp append.
+- **64 thread: chỉ +6%.** Nhóm đã to sẵn (26 commit/fsync). Nút cổ chai là phần append tuần tự dưới slot ghi duy nhất, nhất là dưới KASAN, chứ không phải số fsync.
+- **Khi fsync rẻ, chờ là lỗ.** Trên RAM disk (fsync 0,14 ms), chờ 2 ms để tiết kiệm fsync giống như bỏ tiền mua cái đang được cho không: −30% ở 8 thread.
+
+Vậy `commit_delay` chỉ có lợi trong một khoảng hẹp: nhiều writer đồng thời, fsync đắt, và độ trễ nhỏ so với fsync. Tài liệu PostgreSQL (phần cấu hình WAL) khuyên bắt đầu thử từ khoảng một nửa thời gian flush trung bình mà `pg_test_fsync` báo. Ở đây một nửa (~4 ms) đã là quá nhiều. Đó là vì tải ở đây là vòng kín: thread được ACK sẽ commit lại ngay, nên không cần chờ lâu. Tải vòng mở (client đến ngẫu nhiên) có thể khác. Vì vậy loopdb giữ mặc định là 0.
 
 ## Câu hỏi tự kiểm tra
 
@@ -328,7 +396,8 @@ Muốn một nhóm chứa cả n giao dịch thì leader phải **chờ** trư�
 3. `perf_event_open(..., pid = -1, cpu = 0, ...)`: vì sao chương trình vẫn chạy trên mọi CPU? Test nào chứng minh điều đó?
 4. Verifier biết `r0` sau `map_lookup_elem` có thể là NULL. Sau `if r0 == 0 goto out`, nó biết `r0` không NULL ở nhánh rơi xuống. Điều gì xảy ra với kiểu của một **bản sao** `r1 = r0` làm trước phép so sánh?
 5. Consumer của ring buffer dừng ở bản ghi `BUSY` đầu tiên, dù bản ghi sau đã được nộp. Vì sao không đọc tiếp bản ghi sau rồi quay lại?
-6. Ở §10.3, 8 thread cho 4 commit mỗi fsync. Nếu leader chờ 1 ms trước khi fsync (như `commit_delay` của PostgreSQL), hãy ước lượng commit/fsync, commit/s và p50 cho 1 thread và 8 thread trên đĩa virtio. Trên RAM disk thì sao?
+6. Ở §10.3, 8 thread cho 4 commit mỗi fsync. Nếu leader chờ 1 ms trước khi fsync (như `commit_delay` của PostgreSQL), hãy ước lượng commit/fsync, commit/s và p50 cho 1 thread và 8 thread trên đĩa virtio. So với §11.2. Trên RAM disk thì sao?
+7. Lần đo `commit_delay` đầu tiên cho thấy 1 thread "nhanh hơn 74%" với độ trễ 1 ms, dù leader không bao giờ chờ. Giải thích, và nói vì sao đo xen kẽ sửa được lỗi đó mà lặp nhiều lần hơn thì không.
 
 ## Bài tập
 

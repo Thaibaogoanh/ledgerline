@@ -18,6 +18,11 @@ LOOPDB=${LOOPDB:?set LOOPDB to the loopdb directory}
 work=${WORK:-$(mktemp -d)}
 SECONDS_PER_RUN=${SECONDS_PER_RUN:-5}
 REPEAT=${REPEAT:-3}
+# Which file systems, thread counts and commit_delay values (microseconds).
+FSES=${FSES:-virtio ram}
+THREADS=${THREADS:-1 8 64}
+DELAYS=${DELAYS:-0}
+SIBLINGS=${SIBLINGS:-5}
 
 make -s -C "$KDIR" headers_install INSTALL_HDR_PATH="$work/hdr"
 gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
@@ -35,7 +40,8 @@ done
 cp "$work/fsynclat" "$work/target/x86_64-unknown-linux-gnu/release/loopdb-bench" "$work/root/"
 cp "$here/groupcommit-init.sh" "$work/root/init"
 chmod +x "$work/root/init"
-printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\n' "$SECONDS_PER_RUN" "$REPEAT" > "$work/root/params"
+printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\n' \
+  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" > "$work/root/params"
 (cd "$work/root" && find . | cpio -o -H newc --quiet | gzip) > "$work/initramfs.gz"
 
 # ext4 made on the host (busybox has no journal support); cache=none opens

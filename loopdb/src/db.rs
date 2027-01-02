@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,13 @@ pub struct Options {
     pub checkpoint_after_frames: u64,
     /// How long `begin_write` waits for the single writer slot.
     pub writer_wait: Duration,
+    /// How long the leader of a group commit waits before its fsync, so that
+    /// transactions about to commit join the group (PostgreSQL's
+    /// `commit_delay`). Zero: never wait (docs/kernel/03 §11).
+    pub commit_delay: Duration,
+    /// Wait only if at least this many other write transactions are open
+    /// (PostgreSQL's `commit_siblings`): a lone client never waits.
+    pub commit_siblings: usize,
 }
 
 impl Default for Options {
@@ -58,6 +65,8 @@ impl Default for Options {
             cache_pages: 4096, // 32 MiB
             checkpoint_after_frames: 1000,
             writer_wait: Duration::from_secs(5),
+            commit_delay: Duration::ZERO,
+            commit_siblings: 5, // PostgreSQL's default
         }
     }
 }
@@ -89,6 +98,8 @@ pub struct Stats {
     pub commits: u64,
     /// Commit fsyncs of the WAL; fewer than `commits` when commits were grouped.
     pub commit_fsyncs: u64,
+    /// Fsyncs whose leader waited `commit_delay` first.
+    pub commit_delays: u64,
     pub checkpoints: u64,
     pub wal_resets: u64,
     pub cache: CacheStats,
@@ -143,6 +154,10 @@ struct Inner {
     broken: AtomicBool,
     commits: AtomicU64,
     commit_fsyncs: AtomicU64,
+    commit_delays: AtomicU64,
+    /// Write transactions begun and not yet finished, including those
+    /// waiting for the writer slot or for their fsync.
+    writers_active: AtomicUsize,
     checkpoints: AtomicU64,
     wal_resets: AtomicU64,
     opts: Options,
@@ -212,6 +227,8 @@ impl Database {
             broken: AtomicBool::new(false),
             commits: AtomicU64::new(0),
             commit_fsyncs: AtomicU64::new(0),
+            commit_delays: AtomicU64::new(0),
+            writers_active: AtomicUsize::new(0),
             checkpoints: AtomicU64::new(0),
             wal_resets: AtomicU64::new(0),
             opts,
@@ -300,6 +317,8 @@ impl Database {
             return Err(Error::Poisoned);
         }
         let deadline = Instant::now() + self.inner.opts.writer_wait;
+        // Counted while it waits for the slot: it is about to commit.
+        let active = Active::new(&self.inner);
         let mut busy = lock(&self.inner.writer_busy);
         while *busy {
             if self.inner.broken.load(Ordering::SeqCst) {
@@ -318,6 +337,8 @@ impl Database {
         }
         *busy = true;
         drop(busy);
+        // From here the transaction's Drop undoes the count.
+        std::mem::forget(active);
 
         let snap = self.inner.register_snapshot(true);
         Ok(WriteTxn {
@@ -362,6 +383,7 @@ impl Database {
             active_readers: st.readers.values().sum(),
             commits: self.inner.commits.load(Ordering::Relaxed),
             commit_fsyncs: self.inner.commit_fsyncs.load(Ordering::Relaxed),
+            commit_delays: self.inner.commit_delays.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.load(Ordering::Relaxed),
             wal_resets: self.inner.wal_resets.load(Ordering::Relaxed),
             cache: self.inner.cache.stats(),
@@ -433,6 +455,21 @@ impl Inner {
                 continue;
             }
             st.syncing = true;
+            // commit_delay: give transactions about to commit time to append,
+            // if enough are open. Followers arriving meanwhile see `syncing`
+            // and wait; the goal below then covers what they appended.
+            let delay = self.opts.commit_delay;
+            if !delay.is_zero() {
+                // The caller's own transaction is still open (or none is:
+                // a checkpoint of a read-only database).
+                let others = self.writers_active.load(Ordering::SeqCst).saturating_sub(1);
+                if others >= self.opts.commit_siblings {
+                    self.commit_delays.fetch_add(1, Ordering::Relaxed);
+                    drop(st);
+                    std::thread::sleep(delay);
+                    st = lock(&self.state);
+                }
+            }
             // Fixed BEFORE the fsync starts: frames appended while it runs may
             // or may not be included, so they wait for the next one.
             let goal = Snapshot {
@@ -735,8 +772,27 @@ impl WriteTxn {
     }
 }
 
+/// A write transaction counted in `writers_active` until dropped.
+struct Active<'a>(&'a Inner);
+
+impl<'a> Active<'a> {
+    fn new(inner: &'a Inner) -> Self {
+        inner.writers_active.fetch_add(1, Ordering::SeqCst);
+        Active(inner)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.writers_active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for WriteTxn {
     fn drop(&mut self) {
+        // After commit or rollback (which consume the transaction and have
+        // waited for their fsync), or on an abandoned one.
+        self.inner.writers_active.fetch_sub(1, Ordering::SeqCst);
         if !self.finished {
             if self.snap.mx != u64::MAX {
                 self.inner.unregister_snapshot(self.snap);

@@ -62,6 +62,19 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|_| usage("--cache-mib must be a number"));
                 opts.cache_pages = (mib * 1024 * 1024 / loopdb::page::PAGE_SIZE).max(16);
             }
+            // Group commit: the leader waits this long before its fsync when
+            // enough other writers are open (docs/kernel/03 §11).
+            "--commit-delay-us" => {
+                let us: u64 = value("--commit-delay-us")
+                    .parse()
+                    .unwrap_or_else(|_| usage("--commit-delay-us must be a number"));
+                opts.commit_delay = std::time::Duration::from_micros(us);
+            }
+            "--commit-siblings" => {
+                opts.commit_siblings = value("--commit-siblings")
+                    .parse()
+                    .unwrap_or_else(|_| usage("--commit-siblings must be a number"));
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -146,7 +159,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("error: {msg}");
     }
     eprintln!(
-        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32]"
+        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32] [--commit-delay-us 0] [--commit-siblings 5]"
     );
     std::process::exit(2)
 }

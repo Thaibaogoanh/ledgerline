@@ -117,7 +117,7 @@ cargo run --release --bin loopdb-bench -- ./bench-data 5 1 4 16
 cargo test --release --test group_commit
 ```
 
-Đo lại bên trong kernel bằng eBPF ([kernel 03 §10](../kernel/03-ebpf-fsync-latency.md)): trên một đĩa thật có fsync ~12 ms, 8 thread cho 4 commit mỗi fsync (hai nhóm thay phiên, mỗi commit chờ 2 fsync), 64 thread cho 25,6. Số fsync loopdb tự đếm khớp đúng với số `fdatasync` kernel thấy.
+Đo lại bên trong kernel bằng eBPF ([kernel 03 §10](../kernel/03-ebpf-fsync-latency.md)): trên một đĩa thật có fsync ~12 ms, 8 thread cho 4 commit mỗi fsync (hai nhóm thay phiên, mỗi commit chờ 2 fsync), 64 thread cho 25,6. Số fsync loopdb tự đếm khớp đúng với số `fdatasync` kernel thấy. `commit_delay`/`commit_siblings` như PostgreSQL (mặc định tắt) được thử ở [kernel 03 §11](../kernel/03-ebpf-fsync-latency.md): chờ 1 ms cho 8 thread nhanh hơn 16% và p50 thấp hơn 26%, chờ 4 ms thì mất hết lợi ích, và trên RAM disk thì chậm đi 30%.
 
 ## 8. Giới hạn
 

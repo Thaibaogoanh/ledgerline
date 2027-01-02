@@ -1,0 +1,270 @@
+# kernel 03: fsynclat, đo độ trễ fsync bằng eBPF viết tay
+
+[Mục lục tài liệu](../README.md) · [kernel 02: task_io_stat](02-task-io-stat-syscall.md) · [kernel 01: loopq](01-loopq-char-device.md) · [loopbox 03: seccomp BPF](../loopbox/03-privileges-seccomp.md) · [loopdb 05: group commit](../loopdb/05-group-commit.md)
+
+Code trong [kernel/ebpf/](../../kernel/ebpf/):
+- [fsynclat.c](../../kernel/ebpf/fsynclat.c): trình hợp dịch BPF nhỏ, bốn chương trình eBPF, nạp bằng `bpf(2)`, gắn vào tracepoint, đọc ring buffer;
+- [fsynclat.h](../../kernel/ebpf/fsynclat.h): API (`fl_open`, `fl_stats`, `fl_poll`, `fl_close`) và bố cục dữ liệu chung giữa kernel và user space;
+- [main.c](../../kernel/ebpf/main.c): công cụ dòng lệnh `fsynclat`;
+- test [fsynclat_test.c](../../kernel/ebpf/test/fsynclat_test.c), [init.sh](../../kernel/ebpf/test/init.sh), [run-qemu.sh](../../kernel/ebpf/test/run-qemu.sh), [build-kernel.sh](../../kernel/ebpf/test/build-kernel.sh).
+
+Milestone K3 của hướng kernel. K1 là code nạp vào kernel dưới dạng module, K2 sửa chính kernel. K3 là cách thứ ba để chạy code của mình trong kernel: **eBPF**. Chương trình được kernel kiểm (verifier) trước khi chạy, nên không làm sập kernel được, và không cần build lại kernel hay nạp module. Đây là cách các công cụ quan sát hiện đại làm việc (bcc, bpftrace, Cilium, Pixie, Parca).
+
+## 0. Làm gì, vì sao chọn bài này
+
+Ledgerline sống nhờ `fsync`: loopdb ghi WAL rồi `fsync` trước khi trả lời commit (loopdb 05). loopmq cũng vậy. K2 thêm bộ đếm **số lần** gọi fsync cho mỗi tiến trình. Câu hỏi tiếp theo là mỗi lần **mất bao lâu**. `fsynclat` trả lời câu đó:
+
+```
+$ fsynclat -m 0
+Tracing fsync and fdatasync... Ctrl-C to end.
+COMM                 PID     TID   FD CALL         LAT(us)   RET
+dd                   158     158    1 fsync          665.2     0
+dd                   159     159    1 fsync          888.2     0
+dd                   160     160    1 fsync          911.0     0
+dd                   161     161    1 fsync          468.9     0
+dd                   162     162    1 fsync          385.2     0
+
+fsync: 5 calls, mean 663.7 us
+                    ns : count    distribution
+    262144 -> 524287    : 2        |**************************              |
+    524288 -> 1048575   : 3        |****************************************|
+
+fdatasync: 0 calls, mean 0.0 us
+
+errors 0, slow events dropped 0, calls not tracked 0
+```
+
+(Đây là output thật trong máy ảo QEMU của test, kernel debug có KASAN, fsync trên RAM disk ext2. Không phải số đo hiệu năng.)
+
+- `-p PID`: chỉ một tiến trình;
+- `-m US`: in từng lần gọi chậm hơn `US` micro giây (`-m 0`: in tất cả);
+- cuối cùng in histogram log2 cho `fsync` và `fdatasync`, số lỗi, số sự kiện bị bỏ và số lần gọi không theo dõi được.
+
+**Không dùng libbpf, không dùng clang.** Cách thường làm là viết chương trình BPF bằng C, biên dịch bằng `clang -target bpf`, rồi nạp bằng libbpf. Ở đây các chương trình được viết thẳng bằng **lệnh BPF** (như seccomp BPF của loopbox 03, nhưng là eBPF), và nạp bằng system call `bpf(2)`. Có hai lý do:
+- theo nguyên tắc của dự án: không thư viện ngoài, tự làm phần lõi;
+- thấy được những gì libbpf giấu: map được tạo thế nào, lệnh `ld_imm64` chở fd của map, verifier kiểm gì, chương trình được gắn vào tracepoint ra sao, ring buffer được đọc thế nào.
+
+Cái giá: chương trình khó viết và khó đọc hơn nhiều so với C. Bài tập 1 viết lại bằng libbpf và CO-RE.
+
+## 1. Chạy thử
+
+```bash
+# một lần: tải Linux 6.12, kiểm SHA-256, áp hai patch của K2, build bản debug có BPF
+bash kernel/ebpf/test/build-kernel.sh ~/k3
+# build công cụ và test với header UAPI của kernel đó, khởi động QEMU, chạy
+KDIR=~/k3/linux-6.12 bash kernel/ebpf/test/run-qemu.sh
+```
+
+Như K1 và K2, chương trình BPF **không bao giờ được nạp vào kernel của máy build**, chỉ vào kernel debug trong máy ảo. CI chạy job `kernel / fsynclat eBPF in QEMU`.
+
+Kernel là kernel của K2 (có `task_io_stat`) cộng các tùy chọn:
+- `BPF_SYSCALL`: system call `bpf(2)`;
+- `BPF_JIT`, **không** bật `BPF_JIT_ALWAYS_ON`: test chạy hai lần, với JIT và với trình thông dịch (`/proc/sys/net/core/bpf_jit_enable`);
+- `FTRACE_SYSCALLS`: mỗi system call có tracepoint `sys_enter_*` và `sys_exit_*`;
+- `BPF_EVENTS`, `PERF_EVENTS`: gắn chương trình BPF vào tracepoint qua perf event;
+- `BPF_UNPRIV_DEFAULT_OFF`: người dùng thường không nạp được BPF (mặc định của các bản phân phối).
+
+## 2. Thiết kế
+
+```
+sys_enter_fsync ─┐                          ┌─ sys_exit_fsync
+sys_enter_fdatasync ┤  enter(op):            │  exit:
+                 │  lọc tgid (config)       │  lấy và xóa entry của tid
+                 │  start[pid_tgid] =       │  latency = now - ts
+                 │     {now, fd | op<<32}   │  stats[op*64 + log2(latency)] += 1
+                 └──────────► map "start" ──┘  stats[NS + op] += latency
+                                               ret < 0 → stats[ERRORS] += 1
+                                               latency >= min_ns → ring buffer
+```
+
+Bốn map:
+
+| map | loại | khóa → giá trị | để làm gì |
+|---|---|---|---|
+| `fl_config` | `ARRAY`, 1 phần tử | 0 → `{tgid, min_ns}` | user space cấu hình trước khi gắn |
+| `fl_start` | `HASH`, 10.240 phần tử | `pid_tgid` → `{ts, fd \| op << 32}` | lần gọi đang chạy, theo từng thread |
+| `fl_stats` | `PERCPU_ARRAY`, 133 ô `u64` | ô → số | histogram, tổng độ trễ, lỗi, số bị bỏ |
+| `fl_events` | `RINGBUF`, 64 trang | | từng lần gọi chậm (`struct fl_event`, 48 byte) |
+
+Vài quyết định:
+- **Khóa của `start` là `pid_tgid` (thread), không phải tgid.** Hai thread của cùng tiến trình có thể cùng đang fsync. Test `threads_on_every_cpu` chạy 8 thread trên 4 CPU.
+- **`PERCPU_ARRAY` cho bộ đếm.** Mỗi CPU có bản riêng, nên `+= 1` không cần lệnh atomic và không có cache line bị tranh. User space cộng các bản khi đọc. Cái giá: đọc một ô trả về một giá trị cho mỗi CPU *có thể có* (`/sys/devices/system/cpu/possible`), không phải mỗi CPU đang chạy.
+- **Ring buffer, không phải perf buffer.** `BPF_MAP_TYPE_RINGBUF` (Linux 5.8) là một buffer chung cho mọi CPU, giữ thứ tự sự kiện. Perf buffer là một buffer cho mỗi CPU. Chương trình *đặt chỗ* (`bpf_ringbuf_reserve`), ghi thẳng vào đó, rồi *nộp* (`bpf_ringbuf_submit`), nên không phải chép qua stack.
+- **Lọc trong kernel.** Lần gọi của tiến trình không được theo dõi bị bỏ ngay ở enter, không tốn chỗ trong `start`.
+- **Đếm cái không đo được.** `start` đầy (nhiều lần gọi đang chạy hơn số phần tử) thì lần gọi đó không đo được, nhưng được đếm vào `FL_UNTRACKED`. Ring buffer đầy thì sự kiện bị đếm vào `FL_DROPPED`. Công cụ đo không được âm thầm mất dữ liệu: test kiểm `calls + untracked == số lần gọi` và `nhận được + dropped == số sự kiện`.
+
+## 3. Một trình hợp dịch BPF nhỏ
+
+eBPF có 11 thanh ghi 64 bit: `r0` (giá trị trả về), `r1`–`r5` (tham số của hàm helper, bị xóa sau mỗi lần gọi), `r6`–`r9` (được giữ qua lần gọi), `r10` (con trỏ khung, chỉ đọc, stack 512 byte). Mỗi lệnh dài 8 byte (`struct bpf_insn` trong `<linux/bpf.h>`): mã lệnh, thanh ghi đích, thanh ghi nguồn, độ lệch 16 bit, hằng số 32 bit.
+
+Các macro trong `fsynclat.c` dựng lệnh (`MOV_IMM`, `LDX`, `STX`, `CALL`, ...). Nhảy thì dùng nhãn: `jump(p, JMP_IMM(BPF_JEQ, R0, 0), out)` ghi lại chỗ cần vá, `here(p, out)` đặt nhãn, `finish()` tính độ lệch. Đếm độ lệch bằng tay là nguồn lỗi chính khi viết BPF thô.
+
+Ví dụ, `stats[slot] += 1` (hàm `add_stat`):
+
+```c
+emit(p, ST(BPF_W, R10, S_SLOT, slot));     // *(u32 *)(r10 - 36) = slot   (khóa trên stack)
+emit(p, MOV_REG(R2, R10));
+emit(p, ALU_IMM(BPF_ADD, R2, S_SLOT));     // r2 = &khóa
+ld_map(p, R1, m->stats);                   // r1 = map (lệnh 16 byte, chở fd của map)
+emit(p, CALL(BPF_FUNC_map_lookup_elem));   // r0 = &stats[slot] của CPU này, hoặc NULL
+jump(p, JMP_IMM(BPF_JEQ, R0, 0), skip);    // verifier bắt buộc kiểm NULL
+emit(p, LDX(BPF_DW, R1, R0, 0));
+emit(p, ALU_IMM(BPF_ADD, R1, 1));
+emit(p, STX(BPF_DW, R0, R1, 0));           // không cần atomic: map per-CPU
+```
+
+`ld_map` là lệnh `BPF_LD | BPF_DW | BPF_IMM` với `src_reg = BPF_PSEUDO_MAP_FD`. Khi nạp, kernel thay fd bằng con trỏ tới map, và chương trình giữ một tham chiếu tới map. Vì vậy `fl_load_variant` đóng fd của map ngay sau khi nạp mà chương trình vẫn chạy được.
+
+### 3.1. log2 không có vòng lặp
+
+Ô của histogram là `floor(log2(latency))`. Vòng lặp trong BPF được phép từ Linux 5.3 nếu verifier chứng minh được nó dừng, nhưng cách rẻ nhất là tìm nhị phân, 6 bước cố định:
+
+```
+v = latency; slot = 0
+for s in 32, 16, 8, 4, 2, 1:     // mở ra khi hợp dịch, không phải vòng lặp BPF
+    if (v >> s) != 0: v >>= s; slot += s
+```
+
+bcc dùng đúng cách này (`bpf_log2l`). Test `every_call_as_an_event` kiểm nó chặt nhất. Với `-m 0`, mỗi lần gọi thành một sự kiện có độ trễ. Test tự tính ô cho từng sự kiện, dựng lại histogram, và so **từng ô** với histogram trong map. Bỏ bước `s = 1` (một mutant) làm lệch các ô lẻ.
+
+### 3.2. Đọc tham số của tracepoint
+
+Chương trình `BPF_PROG_TYPE_TRACEPOINT` nhận trong `r1` con trỏ tới bản ghi của tracepoint. Bố cục bản ghi có trong file `format`:
+
+```
+$ cat /sys/kernel/tracing/events/syscalls/sys_enter_fsync/format
+        field:unsigned short common_type;       offset:0;       size:2; signed:0;
+        ...
+        field:int __syscall_nr; offset:8;       size:4; signed:1;
+        field:unsigned int fd;  offset:16;      size:8; signed:0;
+```
+
+`field_of` đọc offset và size của `fd` (và `ret` của `sys_exit_*`) từ file này khi chạy, thay vì viết cứng 16. Bố cục đổi giữa các bản kernel, và đây là cách bcc và libbpf làm cho tracepoint.
+
+Lưu ý `size:8` với kiểu `unsigned int`: bản ghi giữ **nguyên thanh ghi** 64 bit của tham số, còn kernel chỉ dùng 32 bit thấp (`SYSCALL_DEFINE1(fsync, unsigned int, fd)`). Chương trình cắt còn 32 bit (`<< 32`, `>> 32`) trước khi ghép `op` vào 32 bit cao. Lúc đầu tài liệu này ghi rằng phép cắt cần cho `fsync(-1)`, vì glibc mở rộng dấu. Mutation testing cho thấy điều đó sai: bỏ phép cắt mà test vẫn xanh. glibc truyền `int` với 32 bit cao bằng 0. Phép cắt vẫn cần, nhưng vì lý do khác: một lệnh `syscall(SYS_fsync, fd | rác << 32)` thô là `fsync(fd)` với kernel, và nếu không cắt thì rác đè lên `op`. Test giờ gọi đúng như vậy cho một nửa số fsync, và kiểm fd, loại của từng sự kiện.
+
+`ret` của `sys_exit_*` luôn là `long` (8 byte). Bản đầu có một nhánh mở rộng dấu cho `ret` 4 byte. Nhánh đó không bao giờ chạy, và mutant của nó sống sót, nên nó bị xóa: loader giờ từ chối `ret` không phải 8 byte (`ENOTSUP`).
+
+## 4. Verifier
+
+Mọi chương trình đều qua verifier trước khi chạy. Verifier đi qua mọi đường có thể của chương trình, theo dõi kiểu của từng thanh ghi và ô stack (`scalar`, `map_value`, `map_value_or_null`, `ringbuf_mem`, `ptr_to_ctx`, ...), và từ chối nếu có đường nào làm sai. `fl_load_variant` nạp ba biến thể sai để xem nó làm việc:
+
+| biến thể | lỗi | kết quả (Linux 6.12) |
+|---|---|---|
+| 1 | bỏ kiểm NULL sau `map_lookup_elem` | `EACCES`, `R0 invalid mem access 'map_value_or_null'` |
+| 2 | `ringbuf_reserve` mà không `submit`/`discard` | `EINVAL`, `Unreleased reference id=...` |
+| 3 | đọc một ô stack chưa ghi | **được nạp** khi người nạp có `CAP_PERFMON` |
+
+Hai điều không như mình đoán, tìm ra khi test đỏ lần đầu:
+- **Mã lỗi không phải luôn là `EACCES`.** Rò tham chiếu (biến thể 2) là `EINVAL` (`check_reference_leak`). Công cụ nên in log của verifier, không đoán theo errno. `prog_load_or_log` làm vậy: nạp lại với `log_level = 1` và in log khi thất bại.
+- **Root được đọc stack chưa khởi tạo.** Lúc đầu biến thể 3 được viết để chứng minh verifier chặn lỗi này, và test đỏ vì chương trình được nạp. Ở Linux 6.12, verifier cho phép việc này khi người nạp có `CAP_PERFMON` (`bpf_allow_uninit_stack`), vì người đó vốn đã đọc được bộ nhớ kernel bằng `bpf_probe_read_kernel`. Giá trị đọc được là rác còn lại trên stack kernel. Người không có quyền đó thì vẫn bị chặn. Test giờ ghi lại đúng hành vi này, và biến thể 2 thay nó làm ví dụ bị từ chối.
+
+Verifier còn bắt những thứ mà chương trình đúng phải làm: ring buffer record phải được nộp trên **mọi** đường (đường ring buffer đầy thì `r0` là NULL, không có gì để nộp), ctx chỉ được đọc đúng căn lề, thanh ghi `r1`–`r5` không dùng được sau một lần gọi helper, `r0` phải có giá trị trước `exit`.
+
+## 5. Gắn vào tracepoint
+
+```c
+attr.type = PERF_TYPE_TRACEPOINT;
+attr.config = <id trong events/syscalls/sys_enter_fsync/id>;
+fd = perf_event_open(&attr, -1 /* mọi tiến trình */, 0 /* CPU 0 */, -1, PERF_FLAG_FD_CLOEXEC);
+ioctl(fd, PERF_EVENT_IOC_SET_BPF, prog_fd);
+ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
+```
+
+`cpu = 0` trông như chỉ theo dõi CPU 0, nhưng không phải vậy: chương trình được gắn vào chính tracepoint (danh sách chương trình của `trace_event_call`), và chạy trên mọi CPU đi qua tracepoint. libbpf làm đúng như vậy. Test `threads_on_every_cpu` ghim 8 thread vào 4 CPU và đếm chính xác 3.200 lần gọi. Chỉ cộng giá trị per-CPU của CPU 0 (một mutant) thì test đỏ.
+
+**Thứ tự gắn**: chương trình exit trước, enter sau. Ngược lại thì một lần gọi bắt đầu giữa hai lần gắn sẽ có entry trong `start` mà không bao giờ có exit để xóa.
+
+**Gỡ**: không có lệnh "detach". Đóng fd của perf event thì chương trình được gỡ khỏi tracepoint. Đóng fd của chương trình và map thì kernel giải phóng chúng (sau một RCU grace period). Test `unloaded_on_close` lấy ID của 4 chương trình (`BPF_OBJ_GET_INFO_BY_FD`), đóng, rồi kiểm `BPF_PROG_GET_FD_BY_ID` trả `ENOENT` cho cả 4. Quên đóng fd của perf event (một mutant) thì chương trình còn sống.
+
+## 6. Đọc ring buffer
+
+Ring buffer được `mmap` thành hai vùng:
+- trang consumer (đọc/ghi): `consumer_pos`, do user space ghi;
+- trang producer (chỉ đọc): `producer_pos`, rồi vùng dữ liệu, **ánh xạ hai lần liền nhau**. Nhờ vậy một bản ghi nằm vắt qua cuối vùng vẫn đọc được liền một khối.
+
+Mỗi bản ghi có header 8 byte: độ dài, bit `BUSY` (đang được ghi), bit `DISCARD`. Bản ghi được làm tròn lên bội số của 8.
+
+```c
+prod = __atomic_load_n(prod_pos, __ATOMIC_ACQUIRE);
+while (cons < prod) {
+    len = __atomic_load_n(hdr, __ATOMIC_ACQUIRE);  // producer xóa BUSY bằng release
+    if (len & BPF_RINGBUF_BUSY_BIT) break;          // đã đặt chỗ, chưa nộp: dừng, giữ thứ tự
+    ... đọc bản ghi ...
+    cons += round_up(len + 8, 8);
+    __atomic_store_n(cons_pos, cons, __ATOMIC_RELEASE);  // trả chỗ cho producer
+}
+```
+
+Đây là cặp acquire/release giống hàng đợi SPSC của exchange (Disruptor), nhưng producer nằm trong kernel. Nhiều CPU có thể cùng đặt chỗ (producer tự khóa bằng spinlock). Bản ghi đặt chỗ trước nằm trước, kể cả khi được nộp sau. Vì vậy consumer dừng ở bản ghi `BUSY` đầu tiên, không nhảy qua.
+
+Test `ring_buffer_full` dùng ring buffer 1 trang (4.096 byte), không đọc trong lúc 1.000 lần fsync chạy:
+- đúng 73 sự kiện được giữ (73 × (8 + 48) = 4.088 ≤ 4.096, bản thứ 74 cần 4.144);
+- `73 + dropped == 1000`;
+- sau khi đọc hết, 10 lần gọi tiếp theo vào đủ 10 sự kiện. Không trả `consumer_pos` (một mutant) thì buffer đầy mãi.
+
+## 7. Kiểm chứng
+
+[fsynclat_test.c](../../kernel/ebpf/test/fsynclat_test.c), 9 test, chạy hai lần trong QEMU (JIT, rồi trình thông dịch), kernel debug với KASAN, lockdep, kmemleak:
+
+| test | kiểm |
+|---|---|
+| `counts_match_task_io_stat` | 500 `fsync`, 300 `fdatasync`, 7 `fsync(-1)` (`EBADF`), 5 `fsync` trên pipe (`EINVAL`): số lần gọi đúng theo từng loại, 12 lỗi, và **khớp `syscfs` của K2**: 805 = 812 − 7 (`EBADF` không tới `do_fsync`, `EINVAL` thì có). Không còn entry nào trong `start` |
+| `filter_and_two_tracers` | hai tracer cùng lúc trên cùng tracepoint, một lọc theo PID, một không |
+| `threads_on_every_cpu` | 8 thread ghim vào mọi CPU; với `max_inflight = 1`, `calls + untracked` vẫn bằng 3.200 |
+| `every_call_as_an_event` | mỗi sự kiện đúng PID, TID, fd, loại, giá trị trả về, tên tiến trình, đúng thứ tự; độ trễ trong kernel ≤ thời gian user space đo quanh chính lần gọi đó; histogram dựng lại từ sự kiện = histogram trong map, từng ô; tổng độ trễ bằng nhau đến từng ns |
+| `threshold` | ngưỡng `2^k` ns (k = 8, 12, ..., 24) báo đúng các lần gọi ở ô k trở lên; không ngưỡng thì không sự kiện nào |
+| `ring_buffer_full` | §6 |
+| `verifier` | §4 |
+| `unloaded_on_close` | §5 |
+| `unprivileged` | uid 65534 không nạp được gì (`EPERM`) |
+
+Sau đó `init.sh` chạy chính công cụ: `fsynclat -m 0` trong khi `dd conv=fsync` chạy 5 lần, phải in đúng 5 dòng `dd` và `fsync: 5 calls`. Lần chạy đầu chỉ thấy 3: dưới KASAN, việc nạp 4 chương trình lâu hơn `sleep 1`. Công cụ giờ in `Tracing...` khi đã gắn xong, và `init.sh` đợi dòng đó. Cuối cùng kmemleak và log kernel phải sạch.
+
+Mutation testing: 19 mutant, mỗi mutant chạy toàn bộ bộ test trong QEMU (cả JIT và trình thông dịch):
+- trên chương trình BPF: bỏ bộ lọc, lọc theo TID, không ghi `op`, không cắt fd, không xóa entry, log2 thiếu bước cuối, hàng histogram sai kích thước, không cộng độ trễ, coi thành công là lỗi, bỏ ngưỡng, không đếm `dropped`, không đếm `untracked`, fd/op lấy từ sai ô stack, sự kiện không có tên tiến trình;
+- trên loader: không trả chỗ cho ring buffer, chỉ cộng CPU 0, không so tên trường của tracepoint, không đóng perf event, không truyền ngưỡng vào map.
+
+Lần đầu bắt được 17/20:
+- 1 mutant không biên dịch được (`-Werror` bắt tham số không dùng), đã viết lại;
+- "không cắt fd" sống sót, và tìm ra một giả định sai trong tài liệu (§3.2). Đã thêm test với rác ở 32 bit cao;
+- "không mở rộng dấu `ret` 4 byte" sống sót vì nhánh đó là code chết, nên nhánh đó đã bị xóa.
+
+Kết quả cuối: **19/19**. Mutant "không xóa entry" chỉ bị bắt sau khi thêm `fl_inflight()` (đếm entry còn lại trong `start`) vào test. Nếu không có nó, số đếm vẫn đúng, vì entry cũ chỉ bị ghi đè.
+
+## 8. So với các công cụ có sẵn
+
+- **bpftrace**: cùng việc trong 4 dòng:
+  ```
+  tracepoint:syscalls:sys_enter_fsync { @start[tid] = nsecs; }
+  tracepoint:syscalls:sys_exit_fsync /@start[tid]/ {
+      @ns = hist(nsecs - @start[tid]); delete(@start[tid]); }
+  ```
+  bpftrace sinh ra gần như cùng chương trình: một hash map theo tid, một histogram log2 trong map per-CPU. Cái bpftrace thêm là trình biên dịch từ ngôn ngữ của nó sang lệnh BPF (qua LLVM), đúng phần fsynclat làm bằng tay.
+- **bcc**: `ext4slower`, `xfsslower`, `fileslower` in các thao tác file chậm (có cả fsync), và `biolatency` cho độ trễ ở tầng block. Chúng dùng kprobe trên hàm của từng filesystem (`ext4_sync_file`), nên thấy được tên file. fsynclat dùng tracepoint của syscall: ổn định giữa các bản kernel, không phụ thuộc filesystem, nhưng chỉ biết fd.
+- **libbpf + CO-RE**: cách làm chuẩn hiện nay. Chương trình viết bằng C, biên dịch một lần, chạy trên nhiều bản kernel nhờ BTF (kiểu dữ liệu của kernel) và relocation lúc nạp. Nó cũng có `bpf_link` để gắn/gỡ rõ ràng, và "skeleton" sinh code nạp. Bài tập 1.
+- **`strace -T`**: cũng đo được, nhưng bằng ptrace, dừng tiến trình ở mỗi syscall. Chậm hơn nhiều lần và đổi chính thứ đang đo. eBPF chạy ngay trong ngữ cảnh của tiến trình, không chuyển ngữ cảnh.
+
+## 9. Giới hạn (cố ý)
+
+- **Chỉ x86_64 và kernel có tracepoint syscall.** Bố cục bản ghi được đọc lúc chạy, nhưng chưa thử kiến trúc khác.
+- **Chỉ biết fd, không biết tên file.** Lấy tên file cần đi qua `struct file` (kprobe và đọc bộ nhớ kernel, hay CO-RE).
+- **`O_SYNC`/`O_DSYNC`, `sync_file_range`, `msync`, `io_uring` fsync không được đếm.** Chỉ đếm hai system call. Một lần ghi `O_DSYNC` cũng đồng bộ như fsync.
+- **Entry trong `start` chỉ được xóa ở `sys_exit`.** Kể cả thread bị `SIGKILL` giữa fsync cũng đi qua đó: syscall trả về, tracepoint exit chạy, rồi tín hiệu mới được xử lý (`syscall_exit_to_user_mode`). Nhưng đường nào bỏ qua `sys_exit` cũng để lại entry cho tới khi tracer đóng. `BPF_MAP_TYPE_TASK_STORAGE` gắn entry với `task_struct` (tự mất khi thread thoát), nhưng cần BTF.
+- **Chưa đo chi phí** của các chương trình trên mỗi lần fsync (bài tập 3).
+
+## Câu hỏi tự kiểm tra
+
+1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
+2. `stats` là `PERCPU_ARRAY` và được cộng bằng `LDX`/`ADD`/`STX` không atomic. Vì sao không có race giữa hai CPU? Có race nào khác trên cùng một CPU không (gợi ý: chương trình BPF có bị ngắt giữa chừng không)?
+3. `perf_event_open(..., pid = -1, cpu = 0, ...)`: vì sao chương trình vẫn chạy trên mọi CPU? Test nào chứng minh điều đó?
+4. Verifier biết `r0` sau `map_lookup_elem` có thể là NULL. Sau `if r0 == 0 goto out`, nó biết `r0` không NULL ở nhánh rơi xuống. Điều gì xảy ra với kiểu của một **bản sao** `r1 = r0` làm trước phép so sánh?
+5. Consumer của ring buffer dừng ở bản ghi `BUSY` đầu tiên, dù bản ghi sau đã được nộp. Vì sao không đọc tiếp bản ghi sau rồi quay lại?
+
+## Bài tập
+
+1. **libbpf và CO-RE.** Viết lại chương trình bằng C (`SEC("tracepoint/syscalls/sys_enter_fsync")`), biên dịch bằng `clang -target bpf -g`, sinh skeleton bằng `bpftool gen skeleton`, nạp bằng libbpf. Kernel cần `CONFIG_DEBUG_INFO_BTF` (và `pahole` khi build). So số lệnh BPF của hai bản (`bpftool prog dump xlated`).
+2. **Tên file.** Thêm một kprobe (hay `fentry`, cần BTF) trên `vfs_fsync_range(struct file *file, ...)`, đọc `file->f_path.dentry->d_name.name` bằng `bpf_probe_read_kernel_str`, và đưa tên file vào sự kiện. Vì sao offset của các trường đó là vấn đề nếu không có CO-RE?
+3. **Chi phí.** Đo 100.000 lần `fdatasync` trên tmpfs (gần như không làm gì) có và không có fsynclat, với JIT và trình thông dịch. Chi phí mỗi lần gọi là bao nhiêu ns? So với `bpf_stats_enabled` (`run_time_ns` trong `bpftool prog show`).
+4. **Group commit của loopdb.** Chạy loopdb trong máy ảo với 1, 8, 64 client cùng commit, dùng `fsynclat -p` để có histogram độ trễ fsync và số fsync mỗi giây, và `task_io_stat` để có tổng. Nhiều client hơn thì mỗi fsync chậm hơn hay nhanh hơn, và vì sao? (loopdb 05.)
+5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?

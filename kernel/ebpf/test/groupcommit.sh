@@ -24,7 +24,7 @@ THREADS=${THREADS:-1 8 64}
 DELAYS=${DELAYS:-0}
 SIBLINGS=${SIBLINGS:-5}
 # engine: loopdb-bench in one process; server: loopdb-server + loopdb-pgbench;
-# pwrite: test/pwbench.c alone, append/overwrite x with/without a sync thread.
+# pwrite: test/pwbench.c alone (append/overwrite/memcpy x the SYNC modes).
 BENCH=${BENCH:-engine}
 # With BENCH=server: engine is loopdb-bench, the rest are loopdb-pgbench --mode.
 MODES=${MODES:-engine autocommit batch txn}
@@ -32,6 +32,16 @@ MODES=${MODES:-engine autocommit batch txn}
 ACCOUNTS=${ACCOUNTS:-20000}
 # 1: fsynclat -w, pwrite64 latency too (docs/kernel/03 §15).
 PWRITE=${PWRITE:-0}
+# With BENCH=pwrite: pwbench's modes, SYNC values, record sizes, and the
+# pause of SYNC 3/4 (test/pwbench.c, docs/kernel/03 §15.6).
+PW_MODES=${PW_MODES:-append overwrite}
+PW_SYNCS=${PW_SYNCS:-0 1 2}
+PW_RECORDS=${PW_RECORDS:-8216}
+PW_PAUSE_US=${PW_PAUSE_US:-2000}
+# Extra kernel command line, e.g. idle=poll.
+APPEND=${APPEND:-}
+# Mount options of the ext4 disk, e.g. lazytime.
+VIRTIO_OPTS=${VIRTIO_OPTS:-}
 
 make -s -C "$KDIR" headers_install INSTALL_HDR_PATH="$work/hdr"
 gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
@@ -55,6 +65,8 @@ chmod +x "$work/root/init"
 printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\nACCOUNTS=%s\nPWRITE=%s\n' \
   "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" "$ACCOUNTS" "$PWRITE" \
   > "$work/root/params"
+printf 'PW_MODES="%s"\nPW_SYNCS="%s"\nPW_RECORDS="%s"\nPW_PAUSE_US=%s\nVIRTIO_OPTS="%s"\n' \
+  "$PW_MODES" "$PW_SYNCS" "$PW_RECORDS" "$PW_PAUSE_US" "$VIRTIO_OPTS" >> "$work/root/params"
 (cd "$work/root" && find . | cpio -o -H newc --quiet | gzip) > "$work/initramfs.gz"
 
 # ext4 made on the host (busybox has no journal support); cache=none opens
@@ -68,5 +80,5 @@ if [ -w /dev/kvm ]; then accel=(-enable-kvm -cpu host); fi
 timeout 3600 qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 4 -nographic -no-reboot \
   -kernel "$KDIR/arch/x86/boot/bzImage" -initrd "$work/initramfs.gz" \
   -drive file="$work/disk.img",if=virtio,format=raw,cache=none \
-  -append "console=ttyS0 panic=-1 oops=panic quiet ramdisk_size=524288" | tee "$work/console.log"
+  -append "console=ttyS0 panic=-1 oops=panic quiet ramdisk_size=524288 $APPEND" | tee "$work/console.log"
 grep -q '^GROUPCOMMIT DONE' "$work/console.log"

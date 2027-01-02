@@ -600,7 +600,7 @@ Vì vậy `Wal::reset` là chỗ cần sửa: nó cắt WAL về 0 byte (`set_le
 | RAM disk (ext2) | 82,8–85 | 88–90 | 91,8 | 7,3–7,7 | 8,5–9,4 | 15,5 (p50 8,4) |
 | virtio (ext4) | 31–51 | 34–52 | 279 | 7,1–8,2 | 8,7–9,9 | 213,8 |
 
-Cột cuối trên virtio chưa giải thích được: `pwrite` ghi đè ngay sau một `fdatasync` tốn ~214 µs, gấp 30 lần khi không có sync. Bản ghi dài 8.216 byte, nên bản ghi sau luôn dùng chung một trang 4 KiB với bản ghi vừa được sync. Đó là manh mối đầu tiên (bài tập 8).
+Cột cuối trên virtio chưa giải thích được: `pwrite` ghi đè ngay sau một `fdatasync` tốn ~214 µs, gấp 30 lần khi không có sync. Bản ghi dài 8.216 byte, nên bản ghi sau luôn dùng chung một trang 4 KiB với bản ghi vừa được sync. Đó là manh mối đầu tiên, nhưng hóa ra là manh mối sai (§15.6).
 
 Đo lại loopdb với `fsynclat -w`, so với `5230aeb`:
 
@@ -616,6 +616,43 @@ Trên RAM disk, kết quả đúng như §15.4 dự đoán: `pwrite` nhanh gấp
 **Số lần chạy ít, và phải tin tỷ lệ chứ không tin từng số.** Nhiễu giữa các lần chạy nối tiếp nhau khoảng ±30%: `78b6624` và `5230aeb` có code loopdb y hệt, mà `txn-opt` trên RAM disk cho 3.734 và 2.602.
 
 **Bài học: bản build bị dùng lại.** Lần đo đầu của thay đổi này cho thấy bản "mới" vẫn cắt WAL (`wal bytes 2160840, resets 20`). Script A/B (`groupcommit.sh` qua một wrapper) giải nén cây nguồn của các bản vào cùng một thư mục build, và `tar` giữ mtime gốc của file. Cargo chỉ build lại khi mtime của nguồn mới hơn output. Vì vậy một bản có thể chạy binary của bản trước mà không có cảnh báo nào. Lỗi này làm sai các A/B đã công bố cho loopdb 26 §5.2 và §5.3. Giờ mỗi bản có thư mục riêng, giải nén bằng `tar -m` (mtime = lúc giải nén), và in sha256 của `loopdb-server` và `loopdb-bench` trước khi đo. Bảy bản build trong lần đo lại có bảy sha256 khác nhau.
+
+### 15.6. `pwrite` ngay sau `fdatasync`: lỗi không nằm ở ext4
+
+Bài tập 8. Có ba giả thuyết, mỗi giả thuyết có một phép đối chứng trong [pwbench.c](../../kernel/ebpf/test/pwbench.c):
+
+| giả thuyết | đối chứng | kết quả |
+|---|---|---|
+| H1: bản ghi sau dùng chung trang 4 KiB với bản ghi vừa sync, nên phải chờ writeback | bản ghi 8.192 byte, thẳng hàng theo trang (`RECORD`) | **sai**: vẫn chậm y như vậy |
+| H2: `fdatasync` ngủ chờ I/O, và thread thức dậy với CPU "nguội" | không sync, chỉ **ngủ** 2 ms (`SYNC=3`) | **đúng**: chậm bằng sau `fdatasync` |
+| H3: thời gian trôi làm mtime đổi, nên mỗi lần ghi cần một handle journal (`ext4_dirty_inode`) | không ngủ, **quay** 2 ms (`SYNC=4`), rồi mount `lazytime` | **sai**: quay cũng chậm, nhưng `lazytime` không đổi gì |
+
+H1 lẽ ra loại được ngay từ mã nguồn. `write_begin` chỉ chờ writeback của trang (`folio_wait_stable`) khi thiết bị yêu cầu "stable writes", và virtio-blk không yêu cầu. Hơn nữa `fdatasync` đã chờ writeback xong rồi mới trả về. H3 cũng có cơ sở: với HZ=1000 thì mtime đổi mỗi 1 ms. Trong 6.12, `lazytime` đổi `I_DIRTY_SYNC` thành `I_DIRTY_TIME`, và `__mark_inode_dirty` không gọi `->dirty_inode` cho `I_DIRTY_TIME`. Nhưng đo thì H3 không giải thích được gì.
+
+Phép đối chứng quyết định là **`memcpy`** (`MODE=memcpy`): chép 8.216 byte vào một buffer 64 MiB, cùng các offset, **không có system call nào**. Trên virtio, p50 tính bằng µs, 2 lượt × 4 giây:
+
+| sau mỗi thao tác | `memcpy` 8 KiB | `pwrite` ghi đè |
+|---|---|---|
+| không gì cả | 0,6–0,7 | 4,5 |
+| quay 2 ms | 9,5–12,6 | 30–33 |
+| ngủ 2 ms | 29–30 | 79–81 |
+| ngủ 2 ms, `idle=poll` | 14–19 | 44–46 |
+| `fdatasync` có ghi dữ liệu | | 55–80 |
+| `fdatasync` không có gì để ghi (không I/O, không ngủ) | 0,5 | |
+
+- **Một lệnh chép bộ nhớ trong user space cũng chậm đi 15–50 lần** sau khi dừng 2 ms. Vậy phần lớn chi phí không nằm ở ext4, cũng không nằm ở kernel. Đó là trạng thái của CPU. `pwrite` chạm vào nhiều trạng thái hơn nhiều (code kernel, xarray của page cache, folio, inode, cây extent, shadow của KASAN), nên mất nhiều hơn.
+- **`fdatasync` không có gì để ghi thì không làm chậm gì**, vì nó không ngủ. Vậy cái đắt không phải lời gọi `fdatasync`, mà là việc thread ngủ.
+- **Ngủ đắt hơn quay.** Khi không còn gì để chạy, vCPU thực hiện `HLT`, thoát ra host, và được chạy lại sau. `idle=poll` (vCPU quay thay vì `HLT`) lấy lại khoảng một nửa. Phần còn lại là chi phí chuyển ngữ cảnh.
+- **Chỉ cần thời gian trôi là đủ.** Quay 2 ms trong user space không đụng tới gì, vậy mà vẫn làm `memcpy` chậm 15 lần. Với 200 µs thì gần như không chậm. Giải thích hợp lý nhất: máy này là máy ảo lồng nhau (QEMU/KVM trong WSL2, tức trong Hyper-V), và host đưa việc khác lên cùng lõi vật lý, nên cache L1/L2 và TLB bị đẩy ra. Máy ảo ở đây không có bộ đếm hiệu năng (PMU), nên không đo được số cache miss. Đây vẫn là **giả thuyết**, chưa được chứng minh.
+- Số tuyệt đối dao động theo trạng thái của host. Ở §15.5, `pwrite` sau `fdatasync` là ~214 µs, lần này là 86–117 µs (trung bình). Cùng một phiên thì tỷ lệ giữa các dòng ổn định.
+
+Hệ quả cho loopdb:
+
+- **Không nên thẳng hàng frame WAL theo trang.** Đo rồi, không được gì, và sẽ tốn thêm chỗ cho mỗi frame.
+- Cái giá này trả cho **độ trễ của một writer đứng một mình**: commit, ngủ trong `fdatasync`, rồi commit tiếp với CPU nguội. Với 64 kết nối, CPU không bao giờ rảnh, và `pwrite` giữ ở 15–24 µs (§15.5).
+- Cách sửa nằm ngoài database. Hệ thống cần độ trễ thấp dùng `idle=poll`, `cpuidle-haltpoll` trong máy ảo, hoặc giữ `/dev/cpu_dma_latency` (PM QoS) để CPU không vào trạng thái ngủ sâu. Hoặc tự quay chờ thay vì ngủ, như `io_uring` với `SQPOLL` hay busy-poll của mạng. Tất cả đều đổi điện năng và CPU lấy độ trễ.
+
+Phương pháp: mỗi giả thuyết có một phép đối chứng chỉ đổi đúng một biến (kích thước bản ghi, ngủ thay cho sync, quay thay cho ngủ, `lazytime`, `idle=poll`, bỏ hẳn system call). Bản build của mỗi lần chạy có sha256 riêng. `/proc/mounts` được in ra để chắc `lazytime` đã thật sự được bật.
 
 ## Câu hỏi tự kiểm tra
 
@@ -634,6 +671,8 @@ Trên RAM disk, kết quả đúng như §15.4 dự đoán: `pwrite` nhanh gấp
 13. Ở §15.3, trên virtio `pwrite_during_sync` chậm gấp 8 `pwrite`. Vì sao đó **không** phải bằng chứng rằng fsync làm `pwrite` chậm đi? Biến nào bị lẫn vào?
 14. Ở §15.5, giữ file WAL làm `fdatasync` trên ext4 nhanh gấp 4 lần. Metadata nào `fdatasync` phải ghi sau một lần ghi nối, mà không phải ghi sau một lần ghi đè? Vì sao `fsync` (không phải `fdatasync`) lại không được lợi như vậy?
 15. Một A/B cho kết quả "không đổi". Kể ba cách để kiểm rằng hai bên thật sự chạy hai binary khác nhau, và một dấu hiệu trong log của loopdb lẽ ra đã lộ ra lỗi ở §15.5.
+16. Ở §15.6, vì sao phép đối chứng `memcpy` có sức thuyết phục hơn mọi kprobe trong ext4? Nó loại được những giả thuyết nào cùng lúc?
+17. `fdatasync` không có dữ liệu để ghi thì không làm `memcpy` sau đó chậm đi, còn ngủ 2 ms thì có. Từ hai dòng đó, suy ra cái đắt là gì. Vì sao 64 kết nối không phải trả giá này?
 
 ## Bài tập
 
@@ -644,4 +683,5 @@ Trên RAM disk, kết quả đúng như §15.4 dự đoán: `pwrite` nhanh gấp
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?
 6. **Concurrency lạc quan cho `txn`.** (Đã làm: §14, [loopdb 26](../loopdb/26-optimistic-transactions.md). Kiểm bằng cách chạy lại chứ không theo tập đã đọc, vì mọi `INSERT` đều chạm cùng một lá.)
 7. **Vì sao `pwrite` chậm khi fsync đang chạy.** (Đã làm: §15. Câu trả lời: nó chậm vì file lớn ra, không phải vì fsync.) Sau [loopdb 26 §5.3](../loopdb/26-optimistic-transactions.md), phần lớn thời gian giữ slot là một `pwrite` 8–24 KiB vào WAL: ~130 µs trên RAM disk (ext2), ~90 µs trên virtio (ext4), trong khi fsync chạy song song trên một file handle khác. Viết một chương trình BPF như fsynclat cho `sys_enter_pwrite64`/`sys_exit_pwrite64`, lấy histogram, rồi tách theo "có fsync nào đang chạy trên cùng file không" (dùng `fl_inflight`). Kiểm hai giả thuyết: ext2 giữ `i_rwsem` suốt `__generic_file_fsync`, và ext4 chặn ở `jbd2__journal_start` khi journal đang commit (kprobe trên hàm đó). Nếu đúng, `O_DIRECT` hay `fallocate` trước (để `pwrite` không phải đổi kích thước file) có giúp không?
-8. **`pwrite` ngay sau `fdatasync` trên ext4.** Ở §15.5, ghi đè ngay sau một `fdatasync` tốn ~214 µs, còn khi không sync chỉ ~8 µs. Kiểm giả thuyết "chờ writeback của trang dùng chung": kprobe `folio_wait_writeback`/`folio_wait_stable`, đo thời gian trong đó, rồi thử bản ghi thẳng hàng 8 KiB (`pwbench` với kích thước bản ghi là tham số). Nếu đúng thì nên thẳng hàng frame WAL theo trang không, và tốn gì?
+8. **`pwrite` ngay sau `fdatasync` trên ext4.** (Đã làm: §15.6. Không phải do trang dùng chung, cũng không phải do mtime, mà do thread ngủ: một `memcpy` trong user space cũng chậm đi như vậy.) Ở §15.5, ghi đè ngay sau một `fdatasync` tốn ~214 µs, còn khi không sync chỉ ~8 µs. Kiểm giả thuyết "chờ writeback của trang dùng chung": kprobe `folio_wait_writeback`/`folio_wait_stable`, đo thời gian trong đó, rồi thử bản ghi thẳng hàng 8 KiB (`pwbench` với kích thước bản ghi là tham số). Nếu đúng thì nên thẳng hàng frame WAL theo trang không, và tốn gì?
+9. **Đếm cache miss.** Trên máy có PMU (Linux chạy thẳng trên phần cứng, hoặc KVM có `-cpu host,pmu=on`), dùng `perf stat -e cache-misses,dTLB-load-misses` cho `pwbench memcpy 0` và `pwbench memcpy 3`. Số miss mỗi lần chép có tăng đúng như thời gian không? Thử `taskset` và `cpupower idle-set -D 0` để xem lõi nào, trạng thái C nào gây ra nó.

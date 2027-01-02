@@ -12,7 +12,8 @@ mount -t tracefs tracefs /sys/kernel/tracing
 mount -t tmpfs tmp /tmp
 . /params
 mkdir -p /mnt/virtio /mnt/ram
-mount -t ext4 /dev/vda /mnt/virtio
+mount -t ext4 ${VIRTIO_OPTS:+-o "$VIRTIO_OPTS"} /dev/vda /mnt/virtio
+echo "### mount: $(grep /mnt/virtio /proc/mounts)"
 mke2fs -q /dev/ram0 && mount -t ext2 -o noatime /dev/ram0 /mnt/ram
 ifconfig lo 127.0.0.1 up
 
@@ -33,11 +34,14 @@ traced() {
 if [ "$BENCH" = pwrite ]; then
   for rep in $(seq "$REPEAT"); do
     for fs in $FSES; do
-      for mode in append overwrite; do
-        for sync in 0 1 2; do
-          echo "### fs=$fs pwbench=$mode sync=$sync rep=$rep"
-          rm -rf "/mnt/$fs/bench" && mkdir -p "/mnt/$fs/bench"
-          traced /pwbench "$mode" "$sync" "/mnt/$fs/bench" "$SECONDS_PER_RUN"
+      for mode in $PW_MODES; do
+        for sync in $PW_SYNCS; do
+          for record in $PW_RECORDS; do
+            echo "### fs=$fs pwbench=$mode sync=$sync record=$record rep=$rep"
+            rm -rf "/mnt/$fs/bench" && mkdir -p "/mnt/$fs/bench"
+            traced /pwbench "$mode" "$sync" "/mnt/$fs/bench" "$SECONDS_PER_RUN" \
+              "$record" "$PW_PAUSE_US"
+          done
         done
       done
     done

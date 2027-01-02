@@ -34,6 +34,7 @@ fn main() -> ExitCode {
     let mut max_connections = 64usize;
     let mut idle_secs = loopdb::pgwire::DEFAULT_IDLE_IN_TRANSACTION.as_secs();
     let mut opts = Options::default();
+    let mut optimistic = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         };
         match a.as_str() {
             "--data" => data = Some(value("--data")),
+            "--optimistic-txn" => optimistic = true,
             "--auth-file" => auth_file = Some(value("--auth-file")),
             "--listen" => listen = value("--listen"),
             "--max-connections" => {
@@ -141,7 +143,8 @@ fn main() -> ExitCode {
         }
     );
     let mut server = Server::new(db, max_connections)
-        .idle_in_transaction_timeout(std::time::Duration::from_secs(idle_secs.max(1)));
+        .idle_in_transaction_timeout(std::time::Duration::from_secs(idle_secs.max(1)))
+        .optimistic_transactions(optimistic);
     if let Some(u) = users {
         server = server.users(u);
     }
@@ -159,7 +162,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("error: {msg}");
     }
     eprintln!(
-        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32] [--commit-delay-us 0] [--commit-siblings 5]"
+        "usage: loopdb-server --data <file> [--auth-file <file>] [--listen 127.0.0.1:5433] [--max-connections 64] [--idle-in-transaction-timeout-secs 30] [--cache-mib 32] [--commit-delay-us 0] [--commit-siblings 5] [--optimistic-txn]"
     );
     std::process::exit(2)
 }

@@ -19,6 +19,19 @@
 //!   40001 (serialization_failure) and the client retries. This is exactly
 //!   SQLite's `SQLITE_BUSY_SNAPSHOT` rule, and it is what makes every
 //!   loopdb transaction serializable. See docs/loopdb/07-sql-layer.md §7.
+//! * **Optimistic** (`set_optimistic`, for transactions begun afterwards):
+//!   the first write does not take the writer slot. The transaction writes
+//!   private pages on its snapshot (`InSpec`), while the session logs each
+//!   statement with a digest of what the client saw. COMMIT takes the slot:
+//!   if nobody committed since the snapshot the pages are committed as
+//!   they are; otherwise the log is replayed on the latest state, and
+//!   committed only if every statement gives the same result (else 40001).
+//!   The slot is then held for the replay only, never across a network
+//!   round trip. See docs/loopdb/26-optimistic-transactions.md.
+
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use super::ast::Statement;
 use super::authz::{self, Identity};
@@ -43,11 +56,55 @@ enum TxnState {
     Begun,
     InRead(ReadTxn),
     InWrite(WriteTxn),
+    /// Optimistic: wrote on a snapshot without the writer slot; see
+    /// `WriteTxn::commit_optimistic`.
+    InSpec(WriteTxn),
     Failed,
 }
 
+/// A statement of an optimistic transaction, as the client saw it run.
+struct Logged {
+    stmt: Statement,
+    params: Vec<Value>,
+    settings: Settings,
+    digest: (u64, u64),
+}
+
+/// 128 bits over the columns, rows and tag a statement gave the client,
+/// in order: two SipHash states, primed differently. Two runs that give
+/// the client different answers collide with probability ~2^-128.
+struct Digest([DefaultHasher; 2]);
+
+impl Digest {
+    fn new() -> Digest {
+        let mut a = DefaultHasher::new();
+        let mut b = DefaultHasher::new();
+        0u8.hash(&mut a);
+        1u8.hash(&mut b);
+        Digest([a, b])
+    }
+
+    fn add<T: Hash + ?Sized>(&mut self, t: &T) {
+        for h in &mut self.0 {
+            t.hash(h);
+        }
+    }
+
+    fn columns(&mut self, cols: &[ColumnInfo]) {
+        self.add(&cols.len());
+        for c in cols {
+            self.add(&c.name);
+            self.add(&c.ty);
+        }
+    }
+
+    fn finish(&self) -> (u64, u64) {
+        (self.0[0].finish(), self.0[1].finish())
+    }
+}
+
 /// What a statement produced, besides rows sent to the sink.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum Outcome {
     /// CommandComplete tag, e.g. `SELECT 3`, `INSERT 0 1`, `BEGIN`.
     Command(String),
@@ -77,6 +134,12 @@ pub struct Session {
     /// Planner settings (`SET enable_seqscan = off` ...) and decoded
     /// statistics, per session.
     env: PlanEnv,
+    /// `set_optimistic`: for transactions begun from now on.
+    optimistic: bool,
+    /// Whether the open transaction is optimistic (fixed at BEGIN).
+    txn_optimistic: bool,
+    /// Statements of the open optimistic transaction.
+    log: Vec<Logged>,
 }
 
 fn is_write(stmt: &Statement) -> bool {
@@ -180,7 +243,18 @@ impl Session {
             state: TxnState::Idle,
             identity,
             env,
+            optimistic: false,
+            txn_optimistic: false,
+            log: Vec::new(),
         }
+    }
+
+    /// Run explicit transactions begun from now on optimistically (see the
+    /// module comment): writes no longer wait for the writer slot, and COMMIT
+    /// may fail with 40001 when a concurrent commit changed what the
+    /// transaction saw. Autocommit statements are unaffected.
+    pub fn set_optimistic(&mut self, on: bool) {
+        self.optimistic = on;
     }
 
     pub fn database(&self) -> Database {
@@ -195,7 +269,9 @@ impl Session {
     pub fn status(&self) -> u8 {
         match self.state {
             TxnState::Idle => b'I',
-            TxnState::Begun | TxnState::InRead(_) | TxnState::InWrite(_) => b'T',
+            TxnState::Begun | TxnState::InRead(_) | TxnState::InWrite(_) | TxnState::InSpec(_) => {
+                b'T'
+            }
             TxnState::Failed => b'E',
         }
     }
@@ -208,6 +284,7 @@ impl Session {
     /// Abort whatever transaction is open (used when the connection dies).
     pub fn abort(&mut self) {
         self.state = TxnState::Idle;
+        self.log.clear();
     }
 
     /// Parse exactly one statement (extended protocol `Parse`).
@@ -247,7 +324,9 @@ impl Session {
                 let settings = &self.env;
                 let p = match &self.state {
                     TxnState::InRead(r) => checked_plan(r, id, settings, stmt),
-                    TxnState::InWrite(w) => checked_plan(w, id, settings, stmt),
+                    TxnState::InWrite(w) | TxnState::InSpec(w) => {
+                        checked_plan(w, id, settings, stmt)
+                    }
                     TxnState::Idle | TxnState::Begun | TxnState::Failed => {
                         checked_plan(&self.db.begin_read(), id, settings, stmt)
                     }
@@ -281,15 +360,25 @@ impl Session {
                 // by keeping the current transaction.
                 match self.state {
                     TxnState::Failed => return Err(aborted()),
-                    TxnState::Idle => self.state = TxnState::Begun,
+                    TxnState::Idle => {
+                        self.state = TxnState::Begun;
+                        self.txn_optimistic = self.optimistic;
+                        self.log.clear();
+                    }
                     _ => {}
                 }
                 return Ok(Outcome::Command("BEGIN".into()));
             }
             Statement::Commit => {
                 let state = std::mem::replace(&mut self.state, TxnState::Idle);
+                let log = std::mem::take(&mut self.log);
                 return match state {
                     TxnState::InWrite(w) => w.commit().map(|_| Outcome::Command("COMMIT".into())),
+                    TxnState::InSpec(w) => {
+                        let (id, env) = (&self.identity, &mut self.env);
+                        w.commit_optimistic(|latest| replay(latest, id, env, &log))
+                            .map(|_| Outcome::Command("COMMIT".into()))
+                    }
                     // COMMIT of a failed transaction rolls back, like PostgreSQL.
                     TxnState::Failed => Ok(Outcome::Command("ROLLBACK".into())),
                     _ => Ok(Outcome::Command("COMMIT".into())),
@@ -297,7 +386,8 @@ impl Session {
             }
             Statement::Rollback => {
                 let state = std::mem::replace(&mut self.state, TxnState::Idle);
-                if let TxnState::InWrite(w) = state {
+                self.log.clear();
+                if let TxnState::InWrite(w) | TxnState::InSpec(w) = state {
                     w.rollback()?; // discards its pages
                 }
                 return Ok(Outcome::Command("ROLLBACK".into()));
@@ -307,12 +397,47 @@ impl Session {
         if matches!(self.state, TxnState::Failed) {
             return Err(aborted());
         }
-        let result = self.execute_inner(stmt, params, on_columns, sink);
+        let logged = self.txn_optimistic
+            && !matches!(self.state, TxnState::Idle)
+            && !matches!(
+                stmt,
+                Statement::Set { .. } | Statement::Show { .. } | Statement::Empty
+            );
+        let result = if logged {
+            // Record what the client sees, for the replay at COMMIT.
+            let settings = self.env.settings;
+            let d = RefCell::new(Digest::new());
+            let out = self.execute_inner(
+                stmt,
+                params,
+                &mut |c| {
+                    d.borrow_mut().columns(c);
+                    on_columns(c)
+                },
+                &mut |r| {
+                    d.borrow_mut().add(&r);
+                    sink(r)
+                },
+            );
+            if let Ok(o) = &out {
+                d.borrow_mut().add(o);
+                self.log.push(Logged {
+                    stmt: stmt.clone(),
+                    params: params.to_vec(),
+                    settings,
+                    digest: d.borrow().finish(),
+                });
+            }
+            out
+        } else {
+            self.execute_inner(stmt, params, on_columns, sink)
+        };
         if result.is_err() && !matches!(self.state, TxnState::Idle) {
             // Any error inside an explicit transaction aborts it; the writer
             // slot and private pages are released right away.
             let state = std::mem::replace(&mut self.state, TxnState::Failed);
-            if let TxnState::InWrite(w) = state {
+            self.log.clear();
+            if let TxnState::InWrite(w) | TxnState::InSpec(w) = state {
                 // The client may act on this error (a duplicate key means
                 // "already done"), so what caused it must be durable first.
                 w.rollback()?;
@@ -370,6 +495,20 @@ impl Session {
         }
 
         if is_write(stmt) {
+            if self.txn_optimistic {
+                match &self.state {
+                    TxnState::Begun => {
+                        self.state = TxnState::InSpec(self.db.begin_speculative(None)?);
+                    }
+                    // Continue on the snapshot its reads saw: they are in the
+                    // log, and replayed too.
+                    TxnState::InRead(r) => {
+                        let w = self.db.begin_speculative(Some(r.snapshot()))?;
+                        self.state = TxnState::InSpec(w);
+                    }
+                    _ => {}
+                }
+            }
             if matches!(self.state, TxnState::Begun) {
                 self.state = TxnState::InWrite(self.db.begin_write()?);
             }
@@ -389,7 +528,7 @@ impl Session {
             let id = &self.identity;
             let settings = &self.env;
             match &mut self.state {
-                TxnState::InWrite(w) => {
+                TxnState::InWrite(w) | TxnState::InSpec(w) => {
                     run_write_stmt(w, id, settings, stmt, params, on_columns, sink)
                 }
                 TxnState::Idle => {
@@ -416,7 +555,7 @@ impl Session {
                 TxnState::InRead(r) => {
                     run_read_stmt(r, id, settings, stmt, params, on_columns, sink)
                 }
-                TxnState::InWrite(w) => {
+                TxnState::InWrite(w) | TxnState::InSpec(w) => {
                     run_read_stmt(w, id, settings, stmt, params, on_columns, sink)
                 }
                 TxnState::Idle => run_read_stmt(
@@ -459,6 +598,53 @@ impl Session {
             out.push(QueryResult { columns, rows, tag });
         }
         Ok(out)
+    }
+}
+
+/// Run an optimistic transaction's statements again on `w` (the latest
+/// state, under the writer slot): whether each gives the client the result
+/// it already saw. An error that depends on the data (a duplicate key now,
+/// a denied privilege) is a different result; I/O and the like are errors.
+fn replay(w: &mut WriteTxn, id: &Identity, env: &mut PlanEnv, log: &[Logged]) -> Result<bool> {
+    let saved = env.settings;
+    let mut same = true;
+    let mut failure = None;
+    for e in log {
+        env.settings = e.settings;
+        let d = RefCell::new(Digest::new());
+        let on_columns = &mut |c: &[ColumnInfo]| {
+            d.borrow_mut().columns(c);
+            Ok(())
+        };
+        let sink = &mut |r: Vec<Value>| {
+            d.borrow_mut().add(&r);
+            Ok(())
+        };
+        let out = if is_write(&e.stmt) {
+            run_write_stmt(w, id, env, &e.stmt, &e.params, on_columns, sink)
+        } else {
+            run_read_stmt(&*w, id, env, &e.stmt, &e.params, on_columns, sink)
+        };
+        match out {
+            Ok(o) => d.borrow_mut().add(&o),
+            Err(Error::Sql { .. } | Error::TooLarge { .. }) => {
+                same = false;
+                break;
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+        if d.borrow().finish() != e.digest {
+            same = false;
+            break;
+        }
+    }
+    env.settings = saved;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(same),
     }
 }
 

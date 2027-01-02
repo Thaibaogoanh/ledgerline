@@ -509,6 +509,19 @@ Phía server, việc còn lại là trả lời cho gọn. Trước đây `ready
 
 Bài học: thứ làm `txn` chậm là **client chờ trong lúc giữ khóa**. Server chỉ làm cho việc không chờ bớt tốn kém. Đây là lý do driver hiện đại có pipeline (libpq 14, JDBC batch, `asyncpg`), và PostgreSQL khuyên dồn giao dịch ngắn vào một round trip.
 
+## 14. Giao dịch lạc quan: sửa `txn` ở server
+
+§13 sửa `txn` ở client (pipeline). [loopdb 26](../loopdb/26-optimistic-transactions.md) sửa ở server, với `loopdb-server --optimistic-txn`. Câu ghi đầu tiên không lấy slot, mà ghi trang riêng trên snapshot. Session ghi lại từng câu lệnh cùng digest của kết quả client đã thấy. COMMIT mới lấy slot: nếu có ai commit trước thì chạy lại các câu lệnh trên trạng thái mới nhất, và chỉ commit khi mọi kết quả giống hệt, nếu không thì trả `40001`.
+
+Cùng client `txn` như §12, 64 kết nối, fsync của host ~6,5 ms:
+
+| | txn | txn-opt | pipeline | commit/fsync (txn / txn-opt) |
+|---|---|---|---|---|
+| virtio | 1.358 | **2.558** | 3.160 | 9,1 / 24,8 |
+| RAM disk | 1.628 | **3.272** | 3.593 | 1,00 / 1,22 |
+
+Lần đo đầu cho kết quả ngược lại: 237 commit/s, và p99 3,4 giây. Thủ phạm là một lỗi checkpoint có từ trước: khi WAL không reset được vì còn snapshot cũ, **mọi** commit sau đó checkpoint lại, và chờ hai fsync trong lúc giữ slot. Sửa lỗi đó xong thì lộ lỗi thứ hai: WAL dài 100 MiB sau 5 giây, vì các giao dịch lạc quan chồng nhau không bao giờ để WAL reset. Cả hai được sửa ở loopdb 26 §2.1. WAL giờ nằm ở 3–5 MiB.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
@@ -529,4 +542,4 @@ Bài học: thứ làm `txn` chậm là **client chờ trong lúc giữ khóa**.
 3. **Chi phí.** Đo 100.000 lần `fdatasync` trên tmpfs (gần như không làm gì) có và không có fsynclat, với JIT và trình thông dịch. Chi phí mỗi lần gọi là bao nhiêu ns? So với `bpf_stats_enabled` (`run_time_ns` trong `bpftool prog show`).
 4. **Group commit của loopdb.** (Đã làm: §10–§13.) Tiếp theo: thử một tải vòng mở, với client gửi theo tốc độ cố định như `pgbench --rate`. Trên đó `commit_delay` có lợi hơn không?
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?
-6. **Concurrency lạc quan cho `txn`.** Chạy `INSERT` của một giao dịch tường minh vào một bộ đệm riêng, không lấy slot ghi. Chỉ lấy slot ở `COMMIT`, kiểm xem các trang, khóa đã đọc có bị giao dịch khác đổi không, rồi append. Xung đột thì trả `40001`. So throughput của `txn` ở 64 kết nối với §13.2. Những lỗi nào (ví dụ `23505` trùng khóa) giờ phải đợi đến `COMMIT` mới báo được, và vì sao điều đó làm khó ứng dụng?
+6. **Concurrency lạc quan cho `txn`.** (Đã làm: §14, [loopdb 26](../loopdb/26-optimistic-transactions.md). Kiểm bằng cách chạy lại chứ không theo tập đã đọc, vì mọi `INSERT` đều chạm cùng một lá.)

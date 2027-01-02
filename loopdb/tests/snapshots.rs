@@ -127,3 +127,47 @@ fn readers_run_in_parallel_with_a_writer() {
     let total: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(total > 0);
 }
+
+#[test]
+fn a_checkpoint_blocked_by_a_reader_is_not_retried_at_every_commit() {
+    let dir = TempDir::new("ckpt-throttle");
+    let db = Database::open(
+        dir.path().join("s.db"),
+        Options {
+            checkpoint_after_frames: 10,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut tx = db.begin_write().unwrap();
+    let tree = BTree::create(&mut tx).unwrap();
+    tx.commit().unwrap();
+    let commit = |i: u32| {
+        let mut w = db.begin_write().unwrap();
+        tree.insert(&mut w, b"k", &i.to_be_bytes()).unwrap();
+        w.commit().unwrap();
+    };
+    let old_reader = db.begin_read();
+    let before = db.stats().checkpoints;
+    for i in 0..100 {
+        commit(i); // one frame each
+    }
+    // Each checkpoint here waits for an fsync under the writer slot, and
+    // none can reset the WAL. One per 10 frames, not one per commit past
+    // the first 10 (which was 90: two fsyncs per commit).
+    let st = db.stats();
+    assert!(
+        st.checkpoints - before <= 11,
+        "{} checkpoints for 100 commits",
+        st.checkpoints - before
+    );
+    assert!(st.wal_frames >= 100);
+    assert_eq!(tree.get(&old_reader, b"k").unwrap(), None);
+    // Once the reader is gone, the next due checkpoint resets the WAL.
+    drop(old_reader);
+    let resets = st.wal_resets;
+    for i in 100..111 {
+        commit(i);
+    }
+    assert!(db.stats().wal_resets > resets);
+}

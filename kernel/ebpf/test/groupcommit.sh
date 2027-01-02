@@ -39,7 +39,7 @@ gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
 rm -rf "$work/root" && mkdir -p "$work/root"/{bin,proc,sys,dev,tmp,mnt}
 cp "$(command -v busybox)" "$work/root/bin/busybox"
 for app in sh mount mkdir cat printf grep dmesg sleep tail head poweroff echo \
-  timeout mke2fs umount seq kill rm ifconfig; do
+  timeout mke2fs umount seq kill rm ifconfig wc; do
   ln -s busybox "$work/root/bin/$app"
 done
 rel="$work/target/x86_64-unknown-linux-gnu/release"

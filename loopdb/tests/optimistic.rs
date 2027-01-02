@@ -1,0 +1,385 @@
+//! Optimistic transactions (`Session::set_optimistic`): writes without the
+//! writer slot, validated at COMMIT by replay. Two sessions in one thread
+//! give every interleaving exactly; the last test races threads.
+//! See docs/loopdb/26-optimistic-transactions.md.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::TempDir;
+use loopdb::sql::{Session, Value};
+use loopdb::{Database, Error, Options};
+
+fn open(dir: &TempDir) -> Database {
+    let opts = Options {
+        writer_wait: Duration::from_millis(200),
+        ..Options::default()
+    };
+    Database::open(dir.path().join("o.db"), opts).unwrap()
+}
+
+fn session(db: &Database, optimistic: bool) -> Session {
+    let mut s = Session::new(db.clone());
+    s.set_optimistic(optimistic);
+    s
+}
+
+fn ok(s: &mut Session, sql: &str) {
+    s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+fn code(s: &mut Session, sql: &str) -> &'static str {
+    match s.query(sql) {
+        Err(Error::Sql { code, .. }) => code,
+        other => panic!("{sql}: expected an SQL error, got {other:?}"),
+    }
+}
+
+fn int(s: &mut Session, sql: &str) -> i64 {
+    let r = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    match r.last().unwrap().rows[0][0] {
+        Value::Int(v) => v,
+        ref v => panic!("{sql}: {v:?}"),
+    }
+}
+
+fn setup(db: &Database) {
+    let mut s = session(db, false);
+    ok(
+        &mut s,
+        "CREATE TABLE acct (id BIGINT PRIMARY KEY, bal BIGINT)",
+    );
+    ok(&mut s, "CREATE TABLE other (id BIGINT PRIMARY KEY)");
+    ok(&mut s, "INSERT INTO acct VALUES (1, 100), (2, 100)");
+}
+
+#[test]
+fn a_transaction_nobody_raced_commits_its_own_pages() {
+    let dir = TempDir::new("opt-alone");
+    let db = open(&dir);
+    setup(&db);
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE acct SET bal = bal + 1 WHERE id = 1");
+    // No writer slot is held while the transaction is open.
+    assert!(!a.holds_writer());
+    ok(&mut a, "COMMIT");
+    let st = db.stats();
+    assert_eq!(
+        (
+            st.optimistic_unchanged,
+            st.optimistic_replayed,
+            st.optimistic_conflicts
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 101);
+}
+
+#[test]
+fn writers_no_longer_wait_for_each_other() {
+    let dir = TempDir::new("opt-nowait");
+    let db = open(&dir);
+    setup(&db);
+    // With the single writer, the second transaction's first write waits for
+    // the slot, here until writer_wait (200 ms) gives up.
+    let (mut a, mut b) = (session(&db, false), session(&db, false));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (1)");
+    ok(&mut b, "BEGIN");
+    let t = Instant::now();
+    assert!(matches!(
+        b.query("INSERT INTO other VALUES (2)"),
+        Err(Error::Busy)
+    ));
+    assert!(t.elapsed() >= Duration::from_millis(200));
+    ok(&mut a, "ROLLBACK");
+    ok(&mut b, "ROLLBACK");
+
+    // Optimistic: both write at once; the second COMMIT replays its insert on
+    // top of the first and gets the same answer ("INSERT 0 1").
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (1)");
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "INSERT INTO other VALUES (2)");
+    ok(&mut a, "COMMIT");
+    ok(&mut b, "COMMIT");
+    let st = db.stats();
+    assert_eq!(
+        (
+            st.optimistic_unchanged,
+            st.optimistic_replayed,
+            st.optimistic_conflicts
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(int(&mut a, "SELECT count(*) FROM other"), 2);
+}
+
+#[test]
+fn a_blind_increment_is_replayed_not_lost() {
+    let dir = TempDir::new("opt-incr");
+    let db = open(&dir);
+    setup(&db);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE acct SET bal = bal + 10 WHERE id = 1");
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "UPDATE acct SET bal = bal + 20 WHERE id = 1");
+    ok(&mut a, "COMMIT");
+    // b's pages say 120; committing them would lose a's +10. The replay
+    // computes bal + 20 on 110; the client saw only "UPDATE 1" either way.
+    ok(&mut b, "COMMIT");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 130);
+}
+
+#[test]
+fn a_changed_read_is_a_conflict() {
+    let dir = TempDir::new("opt-lost");
+    let db = open(&dir);
+    setup(&db);
+    // Read-modify-write computed by the client: the classic lost update.
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 100);
+    ok(&mut a, "UPDATE acct SET bal = 110 WHERE id = 1");
+    ok(&mut b, "BEGIN");
+    assert_eq!(int(&mut b, "SELECT bal FROM acct WHERE id = 1"), 100);
+    ok(&mut b, "UPDATE acct SET bal = 120 WHERE id = 1");
+    ok(&mut a, "COMMIT");
+    // Replayed, b's SELECT now says 110, not the 100 its client acted on.
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(b.status(), b'I'); // the transaction is over
+    assert_eq!(db.stats().optimistic_conflicts, 1);
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 110);
+}
+
+#[test]
+fn a_commit_between_the_read_and_the_write_is_caught() {
+    let dir = TempDir::new("opt-between");
+    let db = open(&dir);
+    setup(&db);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut b, "BEGIN");
+    assert_eq!(int(&mut b, "SELECT bal FROM acct WHERE id = 1"), 100);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE acct SET bal = 110 WHERE id = 1");
+    ok(&mut a, "COMMIT");
+    // b's write must build on the snapshot of its read. On the latest one,
+    // nobody would have committed since, and COMMIT would take b's pages
+    // without replaying the read that said 100.
+    ok(&mut b, "UPDATE acct SET bal = 120 WHERE id = 1");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 110);
+}
+
+#[test]
+fn a_read_of_untouched_data_survives_a_concurrent_commit() {
+    let dir = TempDir::new("opt-untouched");
+    let db = open(&dir);
+    setup(&db);
+    let mut w = session(&db, false);
+    // Single writer: the upgrade from read to write fails as soon as anyone
+    // committed since the snapshot, whatever they changed.
+    let mut a = session(&db, false);
+    ok(&mut a, "BEGIN");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 2"), 100);
+    ok(&mut w, "INSERT INTO other VALUES (7)");
+    assert_eq!(
+        code(&mut a, "UPDATE acct SET bal = 90 WHERE id = 2"),
+        "40001"
+    );
+    ok(&mut a, "ROLLBACK");
+
+    // Optimistic: the replay reads acct 2 again, finds 100 again, commits.
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 2"), 100);
+    ok(&mut w, "INSERT INTO other VALUES (8)");
+    ok(&mut a, "UPDATE acct SET bal = 90 WHERE id = 2");
+    ok(&mut a, "COMMIT");
+    assert_eq!(db.stats().optimistic_replayed, 1);
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 2"), 90);
+}
+
+#[test]
+fn a_duplicate_key_found_at_replay_is_a_conflict() {
+    let dir = TempDir::new("opt-dup");
+    let db = open(&dir);
+    setup(&db);
+    let (mut a, mut b) = (session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (5)");
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "INSERT INTO other VALUES (5)"); // fine on b's snapshot
+    ok(&mut a, "COMMIT");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+    assert_eq!(int(&mut a, "SELECT count(*) FROM other"), 1);
+    // A duplicate the transaction can already see fails at once, as before.
+    ok(&mut b, "BEGIN");
+    assert_eq!(code(&mut b, "INSERT INTO other VALUES (5)"), "23505");
+    assert_eq!(b.status(), b'E');
+    ok(&mut b, "COMMIT"); // rolls back
+}
+
+#[test]
+fn rollback_and_abandon_leave_nothing_behind() {
+    let dir = TempDir::new("opt-rollback");
+    let db = open(&dir);
+    setup(&db);
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (1)");
+    ok(&mut a, "ROLLBACK");
+    {
+        let mut b = session(&db, true);
+        ok(&mut b, "BEGIN");
+        ok(&mut b, "INSERT INTO other VALUES (2)");
+    } // the connection died
+    assert_eq!(db.stats().active_readers, 0);
+    assert_eq!(int(&mut a, "SELECT count(*) FROM other"), 0);
+    // And the writer slot is free: a single-writer transaction gets it now.
+    let mut w = session(&db, false);
+    ok(&mut w, "INSERT INTO other VALUES (3)");
+}
+
+#[test]
+fn the_mode_is_fixed_when_the_transaction_begins() {
+    let dir = TempDir::new("opt-latch");
+    let db = open(&dir);
+    setup(&db);
+    let mut a = session(&db, false);
+    ok(&mut a, "BEGIN");
+    assert_eq!(int(&mut a, "SELECT bal FROM acct WHERE id = 1"), 100);
+    // Turned on mid-transaction: the read above was not logged, so this
+    // transaction must stay a single-writer one.
+    a.set_optimistic(true);
+    ok(&mut a, "UPDATE acct SET bal = 1 WHERE id = 1");
+    assert!(a.holds_writer());
+    ok(&mut a, "COMMIT");
+    assert_eq!(db.stats().optimistic_unchanged, 0);
+}
+
+#[test]
+fn racing_read_modify_write_transactions_are_serializable() {
+    let dir = TempDir::new("opt-race");
+    let db = open(&dir);
+    setup(&db);
+    const THREADS: i64 = 8;
+    const EACH: i64 = 25;
+    let retries: u64 = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let db = db.clone();
+                s.spawn(move || {
+                    let mut c = session(&db, true);
+                    let mut retries = 0;
+                    for _ in 0..EACH {
+                        loop {
+                            ok(&mut c, "BEGIN");
+                            // The client computes the new value from what it read.
+                            let bal = int(&mut c, "SELECT bal FROM acct WHERE id = 1");
+                            ok(
+                                &mut c,
+                                &format!("UPDATE acct SET bal = {} WHERE id = 1", bal + 1),
+                            );
+                            match c.query("COMMIT") {
+                                Ok(_) => break,
+                                Err(Error::Sql { code: "40001", .. }) => retries += 1,
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                    }
+                    retries
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
+    let mut c = session(&db, false);
+    // No increment lost: every commit saw the one before it.
+    assert_eq!(
+        int(&mut c, "SELECT bal FROM acct WHERE id = 1"),
+        100 + THREADS * EACH
+    );
+    let st = db.stats();
+    assert_eq!(st.optimistic_conflicts, retries);
+    assert_eq!(
+        st.optimistic_unchanged + st.optimistic_replayed,
+        (THREADS * EACH) as u64
+    );
+}
+
+fn open_checkpointing(dir: &TempDir) -> Database {
+    let opts = Options {
+        checkpoint_after_frames: 4,
+        ..Options::default()
+    };
+    Database::open(dir.path().join("o.db"), opts).unwrap()
+}
+
+#[test]
+fn an_open_optimistic_transaction_does_not_hold_the_wal_back() {
+    let dir = TempDir::new("opt-expire");
+    let db = open_checkpointing(&dir);
+    setup(&db);
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (100)");
+    let resets = db.stats().wal_resets;
+    let mut w = session(&db, false);
+    for i in 0..20 {
+        ok(&mut w, &format!("INSERT INTO other VALUES ({i})"));
+    }
+    // A reader on an old snapshot would keep every frame (see snapshots.rs);
+    // the speculative one was expired instead, and the WAL was reset.
+    let st = db.stats();
+    assert!(st.speculative_expiries > 0);
+    assert!(st.wal_resets > resets, "{st:?}");
+    // It needs no snapshot to commit: the replay runs on the latest state.
+    ok(&mut a, "COMMIT");
+    assert_eq!(db.stats().optimistic_replayed, 1);
+    assert_eq!(int(&mut w, "SELECT count(*) FROM other"), 21);
+}
+
+#[test]
+fn reading_on_an_expired_snapshot_is_a_conflict() {
+    let dir = TempDir::new("opt-expired-read");
+    let db = open_checkpointing(&dir);
+    setup(&db);
+    let mut a = session(&db, true);
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "INSERT INTO other VALUES (100)");
+    let mut w = session(&db, false);
+    for i in 0..20 {
+        ok(&mut w, &format!("INSERT INTO other VALUES ({i})"));
+    }
+    assert!(db.stats().speculative_expiries > 0);
+    // Its old pages may have been overwritten in the main file: no answer
+    // from them.
+    assert_eq!(code(&mut a, "SELECT count(*) FROM other"), "40001");
+    assert_eq!(a.status(), b'E');
+    ok(&mut a, "COMMIT"); // rolls back
+    assert_eq!(int(&mut w, "SELECT count(*) FROM other"), 20);
+}
+
+#[test]
+fn an_ordinary_reader_still_holds_the_wal_back() {
+    let dir = TempDir::new("opt-reader");
+    let db = open_checkpointing(&dir);
+    setup(&db);
+    let mut r = session(&db, true);
+    ok(&mut r, "BEGIN");
+    assert_eq!(int(&mut r, "SELECT count(*) FROM other"), 0);
+    let mut w = session(&db, false);
+    let resets = db.stats().wal_resets;
+    for i in 0..20 {
+        ok(&mut w, &format!("INSERT INTO other VALUES ({i})"));
+    }
+    assert_eq!(db.stats().wal_resets, resets);
+    // Still its snapshot, still consistent.
+    assert_eq!(int(&mut r, "SELECT count(*) FROM other"), 0);
+    ok(&mut r, "COMMIT");
+}

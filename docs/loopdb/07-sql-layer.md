@@ -323,6 +323,8 @@ Câu lệnh nhiều dòng lỗi giữa chừng (dòng thứ 2 trùng khóa) khô
 
 Client phải sẵn sàng thử lại khi gặp `40001`. Quy tắc này đúng cả với PostgreSQL ở mức SERIALIZABLE, và back-office ở giai đoạn 3 sẽ có vòng thử lại.
 
+**Chế độ lạc quan** (`--optimistic-txn`, [loopdb 26](26-optimistic-transactions.md)): câu ghi đầu tiên không lấy writer slot, mà ghi trang riêng trên snapshot (`InSpec`). Session ghi lại từng câu lệnh cùng digest của kết quả client đã thấy. COMMIT mới lấy slot: nếu có ai commit trước thì chạy lại các câu lệnh trên trạng thái mới nhất, và chỉ commit khi mọi kết quả giống hệt, nếu không thì trả `40001`. Đó vẫn là một lịch tuần tự, với điểm tuần tự là lúc COMMIT. Slot chỉ bị giữ trong lúc chạy lại, không bao giờ qua mạng.
+
 ## 8. Kiểm chứng
 
 | Test | Kiểm tra | Kết quả (2026-12-02) |

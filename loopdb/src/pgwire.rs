@@ -56,6 +56,7 @@ pub struct Server {
     idle_in_transaction: Duration,
     login_timeout: Duration,
     users: Option<Arc<Users>>,
+    optimistic: bool,
     active: Arc<AtomicUsize>,
     next_pid: AtomicU32,
 }
@@ -68,6 +69,7 @@ impl Server {
             idle_in_transaction: DEFAULT_IDLE_IN_TRANSACTION,
             login_timeout: DEFAULT_LOGIN_TIMEOUT,
             users: None,
+            optimistic: false,
             active: Arc::new(AtomicUsize::new(0)),
             next_pid: AtomicU32::new(1),
         }
@@ -86,6 +88,16 @@ impl Server {
     /// accepted ("trust").
     pub fn users(mut self, users: Users) -> Server {
         self.users = Some(Arc::new(users));
+        self
+    }
+
+    /// Run explicit transactions optimistically (`Session::set_optimistic`):
+    /// a transaction holds the writer slot only while its COMMIT validates
+    /// it, not from its first write, so a client that waits for each reply
+    /// no longer holds every other writer up across its round trips. COMMIT
+    /// can then fail with 40001, which the client retries.
+    pub fn optimistic_transactions(mut self, on: bool) -> Server {
+        self.optimistic = on;
         self
     }
 
@@ -119,7 +131,7 @@ impl Server {
             let active = self.active.clone();
             let over = active.fetch_add(1, Ordering::SeqCst) >= self.max_connections;
             let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-            let idle = self.idle_in_transaction;
+            let idle = (self.idle_in_transaction, self.optimistic);
             let login = (self.users.clone(), self.login_timeout);
             std::thread::Builder::new()
                 .name(format!("conn-{pid}"))
@@ -220,7 +232,7 @@ impl Connection {
         stream: TcpStream,
         pid: u32,
         over_limit: bool,
-        idle_in_transaction: Duration,
+        (idle_in_transaction, optimistic): (Duration, bool),
         (users, login_timeout): (Option<Arc<Users>>, Duration),
     ) -> io::Result<()> {
         // Small request/response messages: disable Nagle so a reply is not
@@ -265,6 +277,7 @@ impl Connection {
         };
         let superuser = if identity.superuser { "on" } else { "off" };
         c.session = Session::with_identity(c.session.database(), identity);
+        c.session.set_optimistic(optimistic);
         c.rd.get_ref().set_read_timeout(None)?; // was set by read_before
         c.send(b'R', &0i32.to_be_bytes())?; // AuthenticationOk
         for (k, v) in [
@@ -792,7 +805,7 @@ fn complete_message(buf: &[u8]) -> bool {
         return false;
     };
     let len = i32::from_be_bytes(len.try_into().unwrap());
-    len >= 4 && buf.len() - 1 >= len as usize
+    len >= 4 && buf.len() > len as usize
 }
 
 fn utf8(b: &[u8]) -> Result<&str, Error> {

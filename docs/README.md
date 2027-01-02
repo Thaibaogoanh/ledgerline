@@ -67,6 +67,7 @@ Bản tóm tắt thiết kế một trang (tiếng Anh): [DESIGN.md](DESIGN.md).
 57. [loopdb 24 — subquery tổng quát: SubPlan cho scalar/`IN`/`EXISTS` ở mọi chỗ, tương quan mọi độ sâu, nhớ kết quả theo giá trị ngoài, subquery trong FROM, `WITH`, `count(DISTINCT)`, `substr`, TPC-H 22/22 khớp SQLite, SubPlan so với khử tương quan](loopdb/24-subqueries.md)
 58. [loopdb 25 — `IN` trên subquery phức tạp (GROUP BY, join, ...) thành join như `ANY_subquery` của PostgreSQL: phát hiện tương quan bằng capture, subquery gộp nhóm là duy nhất nên semi join thành inner join, ước lượng HAVING, Q18 758 → 444 ms](loopdb/25-in-subquery-joins.md)
 59. [kernel 03 — fsynclat: đo độ trễ fsync bằng eBPF viết tay, không libbpf hay clang (trình hợp dịch BPF nhỏ, verifier và ba cách nó từ chối, map per-CPU, histogram log2 không vòng lặp, gắn vào tracepoint qua perf event, đọc ring buffer bằng acquire/release), đối chiếu với `task_io_stat` của K2](kernel/03-ebpf-fsync-latency.md)
+60. [loopdb 26 — giao dịch lạc quan kiểm bằng cách chạy lại: ghi không cần slot, digest kết quả client thấy, COMMIT chạy lại trên trạng thái mới nhất hay trả `40001`; checkpoint không chờ snapshot lạc quan; `txn` 64 kết nối 1.358 → 2.558 commit/s](loopdb/26-optimistic-transactions.md)
 
 ## Theo thành phần
 

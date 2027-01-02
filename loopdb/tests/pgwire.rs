@@ -465,3 +465,40 @@ fn a_reply_is_not_held_for_a_half_sent_message() {
     let r = c.until_ready();
     assert_eq!(r[1].data_row(), vec![Some("2".into())]);
 }
+
+#[test]
+fn optimistic_server_lets_open_transactions_write_side_by_side() {
+    let dir = TempDir::new("wire-optimistic");
+    let db = Database::open(dir.path().join("w.db"), Options::default()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        Server::new(db, 8)
+            .optimistic_transactions(true)
+            .serve(listener)
+    });
+    let (mut a, _) = Client::connect(port, false);
+    let (mut b, _) = Client::connect(port, false);
+    a.query("CREATE TABLE t (id BIGINT PRIMARY KEY)");
+    a.query("BEGIN");
+    assert_eq!(tags(&a.query("INSERT INTO t VALUES (1)")), "CZ");
+    // With the single writer this would wait for a's COMMIT (5 s, then
+    // an error); here it answers at once.
+    b.s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    b.query("BEGIN");
+    assert_eq!(tags(&b.query("INSERT INTO t VALUES (2)")), "CZ");
+    assert_eq!(tags(&b.query("COMMIT")), "CZ");
+    assert_eq!(tags(&a.query("COMMIT")), "CZ"); // replayed on top of b
+    let r = a.query("SELECT count(*) FROM t");
+    assert_eq!(r[1].data_row(), vec![Some("2".into())]);
+    // The same key from two transactions: the second COMMIT is refused.
+    a.query("BEGIN");
+    b.query("BEGIN");
+    a.query("INSERT INTO t VALUES (3)");
+    b.query("INSERT INTO t VALUES (3)");
+    assert_eq!(tags(&a.query("COMMIT")), "CZ");
+    let r = b.query("COMMIT");
+    assert_eq!(tags(&r), "EZ");
+    assert_eq!(r[0].error_code(), "40001");
+    assert_eq!(r[1].body, b"I");
+}

@@ -2,7 +2,8 @@
 # /init of the group commit guest (groupcommit.sh): for each file system,
 # commit_delay and thread count, run loopdb-bench under fsynclat and print
 # both outputs. With BENCH=server: a fresh loopdb-server per run, driven by
-# loopdb-pgbench over the loopback interface; mode "engine" runs
+# loopdb-pgbench over the loopback interface (MODE-opt: with
+# --optimistic-txn); mode "engine" runs
 # loopdb-bench in the same loop, for a baseline under the same host drift.
 mount -t proc proc /proc
 mount -t sysfs sys /sys
@@ -40,12 +41,18 @@ if [ "$BENCH" = server ]; then
                 "/mnt/$fs/bench" "$SECONDS_PER_RUN" "$threads"
               continue
             fi
+            # MODE-opt: the same client, against a server with
+            # --optimistic-txn.
+            flags=""
+            case $mode in *-opt) flags=--optimistic-txn ;; esac
             /loopdb-server --data "/mnt/$fs/bench/db" --listen 127.0.0.1:5433 \
               --max-connections 128 --commit-delay-us "$delay" \
-              --commit-siblings "$SIBLINGS" > /tmp/server.log 2>&1 &
+              --commit-siblings "$SIBLINGS" $flags > /tmp/server.log 2>&1 &
             server=$!
             /loopdb-pgbench --setup > /dev/null || cat /tmp/server.log
-            traced /loopdb-pgbench --mode "$mode" "$SECONDS_PER_RUN" "$threads"
+            traced /loopdb-pgbench --mode "${mode%-opt}" "$SECONDS_PER_RUN" "$threads"
+            # A WAL that no checkpoint could reset keeps growing.
+            echo "wal bytes: $(wc -c < "/mnt/$fs/bench/db-wal")"
             kill $server
             wait $server
           done

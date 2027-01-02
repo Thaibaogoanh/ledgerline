@@ -100,6 +100,15 @@ pub struct Stats {
     pub commit_fsyncs: u64,
     /// Fsyncs whose leader waited `commit_delay` first.
     pub commit_delays: u64,
+    /// Optimistic commits (`WriteTxn::commit_optimistic`): nobody had
+    /// committed since the snapshot, so the pages were taken as they were...
+    pub optimistic_unchanged: u64,
+    /// ... replayed on the latest state, with the same results ...
+    pub optimistic_replayed: u64,
+    /// ... or replayed with a different result: refused with 40001.
+    pub optimistic_conflicts: u64,
+    /// Checkpoints that expired speculative snapshots to reset the WAL.
+    pub speculative_expiries: u64,
     pub checkpoints: u64,
     pub wal_resets: u64,
     pub cache: CacheStats,
@@ -127,6 +136,9 @@ struct State {
     backfilled: u64,
     /// Snapshot `mx` → number of live transactions holding it.
     readers: BTreeMap<u64, usize>,
+    /// The same for speculative transactions, which a checkpoint may expire
+    /// instead of waiting for (`spec_epoch`).
+    spec_readers: BTreeMap<u64, usize>,
 }
 
 struct Inner {
@@ -155,6 +167,17 @@ struct Inner {
     commits: AtomicU64,
     commit_fsyncs: AtomicU64,
     commit_delays: AtomicU64,
+    optimistic: [AtomicU64; 3],
+    /// WAL size (frames) at which a commit checkpoints next. A checkpoint
+    /// that cannot reset the WAL (a reader still needs old frames) moves it
+    /// `checkpoint_after_frames` further, rather than leaving every later
+    /// commit to checkpoint, and wait for its fsync, under the writer slot.
+    checkpoint_at: AtomicU64,
+    /// Bumped by a checkpoint that expires speculative snapshots older than
+    /// the latest state: a speculative transaction begun in an earlier epoch
+    /// may no longer read.
+    spec_epoch: AtomicU64,
+    spec_expiries: AtomicU64,
     /// Write transactions begun and not yet finished, including those
     /// waiting for the writer slot or for their fsync.
     writers_active: AtomicUsize,
@@ -217,6 +240,7 @@ impl Database {
                 sync_failed: false,
                 backfilled: 0,
                 readers: BTreeMap::new(),
+                spec_readers: BTreeMap::new(),
             }),
             durable_cv: Condvar::new(),
             writer_busy: Mutex::new(false),
@@ -228,6 +252,10 @@ impl Database {
             commits: AtomicU64::new(0),
             commit_fsyncs: AtomicU64::new(0),
             commit_delays: AtomicU64::new(0),
+            optimistic: Default::default(),
+            checkpoint_at: AtomicU64::new(opts.checkpoint_after_frames),
+            spec_epoch: AtomicU64::new(0),
+            spec_expiries: AtomicU64::new(0),
             writers_active: AtomicUsize::new(0),
             checkpoints: AtomicU64::new(0),
             wal_resets: AtomicU64::new(0),
@@ -347,6 +375,36 @@ impl Database {
             db_size: snap.db_size,
             dirty: HashMap::new(),
             finished: false,
+            slot: true,
+            epoch: None,
+        })
+    }
+
+    /// A write transaction that does **not** take the writer slot: it reads
+    /// the latest appended state (or `at`, the snapshot of a read transaction
+    /// it continues) and keeps every change in private pages, like any write
+    /// transaction. It cannot `commit` what it wrote; only
+    /// `commit_optimistic` can, which validates it under the slot. Any number
+    /// may be open at once.
+    pub fn begin_speculative(&self, at: Option<Snapshot>) -> Result<WriteTxn> {
+        if self.is_broken() {
+            return Err(Error::Broken);
+        }
+        if self.inner.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::Poisoned);
+        }
+        let (snap, epoch) = self.inner.register_speculative(at);
+        // Counted like any write transaction until dropped: it is about to
+        // commit (commit_siblings).
+        self.inner.writers_active.fetch_add(1, Ordering::SeqCst);
+        Ok(WriteTxn {
+            inner: self.inner.clone(),
+            snap,
+            db_size: snap.db_size,
+            dirty: HashMap::new(),
+            finished: false,
+            slot: false,
+            epoch: Some(epoch),
         })
     }
 
@@ -361,6 +419,9 @@ impl Database {
             .inner
             .wait_durable(appended)
             .and_then(|()| tx.inner.checkpoint_locked());
+        if result.is_ok() {
+            tx.inner.schedule_checkpoint();
+        }
         drop(tx); // releases the writer slot
         result
     }
@@ -380,10 +441,15 @@ impl Database {
             last_frame: st.mx,
             durable_frame: st.durable.mx,
             backfilled_frame: st.backfilled,
-            active_readers: st.readers.values().sum(),
+            active_readers: st.readers.values().sum::<usize>()
+                + st.spec_readers.values().sum::<usize>(),
             commits: self.inner.commits.load(Ordering::Relaxed),
             commit_fsyncs: self.inner.commit_fsyncs.load(Ordering::Relaxed),
             commit_delays: self.inner.commit_delays.load(Ordering::Relaxed),
+            optimistic_unchanged: self.inner.optimistic[0].load(Ordering::Relaxed),
+            optimistic_replayed: self.inner.optimistic[1].load(Ordering::Relaxed),
+            optimistic_conflicts: self.inner.optimistic[2].load(Ordering::Relaxed),
+            speculative_expiries: self.inner.spec_expiries.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.load(Ordering::Relaxed),
             wal_resets: self.inner.wal_resets.load(Ordering::Relaxed),
             cache: self.inner.cache.stats(),
@@ -393,6 +459,20 @@ impl Database {
 }
 
 impl Inner {
+    /// A speculative transaction's snapshot: `at` (held by a live read
+    /// transaction, so its frames are all there) or the latest state. With
+    /// the epoch it was taken in, read under the same lock a checkpoint
+    /// expires snapshots under.
+    fn register_speculative(&self, at: Option<Snapshot>) -> (Snapshot, u64) {
+        let mut st = lock(&self.state);
+        let snap = at.unwrap_or(Snapshot {
+            mx: st.mx,
+            db_size: st.db_size,
+        });
+        *st.spec_readers.entry(snap.mx).or_insert(0) += 1;
+        (snap, self.spec_epoch.load(Ordering::SeqCst))
+    }
+
     fn register_snapshot(&self, for_writer: bool) -> Snapshot {
         let mut st = lock(&self.state);
         let snap = if for_writer {
@@ -410,13 +490,22 @@ impl Inner {
     // Called from Drop, maybe while unwinding: panicking on a poisoned mutex
     // here would be a panic during a panic, which aborts the process.
     fn unregister_snapshot(&self, snap: Snapshot) {
+        self.unregister(snap, false);
+    }
+
+    fn unregister(&self, snap: Snapshot, speculative: bool) {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if let Some(n) = st.readers.get_mut(&snap.mx) {
+        let map = if speculative {
+            &mut st.spec_readers
+        } else {
+            &mut st.readers
+        };
+        if let Some(n) = map.get_mut(&snap.mx) {
             *n -= 1;
             if *n == 0 {
-                st.readers.remove(&snap.mx);
+                map.remove(&snap.mx);
             }
         }
     }
@@ -535,10 +624,31 @@ impl Inner {
         Ok(page)
     }
 
+    /// After a checkpoint (under the writer slot): the next one is due when
+    /// `checkpoint_after_frames` more frames have been appended, counted
+    /// from 0 if it reset the WAL, from its current size if not.
+    fn schedule_checkpoint(&self) {
+        let frames = lock(&self.wal).frames();
+        self.checkpoint_at.store(
+            frames.saturating_add(self.opts.checkpoint_after_frames),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Must be called while holding the writer slot.
     fn checkpoint_locked(&self) -> Result<()> {
         let (limit, todo) = {
             let st = lock(&self.state);
+            // Speculative transactions never hold the checkpoint back: those
+            // on an older state than the latest are expired, before any page
+            // of the main file changes under them. They need their snapshot
+            // only to read more; COMMIT replays on the latest state. Without
+            // this, overlapping optimistic transactions (always some open)
+            // would keep the WAL from ever being reset.
+            if st.spec_readers.keys().next().is_some_and(|&r| r < st.mx) {
+                self.spec_epoch.fetch_add(1, Ordering::SeqCst);
+                self.spec_expiries.fetch_add(1, Ordering::Relaxed);
+            }
             let oldest_reader = st.readers.keys().next().copied();
             // Write-ahead rule: never copy a frame into the main file before
             // the WAL holding it is on disk. Callers wait for durability first;
@@ -659,6 +769,10 @@ pub struct WriteTxn {
     db_size: u32,
     dirty: HashMap<PageId, Page>,
     finished: bool,
+    /// Holds the writer slot (`begin_write`), or not (`begin_speculative`).
+    slot: bool,
+    /// Speculative: the epoch its snapshot belongs to (`Inner::spec_epoch`).
+    epoch: Option<u64>,
 }
 
 impl WriteTxn {
@@ -680,6 +794,12 @@ impl WriteTxn {
         // predecessor that are not durable yet; it must not outrun them.
         let mut target = self.snap.mx;
         let wrote = !self.dirty.is_empty();
+        if wrote && !self.slot {
+            return Err(Error::sql(
+                "XX000",
+                "a speculative transaction commits through commit_optimistic",
+            ));
+        }
         if wrote {
             if inner.poisoned.load(Ordering::SeqCst) {
                 return Err(Error::Poisoned); // failed while we were running
@@ -727,13 +847,15 @@ impl WriteTxn {
 
         self.finish_snapshot();
         let wal_frames = lock(&inner.wal).frames();
-        if wal_frames >= inner.opts.checkpoint_after_frames {
+        if wal_frames >= inner.checkpoint_at.load(Ordering::Relaxed) {
             // Checkpointing needs the writer slot AND a durable WAL, so this
             // one commit waits for its fsync before letting the next writer in.
             inner.wait_durable(target)?;
             // The commit is already durable; a failed checkpoint is retried
             // by the next one and does not change the commit's outcome.
-            let _ = inner.checkpoint_locked();
+            if inner.checkpoint_locked().is_ok() {
+                inner.schedule_checkpoint();
+            }
             self.release_slot();
         } else {
             // Let the next writer append while we wait: that is what fills the
@@ -761,13 +883,87 @@ impl WriteTxn {
 
     fn release_slot(&mut self) {
         self.finished = true;
-        self.inner.release_writer();
+        if self.slot {
+            self.inner.release_writer();
+        }
+    }
+
+    /// Commit a speculative transaction (`begin_speculative`). Takes the
+    /// writer slot, then:
+    /// - if nobody committed since its snapshot, its pages are what the
+    ///   single writer would have produced: they are committed as they are;
+    /// - otherwise `replay` runs the transaction again on a fresh write
+    ///   transaction over the latest state, under the slot. It answers
+    ///   whether every statement gave the client the same result as the
+    ///   first run. If so the replay is committed: the client cannot tell it
+    ///   from a transaction that ran entirely at this point, so the history
+    ///   stays serializable. If not, nothing is written, and the caller gets
+    ///   40001 to retry.
+    ///
+    /// A transaction that wrote nothing needs no slot: it is a read at its
+    /// snapshot.
+    pub fn commit_optimistic(
+        self,
+        replay: impl FnOnce(&mut WriteTxn) -> Result<bool>,
+    ) -> Result<()> {
+        assert!(
+            !self.slot,
+            "commit_optimistic of a transaction with the slot"
+        );
+        if self.dirty.is_empty() {
+            return self.commit();
+        }
+        let db = Database {
+            inner: self.inner.clone(),
+        };
+        let mut w = db.begin_write()?;
+        let counter = &db.inner.optimistic;
+        if w.snap.mx == self.snap.mx {
+            let mut spec = self;
+            w.dirty = std::mem::take(&mut spec.dirty);
+            w.db_size = spec.db_size;
+            drop(spec); // no longer an open transaction of its own
+            counter[0].fetch_add(1, Ordering::Relaxed);
+            return w.commit();
+        }
+        drop(self);
+        match replay(&mut w) {
+            Ok(true) => {
+                counter[1].fetch_add(1, Ordering::Relaxed);
+                w.commit()
+            }
+            Ok(false) => {
+                counter[2].fetch_add(1, Ordering::Relaxed);
+                // What made it differ may not be durable yet; a retry must
+                // not act before it is (see rollback).
+                w.rollback()?;
+                Err(Error::sql(
+                    "40001",
+                    "could not serialize access due to concurrent update",
+                ))
+            }
+            Err(e) => Err(e), // dropping `w` rolls it back
+        }
     }
 
     fn finish_snapshot(&mut self) {
         if !self.finished && self.snap.mx != u64::MAX {
-            self.inner.unregister_snapshot(self.snap);
+            self.inner.unregister(self.snap, self.epoch.is_some());
             self.snap.mx = u64::MAX; // mark as unregistered
+        }
+    }
+
+    /// A page read on a speculative snapshot is only good if no checkpoint
+    /// expired the snapshot meanwhile. Checked *after* the read: the epoch
+    /// moves before the checkpoint writes any page of the main file, so a
+    /// read that may have seen such a page also sees the new epoch.
+    fn check_epoch(&self) -> Result<()> {
+        match self.epoch {
+            Some(e) if e != self.inner.spec_epoch.load(Ordering::SeqCst) => Err(Error::sql(
+                "40001",
+                "could not serialize access: a checkpoint discarded this transaction's snapshot",
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -795,9 +991,11 @@ impl Drop for WriteTxn {
         self.inner.writers_active.fetch_sub(1, Ordering::SeqCst);
         if !self.finished {
             if self.snap.mx != u64::MAX {
-                self.inner.unregister_snapshot(self.snap);
+                self.inner.unregister(self.snap, self.epoch.is_some());
             }
-            self.inner.release_writer();
+            if self.slot {
+                self.inner.release_writer();
+            }
         }
     }
 }
@@ -807,7 +1005,9 @@ impl PageRead for WriteTxn {
         if let Some(p) = self.dirty.get(&id) {
             return Ok(PageRef::Local(p));
         }
-        Ok(PageRef::Shared(self.inner.read_page(&self.snap, id)?))
+        let p = self.inner.read_page(&self.snap, id)?;
+        self.check_epoch()?;
+        Ok(PageRef::Shared(p))
     }
 }
 
@@ -815,6 +1015,7 @@ impl PageWrite for WriteTxn {
     fn page_mut(&mut self, id: PageId) -> Result<&mut Page> {
         if !self.dirty.contains_key(&id) {
             let base = self.inner.read_page(&self.snap, id)?;
+            self.check_epoch()?;
             self.dirty.insert(id, (*base).clone());
         }
         Ok(self.dirty.get_mut(&id).expect("just inserted"))

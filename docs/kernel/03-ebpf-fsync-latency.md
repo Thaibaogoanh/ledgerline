@@ -251,7 +251,75 @@ Kết quả cuối: **19/19**. Mutant "không xóa entry" chỉ bị bắt sau k
 - **Chỉ biết fd, không biết tên file.** Lấy tên file cần đi qua `struct file` (kprobe và đọc bộ nhớ kernel, hay CO-RE).
 - **`O_SYNC`/`O_DSYNC`, `sync_file_range`, `msync`, `io_uring` fsync không được đếm.** Chỉ đếm hai system call. Một lần ghi `O_DSYNC` cũng đồng bộ như fsync.
 - **Entry trong `start` chỉ được xóa ở `sys_exit`.** Kể cả thread bị `SIGKILL` giữa fsync cũng đi qua đó: syscall trả về, tracepoint exit chạy, rồi tín hiệu mới được xử lý (`syscall_exit_to_user_mode`). Nhưng đường nào bỏ qua `sys_exit` cũng để lại entry cho tới khi tracer đóng. `BPF_MAP_TYPE_TASK_STORAGE` gắn entry với `task_struct` (tự mất khi thread thoát), nhưng cần BTF.
-- **Chưa đo chi phí** của các chương trình trên mỗi lần fsync (bài tập 3).
+- **Chưa đo chi phí** của các chương trình trên mỗi lần fsync (bài tập 3). Với fsync 0,14–12 ms ở §10, chi phí cỡ µs của bốn chương trình không đổi kết quả, nhưng chưa được chứng minh.
+
+## 10. Đo group commit của loopdb
+
+Bài tập 4 của bài này, và câu hỏi còn bỏ ngỏ từ [loopdb 11](../loopdb/11-group-commit.md): mỗi fsync mất bao lâu, và bao nhiêu commit đi chung một fsync?
+
+### 10.1. Cách đo
+
+[groupcommit.sh](../../kernel/ebpf/test/groupcommit.sh) build `loopdb-bench` tĩnh (máy ảo không có libc), khởi động kernel của §1 trong QEMU, và [groupcommit-init.sh](../../kernel/ebpf/test/groupcommit-init.sh) chạy từng lượt:
+
+```
+fsynclat &                      # đợi "Tracing..."
+loopdb-bench DIR 5 THREADS      # mỗi thread: begin, chèn 1 dòng 100 byte, commit bền
+kill -INT fsynclat              # in histogram
+```
+
+Có hai filesystem:
+- **virtio**: ext4 (tạo trên máy host, có journal) trên một đĩa virtio `cache=none`. QEMU mở file ảnh bằng `O_DIRECT`, và mỗi lệnh flush của máy ảo thành một `fdatasync` trên file đó ở máy host. Vậy fsync trong máy ảo đi tới đĩa thật của laptop (WSL2 → Hyper-V → NTFS → NVMe).
+- **ram**: ext2 trên RAM disk 512 MiB. fsync chỉ là chép bộ nhớ, tức là chỉ tốn CPU.
+
+`loopdb-bench` giờ in thêm số fsync mà **loopdb tự đếm** (`Stats::commit_fsyncs`). Commit dùng `fdatasync` (`sync_data`), còn checkpoint và lúc mở WAL dùng `fsync`. Vậy có ba nguồn số độc lập: loopdb đếm, fsynclat đo trong kernel, và số commit.
+
+```bash
+KDIR=~/k3/linux-6.12 LOOPDB=loopdb bash kernel/ebpf/test/groupcommit.sh   # REPEAT=3, SECONDS_PER_RUN=5
+```
+
+### 10.2. Kết quả
+
+Đo ngày 2027-01-02, laptop Acer, WSL2, QEMU với KVM, 4 vCPU, kernel debug (KASAN, lockdep). 3 lượt × 5 giây mỗi cấu hình. Số là trung vị, trong ngoặc là thấp nhất đến cao nhất.
+
+| FS | thread | commit/s | p50 commit | p99 commit | commit/fsync | fdatasync trung bình |
+|---|---|---|---|---|---|---|
+| virtio | 1 | 78 (75–78) | 13,2 ms | 17,2 ms | 1,00 | 12,3 ms |
+| virtio | 8 | 325 (314–337) | 24,2 ms | 37,0 ms | 3,99 | 11,8 ms |
+| virtio | 64 | 2.606 (2.297–3.234) | 18,1 ms | 80,6 ms | 25,6 | 8,2 ms |
+| ram | 1 | 3.025 (1.661–3.256) | 0,24 ms | 1,35 ms | 1,00 | 0,14 ms |
+| ram | 8 | 3.480 (3.241–3.589) | 2,04 ms | 7,94 ms | 1,02 | 0,13 ms |
+| ram | 64 | 3.294 (3.178–3.418) | 17,0 ms | 56,9 ms | 1,02 | 0,14 ms |
+
+**Số đếm khớp ở cả 18 lượt**: số `fdatasync` fsynclat thấy trong kernel bằng đúng `commit_fsyncs` của loopdb (ví dụ 375 = 375, 639 = 639, 17.591 = 17.591). Đây là lần đầu bộ đếm của loopdb được kiểm từ bên ngoài tiến trình.
+
+### 10.3. Đọc kết quả
+
+**Một thread: một fsync, một commit.** 78 commit/s ≈ 1 / 12,8 ms. fsync chiếm gần hết thời gian của một commit (12,3 trong 13,2 ms).
+
+**8 thread: 4 commit mỗi fsync, không phải 8.** Theo giao thức của loopdb 11, nhóm tiếp theo là những giao dịch được append *trong lúc* fsync trước đang chạy. Với 8 thread chạy vòng kín (commit xong là bắt đầu giao dịch mới), trạng thái ổn định là **hai nhóm thay phiên**:
+
+```
+fsync #k   : phủ nhóm A (4 giao dịch)   | nhóm B (4) append, rồi chờ
+fsync #k+1 : phủ nhóm B                 | nhóm A vừa được ACK, append, chờ
+```
+
+Mỗi commit chờ hai fsync: fsync đang chạy khi nó tới, rồi fsync của chính nó. Số đo khớp với mô hình này: p50 = 24,2 ms ≈ 2 × 11,8 ms, commit/fsync = 3,99 ≈ 8 / 2, và 4 commit mỗi ~12,3 ms là 325 commit/s.
+
+**64 thread: 25,6 commit mỗi fsync**, ít hơn 32 (64 / 2). Phần append chạy tuần tự dưới slot ghi duy nhất, và dưới KASAN nó không còn ngắn so với fsync. Throughput vẫn gấp 33 lần một thread.
+
+**RAM disk: không gom được gì.** fsync 0,14 ms, ngắn hơn thời gian CPU của một giao dịch dưới kernel debug. Khi leader fsync xong, thường chưa có ai append thêm, nên mỗi fsync chỉ phủ một commit (1,02). Throughput đứng yên ở ~3.300 commit/s dù thêm thread, và độ trễ chỉ tăng vì xếp hàng chờ slot ghi (p50 0,24 → 17 ms). Group commit chỉ có lợi khi fsync là phần đắt.
+
+**fdatasync nhanh hơn khi nhiều thread** (12,3 → 8,2 ms). Đây là số của máy host, nằm ngoài tầm nhìn của máy ảo, nên chưa giải thích được (có thể host gom các flush). fsynclat chỉ thấy bên trong kernel của máy ảo.
+
+### 10.4. Vì sao không phải n commit mỗi fsync
+
+Muốn một nhóm chứa cả n giao dịch thì leader phải **chờ** trước khi fsync, để các giao dịch vừa được ACK kịp append. PostgreSQL có đúng nút này: `commit_delay` (µs chờ trước khi flush WAL), chỉ áp dụng khi có ít nhất `commit_siblings` giao dịch khác đang mở. loopdb cố ý không chờ (loopdb 11 §2), để một client đơn lẻ không bị chậm thêm. Bảng trên cho thấy cái giá: ở 8 thread, độ trễ là 2 fsync thay vì 1 + thời gian chờ. Nếu leader chờ đủ lâu để các giao dịch vừa được ACK kịp append (dưới kernel debug, mỗi giao dịch cần khoảng 0,3 ms CPU: RAM disk cho ~3.300 commit/s), nhóm có thể gần gấp đôi, và throughput cũng vậy. Cái giá là commit đơn lẻ chậm thêm đúng khoảng chờ đó. Đó là câu hỏi 6 dưới đây.
+
+### 10.5. Giới hạn của phép đo
+
+- Kernel debug: KASAN làm phần CPU chậm nhiều lần. Các hàng `ram` là số của kernel debug, không phải của máy thật.
+- `virtio` đo cả đường QEMU → WSL2 → Hyper-V → NTFS. Nó không phải số của một ổ đĩa, và dao động theo tải của Windows.
+- Chỉ đo storage engine (`loopdb-bench` trong tiến trình), không qua SQL và TCP như loopdb 11 §7.
 
 ## Câu hỏi tự kiểm tra
 
@@ -260,11 +328,12 @@ Kết quả cuối: **19/19**. Mutant "không xóa entry" chỉ bị bắt sau k
 3. `perf_event_open(..., pid = -1, cpu = 0, ...)`: vì sao chương trình vẫn chạy trên mọi CPU? Test nào chứng minh điều đó?
 4. Verifier biết `r0` sau `map_lookup_elem` có thể là NULL. Sau `if r0 == 0 goto out`, nó biết `r0` không NULL ở nhánh rơi xuống. Điều gì xảy ra với kiểu của một **bản sao** `r1 = r0` làm trước phép so sánh?
 5. Consumer của ring buffer dừng ở bản ghi `BUSY` đầu tiên, dù bản ghi sau đã được nộp. Vì sao không đọc tiếp bản ghi sau rồi quay lại?
+6. Ở §10.3, 8 thread cho 4 commit mỗi fsync. Nếu leader chờ 1 ms trước khi fsync (như `commit_delay` của PostgreSQL), hãy ước lượng commit/fsync, commit/s và p50 cho 1 thread và 8 thread trên đĩa virtio. Trên RAM disk thì sao?
 
 ## Bài tập
 
 1. **libbpf và CO-RE.** Viết lại chương trình bằng C (`SEC("tracepoint/syscalls/sys_enter_fsync")`), biên dịch bằng `clang -target bpf -g`, sinh skeleton bằng `bpftool gen skeleton`, nạp bằng libbpf. Kernel cần `CONFIG_DEBUG_INFO_BTF` (và `pahole` khi build). So số lệnh BPF của hai bản (`bpftool prog dump xlated`).
 2. **Tên file.** Thêm một kprobe (hay `fentry`, cần BTF) trên `vfs_fsync_range(struct file *file, ...)`, đọc `file->f_path.dentry->d_name.name` bằng `bpf_probe_read_kernel_str`, và đưa tên file vào sự kiện. Vì sao offset của các trường đó là vấn đề nếu không có CO-RE?
 3. **Chi phí.** Đo 100.000 lần `fdatasync` trên tmpfs (gần như không làm gì) có và không có fsynclat, với JIT và trình thông dịch. Chi phí mỗi lần gọi là bao nhiêu ns? So với `bpf_stats_enabled` (`run_time_ns` trong `bpftool prog show`).
-4. **Group commit của loopdb.** Chạy loopdb trong máy ảo với 1, 8, 64 client cùng commit, dùng `fsynclat -p` để có histogram độ trễ fsync và số fsync mỗi giây, và `task_io_stat` để có tổng. Nhiều client hơn thì mỗi fsync chậm hơn hay nhanh hơn, và vì sao? (loopdb 05.)
+4. **Group commit của loopdb.** (Đã làm: §10.) Tiếp theo: chạy qua `loopdb-server` và nhiều kết nối PostgreSQL thay vì `loopdb-bench` trong tiến trình. Phần SQL và TCP thêm bao nhiêu vào mỗi commit, và nó có làm nhóm to lên không?
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?

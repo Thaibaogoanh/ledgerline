@@ -26,7 +26,7 @@ fn main() {
     }
     std::fs::create_dir_all(&dir).unwrap();
 
-    println!("threads  commits/s   p50 ms   p99 ms");
+    println!("threads  commits/s   p50 ms   p99 ms  commits  commit fsyncs  commits/fsync");
     for threads in steps {
         let path = format!("{dir}/bench-{}-{threads}.db", std::process::id());
         let opts = Options {
@@ -69,11 +69,17 @@ fn main() {
         let elapsed = started.elapsed().as_secs_f64();
         lat.sort_by(f64::total_cmp);
         let p = |q: f64| lat[((lat.len() - 1) as f64 * q) as usize];
+        // The database's own count of WAL fsyncs for commits: fewer than
+        // commits when group commit shared them (docs/loopdb/11).
+        let st = db.stats();
         println!(
-            "{threads:7}  {:9.0}  {:7.2}  {:7.2}",
+            "{threads:7}  {:9.0}  {:7.2}  {:7.2}  {:7}  {:13}  {:13.2}",
             lat.len() as f64 / elapsed,
             p(0.5),
-            p(0.99)
+            p(0.99),
+            st.commits,
+            st.commit_fsyncs,
+            st.commits as f64 / st.commit_fsyncs.max(1) as f64
         );
         drop(db);
         let _ = std::fs::remove_file(&path);

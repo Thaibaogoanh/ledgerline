@@ -204,6 +204,46 @@ So A/B với `2fa0cb0` (bản trước đó), chạy trong cùng một phiên QE
 
 So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc trong slot cho +17–40%, còn kiểm theo dòng cho nhiều nhất 2,5–7%. Kiểm theo dòng vẫn là một bài tập (xem bài 2), và sẽ đáng khi bản chạy lại đắt, như giao dịch có nhiều câu lệnh hay một lần quét lớn.
 
+### 5.3. CRC bằng PCLMULQDQ: nhanh 20 lần, commit/s gần như không đổi
+
+Bài tập 5 ở cuối bài, đã làm. CPU x86-64 từ 2010 có lệnh `PCLMULQDQ`: nhân hai số 64 bit **không nhớ**, tức nhân hai đa thức trên GF(2). CRC chính là phần dư của thông điệp (xem như một đa thức) khi chia cho đa thức P. Vì vậy có thể "gấp" (fold) thông điệp:
+
+- Giữ 64 byte trong bốn thanh ghi 128 bit.
+- Đẩy một khối 128 bit tới trước 512 bit tương đương nhân nó với x^512 mod P. Tách khối làm hai nửa 64 bit, nhân mỗi nửa với một hằng số 33 bit đã tính sẵn (một lệnh `PCLMULQDQ`), rồi XOR cả hai tích vào khối nằm 64 byte sau.
+- Phép nhân thường chậm vì phải lan số nhớ. Trên GF(2) không có số nhớ, nên mỗi lần gấp 16 byte chỉ tốn hai phép nhân và hai XOR, với bốn chuỗi độc lập chạy song song.
+- Cuối cùng gấp bốn thanh ghi thành một, rồi xuống 64 bit, 32 bit, và dùng rút gọn Barrett để ra phần dư.
+
+Các hằng số lấy từ bài báo của Intel (Gopal và cộng sự, 2009), và là cùng các hằng số Linux dùng trong `crc32-pclmul_asm.S`. Chúng trông như bị đảo bit và dịch một bit, vì CRC của zlib đọc bit thấp trước ("reflected"). Code nằm ở [crc32.rs](../../loopdb/src/crc32.rs), module `clmul`. Có kiểm `is_x86_feature_detected!` lúc chạy. Đầu vào dưới 64 byte và phần lẻ dưới 16 byte vẫn đi qua bảng slicing-by-8, và CPU không có lệnh này cũng vậy.
+
+Đo trên máy dev, mỗi trang 8 KiB:
+
+| | từng byte | slicing-by-8 | **PCLMULQDQ** |
+|---|---|---|---|
+| µs / 8 KiB | 30–32 | 11,9 | **0,54–0,59** (khoảng 14 GB/s) |
+
+So A/B trong QEMU với `6f74415` (slicing-by-8), cùng cấu hình như §5.2. KVM với `-cpu host`, nên máy ảo có lệnh này:
+
+| FS | conn | kiểu | slicing-by-8 | **PCLMULQDQ** |
+|---|---|---|---|---|
+| RAM disk | 64 | `update-opt` | 3.593 (3.543–3.643) | 3.769 (3.555–3.983) |
+| RAM disk | 64 | `txn-opt` | 3.559 (3.387–3.731) | 3.630 (3.600–3.660) |
+| virtio | 64 | `update-opt` | 2.481 (2.205–2.757) | 2.290 (1.768–2.811) |
+| virtio | 64 | `txn-opt` | 2.654 | 2.755 |
+
+CRC nhanh 20 lần, nhưng throughput chỉ thay đổi trong mức nhiễu (+2–5% trên RAM disk, các khoảng min–max chồng nhau). Số đo virtio của lần này cao hơn §5.2 ở cả hai phiên bản, vì fsync của host lần này ~8–9 ms thay vì ~15 ms. Chỉ nên so sánh các số đo trong cùng một lần chạy.
+
+Lý do: sau §5.2, trên đường nhanh CRC của trang đã nằm **ngoài** slot. Gắn lại bộ đếm tạm (đã gỡ), 64 kết nối, 5 giây, đơn vị ms:
+
+| | giữ slot | ghi WAL | checkpoint trong slot | chạy lại | niêm trang trong slot | cập nhật index + cache |
+|---|---|---|---|---|---|---|
+| RAM disk, `update-opt` | 3.635 | 2.650 | 586 | 89 | **3** | 120 |
+| RAM disk, `txn-opt` | 3.692 | 2.854 | 271 | 306 | 20 | 110 |
+| virtio, `update-opt` | 2.113 | 1.051 | 896 | 9 | 2 | 40 |
+
+Phần "ghi WAL" vẫn lớn nhất, nhưng giờ nó chỉ còn là lệnh `pwrite`. fsync chạy trên file handle riêng (`wal_sync`) và không giữ mutex của WAL. Dù vậy, một `pwrite` 8–24 KiB tốn trung bình ~130 µs trên RAM disk và ~90 µs trên virtio. Việc chép dữ liệu thì chỉ cỡ vài µs. Giả thuyết, chưa kiểm chứng: RAM disk dùng ext2, và fsync của ext2 (`__generic_file_fsync`) giữ khóa inode, là khóa mà `write` cũng cần. ext4 thì phải mở một handle journal (jbd2) để cập nhật mtime, và có thể bị chặn khi journal đang commit. Cả hai là chuyện của kernel: đo độ trễ của `vfs_write` bằng eBPF như fsynclat ([kernel 03](../kernel/03-ebpf-fsync-latency.md), bài tập 7) sẽ cho câu trả lời.
+
+Bài học giống §5.2: **tăng tốc đúng phần đang chậm trước, rồi mới tối ưu tiếp.** Sau §5.2, CRC không còn là phần chậm. PCLMULQDQ vẫn được giữ lại: bản chạy lại (7% giao dịch `txn-opt` trên RAM disk có 20 ms niêm trang trong slot), checkpoint, và việc đọc trang từ đĩa (`Page::verify`) đều nhanh hơn, và CPU rảnh hơn cho các kết nối khác.
+
 ## 6. Kiểm chứng
 
 - 19 test trong [optimistic.rs](../../loopdb/tests/optimistic.rs). 6 test mới cho §2.2: lá khác nhau thì không chạy lại; trang đã đọc bị đổi thì đi chạy lại; write skew (hai bác sĩ trực) bị từ chối; cả hai cùng cấp phát trang; giữ kích thước database mới nhất; WAL reset kể từ snapshot. Ba test cuối kiểm checkpoint: giao dịch lạc quan đang mở không chặn reset WAL, nhưng đọc trên snapshot đã hết hạn thì nhận `40001`, và reader thường vẫn chặn reset như trước. Thêm `a_checkpoint_blocked_by_a_reader_is_not_retried_at_every_commit` trong [snapshots.rs](../../loopdb/tests/snapshots.rs).
@@ -211,6 +251,7 @@ So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc tr
 - 1 test giao thức ([pgwire.rs](../../loopdb/tests/pgwire.rs)): hai kết nối cùng ghi trong giao dịch mở mà không chờ nhau, và `40001` cho khóa trùng.
 - Mutation cho §2.2: 6/6 sau khi thêm test. Lần đầu 3/6: hai điều kiện "cùng cấp phát" và "trang đã ghi có frame mới" che cho nhau (bỏ cả hai thì bị giết), còn "WAL reset" cần một test mới, trong đó lần reset xảy ra **sau** commit cuối cùng đụng tới trang.
 - Cho §5.2: test [crc32.rs](../../loopdb/src/crc32.rs) so slicing-by-8 với định nghĩa từng byte (mọi độ dài 0–63, 255, 1000, 4096, 8191–8193, ba vị trí bắt đầu khác nhau), và so `Combiner` với CRC của chuỗi ghép. Test `seal_with_crc` trong page.rs. `frames_checksummed_outside_the_slot_are_recovered`: ba commit theo ba đường (không đổi, kiểm trang, chạy lại), chép file database và WAL khi database còn mở (như sau một lần crash), rồi mở bản chép và kiểm dữ liệu. Mutation: sai độ dài khi nối (3 test chết), `seal_with_crc` trả CRC chưa nối (3), đổi một bảng slicing (9). Mutant "bỏ `sealed` khỏi tập đã ghi" sống sót vì được điều kiện khác che, xem §5.2.
+- Cho §5.3: `clmul_matches_the_definition` so PCLMULQDQ với định nghĩa, với mọi độ dài 64–399 (vòng 64 byte, đuôi 16 byte, phần lẻ cho bảng), 1000, 4096, 8192, 8208 và 65543, ba vị trí bắt đầu, và một trạng thái khác trạng thái đầu. Test slicing-by-8 giờ gọi thẳng `update_portable`, vì `hash` đi qua PCLMULQDQ với đầu vào dài. Mutation 7/7: đổi một bit của từng hằng số K1, K4, K5, mu, sai `imm` ở bước gấp 128 → 64 bit, bỏ đuôi 16 byte, bỏ qua trạng thái đầu vào.
 - Mutation 12/12 cho phần còn lại. Chín mutant về giao dịch lạc quan (chi tiết bên dưới), và ba về checkpoint: không bao giờ làm hết hạn, không kiểm epoch, và đếm giao dịch lạc quan như reader thường. Mutant "không bao giờ làm hết hạn" đáng chú ý: WAL **vẫn reset**, vì checkpoint đã bỏ qua `spec_readers`. Reset đó không an toàn, và chỉ test đọc trên snapshot hết hạn bắt được, vì lần đọc đó trả về dòng từ file chính đã mới hơn. Chín mutant về giao dịch lạc quan:
   - không so digest;
   - luôn hay không bao giờ nhận trang riêng;
@@ -233,6 +274,7 @@ So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc tr
 
 7. Checksum frame WAL là `crc(header ‖ trang)`. Vì sao tính được `crc(trang)` trước khi lấy slot, còn `crc(header)` thì phải đợi tới lúc có slot? Nếu checksum frame được nối chuỗi (mỗi frame băm cả checksum của frame trước, như WAL của SQLite), thì còn tách được không?
 8. Ở §5.2, vì sao `update-opt` được +40% còn `txn-opt` chỉ +17%, cùng trên RAM disk?
+9. PCLMULQDQ làm CRC nhanh 20 lần (§5.3), nhưng commit/s không đổi. Bảng nào ở §5.2 đã cho đủ thông tin để đoán trước điều đó? Nếu đo lại bảng đó trước khi viết code, bạn có làm §5.3 không, và vì sao vẫn có thể đáng làm?
 
 ## Bài tập
 
@@ -240,4 +282,4 @@ So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc tr
 2. **Nhận trang riêng cả khi có người commit trước.** (Đã làm: §2.2 và §5.1.) Tiếp theo: kiểm theo **dòng** thay vì theo trang. (Đo ở §5.2: hiện chỉ lấy lại được tối đa 2,5–7% thời gian slot.) Ghi lại khóa đã đọc, đã ghi, và các khoảng đã quét (để bắt dòng ma), rồi so với các khóa mà các commit sau snapshot đã đổi. Cần giữ gì cho mỗi commit, và giữ bao lâu?
 3. **`now()`**: thêm hàm thời gian. Nó nên lấy giá trị lúc BEGIN, lúc câu lệnh chạy, hay lúc COMMIT, để chạy lại cho cùng kết quả?
 4. **Thử lại ở server.** Với giao dịch gửi trọn trong một message (`batch`), server có thể tự chạy lại khi gặp `40001`, vì client chưa thấy gì. Với `txn` thì không. Vì sao?
-5. **CRC bằng PCLMULQDQ.** Viết CRC32 bằng "folding" với lệnh nhân không nhớ (`std::arch::x86_64::_mm_clmulepi64_si128`, có kiểm `is_x86_feature_detected!`), như zlib-ng hay Linux `crc32-pclmul`. Nó thường nhanh hơn slicing-by-8 vài lần. Đo lại §5.2: thời gian slot còn lại nằm ở đâu?
+5. **CRC bằng PCLMULQDQ.** Viết CRC32 bằng "folding" với lệnh nhân không nhớ (`std::arch::x86_64::_mm_clmulepi64_si128`, có kiểm `is_x86_feature_detected!`), như zlib-ng hay Linux `crc32-pclmul`. Nó thường nhanh hơn slicing-by-8 vài lần. Đo lại §5.2: thời gian slot còn lại nằm ở đâu? (Đã làm: §5.3. Nhanh 20 lần, commit/s gần như không đổi, vì phần còn lại là `pwrite`. Tiếp theo: tìm xem vì sao một `pwrite` 8 KiB tốn ~100 µs khi fsync đang chạy.)

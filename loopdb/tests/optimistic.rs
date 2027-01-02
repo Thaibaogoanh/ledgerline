@@ -566,3 +566,38 @@ fn a_wal_reset_since_the_snapshot_sends_the_transaction_to_the_replay() {
     assert_eq!(stats(&db).2, 1);
     assert_eq!(int(&mut w, "SELECT count(*) FROM other"), 2);
 }
+
+/// The pages of a kept transaction are sealed and their frame checksums
+/// begun before the writer slot is taken (`seal_pages`); a crash right
+/// after COMMIT must find every frame whole. The files are copied while the
+/// database is open, as a crash would leave them: nothing checkpointed.
+#[test]
+fn frames_checksummed_outside_the_slot_are_recovered() {
+    let dir = TempDir::new("opt-recover");
+    let db = open(&dir);
+    big_table(&db, "big", 2000);
+    let (mut a, mut b, mut c) = (session(&db, true), session(&db, true), session(&db, true));
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE big SET v = v + 1 WHERE id = 5");
+    ok(&mut b, "BEGIN");
+    ok(&mut b, "UPDATE big SET v = v + 2 WHERE id = 1905");
+    ok(&mut c, "BEGIN");
+    ok(&mut c, "UPDATE big SET v = v + 3 WHERE id = 5");
+    ok(&mut a, "COMMIT"); // unchanged: its own pages
+    ok(&mut b, "COMMIT"); // validated: its own pages
+    ok(&mut c, "COMMIT"); // replayed: sealed in the slot
+    assert_eq!(stats(&db), (1, 1, 1, 0));
+
+    let copy = TempDir::new("opt-recover-copy");
+    let (src, dst) = (dir.path().join("o.db"), copy.path().join("o.db"));
+    std::fs::copy(&src, &dst).unwrap();
+    std::fs::copy(loopdb::wal_path_for(&src), loopdb::wal_path_for(&dst)).unwrap();
+    drop((a, b, c));
+    let db2 = open(&copy);
+    let mut s = session(&db2, false);
+    assert_eq!(int(&mut s, "SELECT v FROM big WHERE id = 5"), 4);
+    assert_eq!(int(&mut s, "SELECT v FROM big WHERE id = 1905"), 2);
+    assert_eq!(int(&mut s, "SELECT sum(v) FROM big"), 6);
+    assert_eq!(int(&mut s, "SELECT count(*) FROM big"), 2000);
+    drop(db);
+}

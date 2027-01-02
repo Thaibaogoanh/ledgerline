@@ -71,6 +71,18 @@ impl Page {
         self.buf[0..4].copy_from_slice(&c.to_le_bytes());
     }
 
+    /// `seal`, and return the CRC32 of the whole sealed page (what a WAL
+    /// frame checksum needs), from the one pass over `buf[4..]`: the CRC of
+    /// the 4 checksum bytes is joined to it with `crc32::Combiner`.
+    pub fn seal_with_crc(&mut self) -> u32 {
+        static TAIL: std::sync::OnceLock<crate::crc32::Combiner> = std::sync::OnceLock::new();
+        let tail = crate::crc32::hash(&self.buf[4..]);
+        self.buf[0..4].copy_from_slice(&tail.to_le_bytes());
+        let head = crate::crc32::hash(&self.buf[0..4]);
+        TAIL.get_or_init(|| crate::crc32::Combiner::new(PAGE_SIZE as u64 - 4))
+            .combine(head, tail)
+    }
+
     /// Check the checksum of a page just read from disk.
     pub fn verify(&self, id: PageId) -> Result<()> {
         let stored = self.u32_at(0);
@@ -111,6 +123,18 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seal_with_crc_gives_the_crc_of_the_sealed_page() {
+        let mut p = Page::new();
+        p.set_page_type(PAGE_TYPE_LEAF);
+        for (i, b) in p.as_bytes_mut().iter_mut().enumerate().skip(4) {
+            *b = (i * 31 % 251) as u8;
+        }
+        let crc = p.seal_with_crc();
+        assert!(p.verify(7).is_ok());
+        assert_eq!(crc, crate::crc32::hash(p.as_bytes()));
+    }
 
     #[test]
     fn seal_then_verify_and_detect_bit_flip() {

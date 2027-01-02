@@ -167,12 +167,50 @@ So sánh A/B trên cùng tải. `update-optr` là server `--optimistic-txn --opt
 - **Nhưng throughput chỉ tăng thêm 4–11%.** Chạy lại một `UPDATE` một dòng vốn đã rẻ, nên bớt nó không thay đổi mấy. Cái đắt là giữ slot qua mạng, và chế độ lạc quan đã bỏ được cái đó ở cả hai phiên bản. Kiểm theo trang sẽ đáng hơn với giao dịch dài (nhiều câu lệnh, hay một quét lớn), vì lúc đó chạy lại giữ slot lâu.
 - **0 xung đột thật.** Số dư thay đổi, nhưng mỗi giao dịch chỉ cho client thấy `UPDATE 1`, nên chạy lại luôn ra cùng kết quả. 3–7 lần `40001` mỗi cấu hình đến từ snapshot hết hạn (40–57 lần hết hạn), không phải từ xung đột.
 
+### 5.2. Kiểm theo dòng có đáng không: đo thời gian trong slot trước
+
+Bước tiếp theo tự nhiên là kiểm theo **dòng**: hai giao dịch sửa hai dòng khác nhau trên cùng một lá sẽ không phải chạy lại. Nhưng trước khi làm, cần đo xem chạy lại chiếm bao nhiêu thời gian giữ slot. Cách đo: tạm gắn bộ đếm thời gian vào `commit_optimistic` (đã gỡ ra sau khi đo), 64 kết nối, 5 giây, đơn vị ms:
+
+| | giữ slot | ghi WAL | checkpoint trong slot | chạy lại |
+|---|---|---|---|---|
+| RAM disk, `update-opt` | 3.917 | 2.679 (68%) | 514 | 102 (2,6%) |
+| virtio, `update-opt` | 2.841 | 1.512 (53%) | 636 + 229 chờ fsync | 15 (0,5%) |
+| RAM disk, `txn-opt` | 4.134 | 3.284 (79%) | 158 | 290 (7%) |
+
+Vậy kiểm theo dòng chỉ có thể lấy lại tối đa 2,5–7% thời gian slot, tức chính phần chạy lại. Phần lớn nằm ở `append_txn`, và trong đó không phải `pwrite` mà là **checksum**. Mỗi trang 8 KiB được băm CRC32 hai lần, cả hai theo từng byte: một lần để niêm trang (`Page::seal`, băm `buf[4..]`), một lần cho checksum frame WAL (header 16 byte, rồi cả trang).
+
+Có hai thay đổi, và định dạng trên đĩa giữ nguyên:
+
+1. **CRC32 nhanh hơn: slicing-by-8** ([crc32.rs](../../loopdb/src/crc32.rs)). Bảng `TABLES[k][i]` là CRC của byte `i` theo sau bởi `k` byte 0. Mỗi 8 byte được xử lý bằng 8 lần tra bảng độc lập rồi XOR lại, thay vì 8 lần tra nối tiếp nhau (lần sau chờ kết quả lần trước). Đây là thuật toán của Intel, cũng có trong zlib và Linux. Đo trên máy dev: 32 µs → 11,4 µs mỗi trang 8 KiB. Lệnh `crc32` của SSE4.2 không dùng được, vì nó tính CRC32C (đa thức Castagnoli), khác với CRC32 của zlib mà file đang dùng.
+2. **Băm trước khi lấy slot.** Checksum frame không nối chuỗi: nó chỉ phụ thuộc header của frame đó (page id, dấu commit, salt) và trang. Vì vậy có thể tách làm đôi: `crc(header ‖ trang) = combine(crc(header), crc(trang))`. `combine` là phép biến đổi tuyến tính trên GF(2): đẩy 8 KiB byte 0 qua thanh ghi CRC tương đương nhân với một ma trận 32×32 bit. Ma trận đó tính một lần bằng bình phương liên tiếp (như `crc32_combine` của zlib), rồi mỗi lần nối tốn nhiều nhất 32 phép XOR, đo được 84 ns. `commit_optimistic` giờ niêm trang và băm trang **trước** `begin_write` (`seal_pages`, `Page::seal_with_crc`, dùng cùng một lượt băm cho cả hai checksum). Trong slot chỉ còn băm 16 byte header và nối. Nếu giao dịch phải chạy lại thì phần băm trước bị bỏ, và bản chạy lại tự băm trong slot như trước.
+
+Có một lỗi suýt lọt ở đây. `unchanged_since_snapshot` kiểm các trang đã ghi qua khóa của `dirty`. Sau khi `seal_pages` dời trang sang `sealed`, `dirty` rỗng, và phép kiểm đó âm thầm thành "không ghi trang nào". Bản sửa là kiểm cả `dirty` lẫn `sealed`. Mutant bỏ phần `sealed` không bị test nào giết, vì trang đã ghi luôn nằm trong tập đã đọc (muốn sửa một dòng phải đọc lá của nó), còn trang cấp phát mới thì điều kiện "cùng cấp phát" đã bắt. Bỏ cả hai điều kiện thì có test chết, giống §2.2.
+
+So A/B với `2fa0cb0` (bản trước đó), chạy trong cùng một phiên QEMU, 2 lượt × 5 giây, hai bản chạy nối tiếp (không xen kẽ):
+
+| FS | conn | kiểu | trước | **sau** | |
+|---|---|---|---|---|---|
+| RAM disk | 64 | `update-opt` | 2.569 (2.535–2.603) | **3.600** (3.419–3.782) | +40% |
+| RAM disk | 64 | `txn-opt` | 2.929 (2.873–2.985) | **3.431** (2.952–3.910) | +17% |
+| RAM disk | 8 | `update-opt` | 3.011 | 3.318 | +10% |
+| virtio | 64 | `update-opt` | 1.565 (1.006–2.124) | **1.923** (1.477–2.369) | +23% |
+| virtio | 64 | `txn-opt` | 1.423 | 1.497 | +5% |
+| virtio / RAM | 64 | `txn` (một writer) | 1.176 / 1.748 | 1.398 / 1.530 | nhiễu |
+
+- **Rõ nhất ở RAM disk với 64 kết nối**, khi fsync gần như miễn phí và slot là nút cổ chai duy nhất. Ở đó hai khoảng min–max của `update-opt` không chồng nhau. p50 giảm từ 19,1 xuống 14,6 ms, p99 từ 121 xuống 80 ms.
+- **`txn-opt` được ít hơn** vì 93% giao dịch của nó chạy lại, và bản chạy lại vẫn băm trong slot (chỉ được phần CRC nhanh hơn).
+- **Trên virtio** fsync (~15 ms) vẫn là phần lớn thời gian commit, và khoảng dao động lớn: +23% là có thật, nhưng chỉ nên tin khoảng ±15%.
+- **Một writer (`txn`) không đổi**, vì thời gian giữ slot của nó là một vòng mạng (BEGIN … COMMIT), không phải checksum.
+
+So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc trong slot cho +17–40%, còn kiểm theo dòng cho nhiều nhất 2,5–7%. Kiểm theo dòng vẫn là một bài tập (xem bài 2), và sẽ đáng khi bản chạy lại đắt, như giao dịch có nhiều câu lệnh hay một lần quét lớn.
+
 ## 6. Kiểm chứng
 
 - 19 test trong [optimistic.rs](../../loopdb/tests/optimistic.rs). 6 test mới cho §2.2: lá khác nhau thì không chạy lại; trang đã đọc bị đổi thì đi chạy lại; write skew (hai bác sĩ trực) bị từ chối; cả hai cùng cấp phát trang; giữ kích thước database mới nhất; WAL reset kể từ snapshot. Ba test cuối kiểm checkpoint: giao dịch lạc quan đang mở không chặn reset WAL, nhưng đọc trên snapshot đã hết hạn thì nhận `40001`, và reader thường vẫn chặn reset như trước. Thêm `a_checkpoint_blocked_by_a_reader_is_not_retried_at_every_commit` trong [snapshots.rs](../../loopdb/tests/snapshots.rs).
 - Mười test đầu: hai session trong một thread cho từng kiểu xen kẽ chính xác. Test cuối cho 8 thread cùng đọc-sửa-ghi một số dư, mỗi lần `SELECT` rồi `UPDATE` với giá trị do client tính, thử lại khi gặp `40001`. Số dư cuối phải đúng 100 + 8 × 25, tức không mất lần cộng nào. Số `40001` phải bằng `optimistic_conflicts`.
 - 1 test giao thức ([pgwire.rs](../../loopdb/tests/pgwire.rs)): hai kết nối cùng ghi trong giao dịch mở mà không chờ nhau, và `40001` cho khóa trùng.
 - Mutation cho §2.2: 6/6 sau khi thêm test. Lần đầu 3/6: hai điều kiện "cùng cấp phát" và "trang đã ghi có frame mới" che cho nhau (bỏ cả hai thì bị giết), còn "WAL reset" cần một test mới, trong đó lần reset xảy ra **sau** commit cuối cùng đụng tới trang.
+- Cho §5.2: test [crc32.rs](../../loopdb/src/crc32.rs) so slicing-by-8 với định nghĩa từng byte (mọi độ dài 0–63, 255, 1000, 4096, 8191–8193, ba vị trí bắt đầu khác nhau), và so `Combiner` với CRC của chuỗi ghép. Test `seal_with_crc` trong page.rs. `frames_checksummed_outside_the_slot_are_recovered`: ba commit theo ba đường (không đổi, kiểm trang, chạy lại), chép file database và WAL khi database còn mở (như sau một lần crash), rồi mở bản chép và kiểm dữ liệu. Mutation: sai độ dài khi nối (3 test chết), `seal_with_crc` trả CRC chưa nối (3), đổi một bảng slicing (9). Mutant "bỏ `sealed` khỏi tập đã ghi" sống sót vì được điều kiện khác che, xem §5.2.
 - Mutation 12/12 cho phần còn lại. Chín mutant về giao dịch lạc quan (chi tiết bên dưới), và ba về checkpoint: không bao giờ làm hết hạn, không kiểm epoch, và đếm giao dịch lạc quan như reader thường. Mutant "không bao giờ làm hết hạn" đáng chú ý: WAL **vẫn reset**, vì checkpoint đã bỏ qua `spec_readers`. Reset đó không an toàn, và chỉ test đọc trên snapshot hết hạn bắt được, vì lần đọc đó trả về dòng từ file chính đã mới hơn. Chín mutant về giao dịch lạc quan:
   - không so digest;
   - luôn hay không bao giờ nhận trang riêng;
@@ -193,9 +231,13 @@ So sánh A/B trên cùng tải. `update-optr` là server `--optimistic-txn --opt
 5. Vì sao bản chạy lại bị từ chối vẫn phải chờ fsync (`rollback`) trước khi trả `40001`?
 6. Một `SELECT ... LIMIT 1` không `ORDER BY` trong giao dịch lạc quan có thể gây `40001` dù không ai đổi dữ liệu nó đọc. Khi nào? Có sửa được mà vẫn an toàn không?
 
+7. Checksum frame WAL là `crc(header ‖ trang)`. Vì sao tính được `crc(trang)` trước khi lấy slot, còn `crc(header)` thì phải đợi tới lúc có slot? Nếu checksum frame được nối chuỗi (mỗi frame băm cả checksum của frame trước, như WAL của SQLite), thì còn tách được không?
+8. Ở §5.2, vì sao `update-opt` được +40% còn `txn-opt` chỉ +17%, cùng trên RAM disk?
+
 ## Bài tập
 
 1. **Giữ dòng thay vì digest** khi kết quả nhỏ, và chỉ băm khi lớn. Đo bộ nhớ và CPU so với băm luôn.
-2. **Nhận trang riêng cả khi có người commit trước.** (Đã làm: §2.2 và §5.1.) Tiếp theo: kiểm theo **dòng** thay vì theo trang. Ghi lại khóa đã đọc, đã ghi, và các khoảng đã quét (để bắt dòng ma), rồi so với các khóa mà các commit sau snapshot đã đổi. Cần giữ gì cho mỗi commit, và giữ bao lâu?
+2. **Nhận trang riêng cả khi có người commit trước.** (Đã làm: §2.2 và §5.1.) Tiếp theo: kiểm theo **dòng** thay vì theo trang. (Đo ở §5.2: hiện chỉ lấy lại được tối đa 2,5–7% thời gian slot.) Ghi lại khóa đã đọc, đã ghi, và các khoảng đã quét (để bắt dòng ma), rồi so với các khóa mà các commit sau snapshot đã đổi. Cần giữ gì cho mỗi commit, và giữ bao lâu?
 3. **`now()`**: thêm hàm thời gian. Nó nên lấy giá trị lúc BEGIN, lúc câu lệnh chạy, hay lúc COMMIT, để chạy lại cho cùng kết quả?
 4. **Thử lại ở server.** Với giao dịch gửi trọn trong một message (`batch`), server có thể tự chạy lại khi gặp `40001`, vì client chưa thấy gì. Với `txn` thì không. Vì sao?
+5. **CRC bằng PCLMULQDQ.** Viết CRC32 bằng "folding" với lệnh nhân không nhớ (`std::arch::x86_64::_mm_clmulepi64_si128`, có kiểm `is_x86_feature_detected!`), như zlib-ng hay Linux `crc32-pclmul`. Nó thường nhanh hơn slicing-by-8 vài lần. Đo lại §5.2: thời gian slot còn lại nằm ở đâu?

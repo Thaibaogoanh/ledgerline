@@ -388,6 +388,7 @@ impl Database {
             slot: true,
             epoch: None,
             read: None,
+            sealed: None,
         })
     }
 
@@ -417,6 +418,7 @@ impl Database {
             slot: false,
             epoch: Some(epoch),
             read: Some(RefCell::new(HashSet::new())),
+            sealed: None,
         })
     }
 
@@ -789,6 +791,10 @@ pub struct WriteTxn {
     /// Speculative: every page read from the snapshot (the pages it wrote
     /// are the keys of `dirty`), for `unchanged_since_snapshot`.
     read: Option<RefCell<HashSet<PageId>>>,
+    /// The dirty pages, sorted, sealed, each with the CRC32 of its bytes,
+    /// when `commit_optimistic` prepared them before taking the slot
+    /// (`dirty` is then empty). `commit` otherwise does it itself.
+    sealed: Option<Vec<(PageId, Page, u32)>>,
 }
 
 impl WriteTxn {
@@ -809,7 +815,7 @@ impl WriteTxn {
         // Even a transaction that changed nothing may have read frames of a
         // predecessor that are not durable yet; it must not outrun them.
         let mut target = self.snap.mx;
-        let wrote = !self.dirty.is_empty();
+        let wrote = !self.dirty.is_empty() || self.sealed.is_some();
         if wrote && !self.slot {
             return Err(Error::sql(
                 "XX000",
@@ -823,12 +829,12 @@ impl WriteTxn {
             if inner.broken.load(Ordering::SeqCst) {
                 return Err(Error::Broken);
             }
-            let mut pages: Vec<(PageId, Page)> = self.dirty.drain().collect();
-            pages.sort_unstable_by_key(|(id, _)| *id);
-            for (_, p) in pages.iter_mut() {
-                p.seal();
-            }
-            let refs: Vec<(PageId, &Page)> = pages.iter().map(|(id, p)| (*id, p)).collect();
+            let pages = match self.sealed.take() {
+                Some(pages) => pages,
+                None => seal_pages(&mut self.dirty),
+            };
+            let refs: Vec<(PageId, &Page, u32)> =
+                pages.iter().map(|(id, p, crc)| (*id, p, *crc)).collect();
 
             let first = {
                 let mut wal = lock(&inner.wal);
@@ -846,7 +852,7 @@ impl WriteTxn {
             let mut frames = Vec::with_capacity(pages.len());
             {
                 let mut st = lock(&inner.state);
-                for (i, (pid, _)) in pages.iter().enumerate() {
+                for (i, (pid, _, _)) in pages.iter().enumerate() {
                     let g = st.frame_base + first + i as u64 + 1;
                     st.index.entry(*pid).or_default().push(g);
                     frames.push(g);
@@ -856,7 +862,7 @@ impl WriteTxn {
                 st.db_size = self.db_size;
                 target = st.mx;
             }
-            for ((pid, page), g) in pages.into_iter().zip(frames) {
+            for ((pid, page, _), g) in pages.into_iter().zip(frames) {
                 inner.cache.insert((pid, g), Arc::new(page));
             }
         }
@@ -946,7 +952,11 @@ impl WriteTxn {
                 .is_some_and(|&g| g > self.snap.mx)
         };
         let read = read.borrow();
-        !read.iter().any(newer) && !self.dirty.keys().any(newer)
+        let written = self
+            .dirty
+            .keys()
+            .chain(self.sealed.iter().flatten().map(|(id, _, _)| id));
+        !read.iter().any(newer) && !written.into_iter().any(newer)
     }
 
     /// Commit a speculative transaction (`begin_speculative`). Takes the
@@ -966,7 +976,7 @@ impl WriteTxn {
     /// A transaction that wrote nothing needs no slot: it is a read at its
     /// snapshot.
     pub fn commit_optimistic(
-        self,
+        mut self,
         replay: impl FnOnce(&mut WriteTxn) -> Result<bool>,
     ) -> Result<()> {
         assert!(
@@ -976,6 +986,12 @@ impl WriteTxn {
         if self.dirty.is_empty() {
             return self.commit();
         }
+        // Checksums take most of a commit's time in the slot (two CRC32
+        // passes over every 8 KiB page). If the pages are kept they are
+        // these bytes exactly, so do it now, while other writers run; only
+        // the frame headers (salt, commit marker) are hashed in the slot.
+        // A replay throws this away and seals its own pages.
+        self.sealed = Some(seal_pages(&mut self.dirty));
         let db = Database {
             inner: self.inner.clone(),
         };
@@ -990,7 +1006,7 @@ impl WriteTxn {
         };
         if let Some(path) = path {
             let mut spec = self;
-            w.dirty = std::mem::take(&mut spec.dirty);
+            w.sealed = spec.sealed.take();
             // Pages it allocated imply the size did not move (checked);
             // otherwise keep the latest size, which others may have grown.
             w.db_size = w.db_size.max(spec.db_size);
@@ -1038,6 +1054,20 @@ impl WriteTxn {
             _ => Ok(()),
         }
     }
+}
+
+/// Drain `dirty` into commit order (by page id), each page sealed and with
+/// the CRC32 of its bytes for the WAL frame.
+fn seal_pages(dirty: &mut HashMap<PageId, Page>) -> Vec<(PageId, Page, u32)> {
+    let mut pages: Vec<(PageId, Page, u32)> = dirty
+        .drain()
+        .map(|(id, mut p)| {
+            let crc = p.seal_with_crc();
+            (id, p, crc)
+        })
+        .collect();
+    pages.sort_unstable_by_key(|(id, _, _)| *id);
+    pages
 }
 
 /// A write transaction counted in `writers_active` until dropped.

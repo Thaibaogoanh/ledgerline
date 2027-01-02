@@ -524,6 +524,8 @@ Lần đo đầu cho kết quả ngược lại: 237 commit/s, và p99 3,4 giây
 
 Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TPC-B của pgbench), 64 kết nối: 803 → 1.763 commit/s trên virtio. 93% commit được nhận nhờ kiểm theo trang, không cần chạy lại ([loopdb 26 §5.1](../loopdb/26-optimistic-transactions.md)). Riêng phần kiểm theo trang chỉ thêm 4–11%, vì chạy lại một câu lệnh đã rẻ.
 
+Đo thời gian giữ slot cho thấy chạy lại chỉ chiếm 2,5–7%, còn ghi WAL chiếm 53–79%, chủ yếu là CRC32 trên trang 8 KiB. Vì vậy bước tiếp theo không phải kiểm theo dòng. Thay vào đó, CRC32 đổi sang slicing-by-8, và trang được băm trước khi lấy slot ([loopdb 26 §5.2](../loopdb/26-optimistic-transactions.md)). Kết quả: `update-opt` với 64 kết nối tăng từ 2.569 lên 3.600 commit/s trên RAM disk, và từ 1.565 lên 1.923 trên virtio.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.

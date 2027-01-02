@@ -187,17 +187,22 @@ impl Wal {
     /// Append one transaction (its dirty pages, in order) WITHOUT fsync: it is
     /// not durable until a later fsync of this file succeeds.
     /// Returns the file index of the first frame written.
-    pub fn append_txn(&mut self, pages: &[(PageId, &Page)], db_size: u32) -> Result<u64> {
+    ///
+    /// Each page comes with `crc32::hash` of its bytes (`Page::seal_with_crc`),
+    /// which the caller may compute before it takes the WAL: here only the
+    /// 16 header bytes are hashed, and joined to it (`frame_crc_from`).
+    pub fn append_txn(&mut self, pages: &[(PageId, &Page, u32)], db_size: u32) -> Result<u64> {
         assert!(!pages.is_empty(), "empty commit");
         let mut buf = Vec::with_capacity(pages.len() * FRAME_SIZE as usize);
-        for (i, (page_id, page)) in pages.iter().enumerate() {
+        for (i, (page_id, page, page_crc)) in pages.iter().enumerate() {
+            debug_assert_eq!(*page_crc, crate::crc32::hash(page.as_bytes()));
             let commit = if i + 1 == pages.len() { db_size } else { 0 };
             let mut h = [0u8; FRAME_HEADER_SIZE];
             h[0..4].copy_from_slice(&page_id.to_le_bytes());
             h[4..8].copy_from_slice(&commit.to_le_bytes());
             h[8..12].copy_from_slice(&self.salt.0.to_le_bytes());
             h[12..16].copy_from_slice(&self.salt.1.to_le_bytes());
-            let crc = frame_crc(&h[0..16], page.as_bytes());
+            let crc = frame_crc_from(&h[0..16], *page_crc);
             h[16..20].copy_from_slice(&crc.to_le_bytes());
             buf.extend_from_slice(&h);
             buf.extend_from_slice(page.as_bytes());
@@ -246,6 +251,13 @@ fn frame_crc(header16: &[u8], page: &[u8]) -> u32 {
     h.update(header16);
     h.update(page);
     h.finalize()
+}
+
+/// `frame_crc` when the page's own CRC is already known.
+fn frame_crc_from(header16: &[u8], page_crc: u32) -> u32 {
+    static PAGE: std::sync::OnceLock<crate::crc32::Combiner> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| crate::crc32::Combiner::new(PAGE_SIZE as u64))
+        .combine(crate::crc32::hash(header16), page_crc)
 }
 
 fn check_frame(frame: &[u8], salt: (u32, u32)) -> Option<(PageId, u32)> {

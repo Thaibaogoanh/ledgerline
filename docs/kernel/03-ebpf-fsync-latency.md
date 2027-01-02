@@ -389,6 +389,79 @@ Một lần đo trước đó trên RAM disk (không xen kẽ, 3 lượt), với
 
 Vậy `commit_delay` chỉ có lợi trong một khoảng hẹp: nhiều writer đồng thời, fsync đắt, và độ trễ nhỏ so với fsync. Tài liệu PostgreSQL (phần cấu hình WAL) khuyên bắt đầu thử từ khoảng một nửa thời gian flush trung bình mà `pg_test_fsync` báo. Ở đây một nửa (~4 ms) đã là quá nhiều. Đó là vì tải ở đây là vòng kín: thread được ACK sẽ commit lại ngay, nên không cần chờ lâu. Tải vòng mở (client đến ngẫu nhiên) có thể khác. Vì vậy loopdb giữ mặc định là 0.
 
+## 12. Đo qua `loopdb-server` với nhiều kết nối
+
+§10 và §11 đo engine ngay trong một tiến trình (`loopdb-bench` gọi `begin_write`/`commit` trực tiếp). Client thật thì đi qua giao thức PostgreSQL, TCP, parser và planner. Câu hỏi của bài tập 4: phần đó thêm bao nhiêu vào mỗi commit, và nó làm nhóm to lên hay nhỏ đi?
+
+### 12.1. Cách đo
+
+[loopdb-pgbench](../../loopdb/src/bin/loopdb-pgbench.rs) là một client giao thức PostgreSQL tự viết, không phụ thuộc thư viện nào. Mỗi kết nối chèn một dòng mỗi vòng lặp, theo một trong ba kiểu:
+
+| kiểu | gửi gì | số round trip |
+|---|---|---|
+| `autocommit` | `INSERT ...` (giao dịch ngầm của server) | 1 |
+| `batch` | `BEGIN; INSERT ...; COMMIT` trong một message | 1 |
+| `txn` | `BEGIN`, `INSERT ...`, `COMMIT`: ba message riêng | 3 |
+
+id lấy từ một bộ đếm toàn cục, bắt đầu từ `giây unix << 24`, nên các lượt không đụng khóa chính của nhau. Lỗi (ví dụ `Busy` khi chờ slot ghi quá 5 giây) được đếm chứ không thử lại. Độ trễ tính từ lúc gửi message đầu đến `ReadyForQuery` của COMMIT.
+
+`BENCH=server` trong [groupcommit.sh](../../kernel/ebpf/test/groupcommit.sh) làm như sau:
+- build thêm `loopdb-server` và `loopdb-pgbench` (static);
+- bật loopback (`ifconfig lo 127.0.0.1 up`; busybox có applet này);
+- mỗi lượt đo dựng một server mới trên thư mục trống, chạy `--setup` (tạo bảng, ngoài vùng fsynclat đo), rồi fsynclat bọc quanh `loopdb-pgbench`, xong thì tắt server.
+
+Kiểu `engine` chạy `loopdb-bench` **trong cùng vòng lặp**. Vì vậy mốc so sánh chịu cùng độ trôi của đĩa host (bài học ở §11.2). Thứ tự vòng lặp: lượt → FS → kiểu → kết nối → `commit_delay`. 4 lượt × 5 giây, `commit_siblings = 5`, đo ngày 2027-01-02. fsync của host lần này khoảng 10–11 ms. Số là trung vị, trong ngoặc là thấp nhất đến cao nhất. Cả 192 lượt không có lỗi nào. Ở 48 lượt `engine`, số `fdatasync` vẫn khớp `commit_fsyncs`.
+
+### 12.2. Kết quả: đĩa virtio (fsync ~10,5 ms)
+
+| conn | kiểu | commit/s | p50 | p99 | commit/fsync | commit/s với `commit_delay` 1 ms |
+|---|---|---|---|---|---|---|
+| 1 | engine | 90 (54–98) | 10,5 ms | 17,9 ms | 1,00 | 86 |
+| 1 | autocommit | 73 (48–135) | 11,8 ms | 24,1 ms | 1,00 | 86 |
+| 1 | batch | 86 (79–144) | 11,1 ms | 16,8 ms | 1,00 | 87 |
+| 1 | txn | 84 (77–128) | 11,4 ms | 18,0 ms | 1,00 | 79 |
+| 8 | engine | 336 (208–389) | 22,8 ms | 38,7 ms | 3,99 | **385** (5,45/fsync) |
+| 8 | autocommit | 346 (192–573) | 22,3 ms | 37,5 ms | 4,00 | **390** (4,76/fsync) |
+| 8 | batch | 371 (349–559) | 20,6 ms | 34,0 ms | 3,99 | 394 (4,78/fsync) |
+| 8 | txn | 370 (319–554) | 20,5 ms | 42,2 ms | 3,98 | 367 (4,21/fsync) |
+| 64 | engine | 2.073 (1.350–2.816) | 23,5 ms | 136 ms | 29,0 | 2.142 |
+| 64 | autocommit | 2.226 (1.361–2.882) | 24,4 ms | 90,7 ms | 29,9 | 2.365 |
+| 64 | batch | 2.269 (2.012–2.710) | 22,7 ms | 90,3 ms | 28,9 | 2.218 |
+| 64 | txn | **1.226** (1.083–1.414) | **46,3 ms** | 139 ms | **12,8** | 1.256 (14,1/fsync) |
+
+### 12.3. Kết quả: RAM disk (fsync ~0,15 ms)
+
+| conn | kiểu | commit/s | p50 | p99 | commit/s với 1 ms |
+|---|---|---|---|---|---|
+| 1 | engine | 2.957 | 0,24 ms | 1,48 ms | 2.862 |
+| 1 | autocommit | 1.393 | 0,62 ms | 1,87 ms | 1.395 |
+| 1 | batch | 1.274 | 0,67 ms | 2,02 ms | 1.249 |
+| 1 | txn | 659 | 1,30 ms | 4,00 ms | 738 |
+| 8 | engine | 3.354 | 2,06 ms | 8,58 ms | 3.131 (−7%) |
+| 8 | autocommit | 3.400 | 2,04 ms | 9,21 ms | 3.090 (−9%) |
+| 8 | batch | 3.057 | 2,21 ms | 11,1 ms | 2.804 (−8%) |
+| 8 | txn | 1.565 | 4,74 ms | 17,2 ms | 1.260 (−19%) |
+| 64 | engine | 3.388 | 16,4 ms | 58,9 ms | 3.260 |
+| 64 | autocommit | 2.938 | 17,2 ms | 99,5 ms | 2.664 (−9%) |
+| 64 | batch | 2.886 | 18,8 ms | 94,1 ms | 2.704 (−6%) |
+| 64 | txn | 1.416 | 40,2 ms | 149 ms | 1.267 (−11%) |
+
+Không có độ trễ thì RAM disk gần như không gom được gì (1,00–1,07 commit/fsync): fsync xong trước khi commit kế tiếp kịp append.
+
+### 12.4. Đọc kết quả
+
+- **Trên đĩa thật, SQL và TCP gần như không tốn gì.** Ở 1, 8 và 64 kết nối, `autocommit` và `batch` nằm trong khoảng dao động của `engine`. Nhóm cũng to y như vậy (4,0 và ~29 commit mỗi fsync). Lý do là phần server thêm vào chỉ cỡ 0,4 ms (xem dòng dưới), so với 10 ms của một fsync. Khi fsync áp đảo thì thứ cần tối ưu là số fsync, không phải parser.
+- **RAM disk cho thấy cái giá thật: khoảng 0,4 ms mỗi commit.** Với 1 kết nối, p50 đi từ 0,24 ms (engine) lên 0,62 ms (autocommit), tức throughput giảm một nửa. 0,4 ms đó gồm hai lần đi qua loopback, parse, plan và chạy INSERT, tất cả trong kernel debug có KASAN. Từ 8 kết nối trở lên thì phần này chạy song song giữa các kết nối (chỉ đoạn append cần slot ghi), nên server lại ngang engine (3.400 so với 3.354).
+- **`txn` ở 64 kết nối: một nửa throughput, một nửa kích thước nhóm, mà không phụ thuộc đĩa.** Session lấy slot ghi khi gặp câu ghi đầu tiên (`INSERT`, xem `session.rs`), và chỉ nhả khi COMMIT đến. Giữa hai lúc đó là một round trip: server trả kết quả INSERT, client nhận, rồi mới gửi COMMIT. Với 64 client và 64 thread server trên 4 vCPU, round trip đó còn gồm cả thời gian chờ được lập lịch. Slot ghi là tuần tự, nên throughput bị chặn ở `1 / thời gian giữ slot`. Số đo khớp mô hình này:
+  - virtio 1.226 commit/s, RAM disk 1.416: gần bằng nhau dù fsync chênh nhau 70 lần. Vậy nút cổ chai không phải là đĩa;
+  - 1 / 1.250 ≈ 0,8 ms giữ slot mỗi giao dịch. Trong một fsync 10 ms chỉ có ~12 giao dịch kịp đi qua slot, và nhóm đo được đúng là 12,8 (so với 29,9 của `autocommit`).
+
+  `batch` gửi cùng ba câu lệnh trong một message, nên slot không bao giờ phải chờ mạng, và nó ngang `autocommit`. Đây chính là lý do PostgreSQL khuyên giữ giao dịch ngắn, và pgbench có `-M prepared` và pipeline mode: giữ khóa qua một round trip mạng thì tốn hơn cả fsync.
+- **`commit_delay` qua server: lợi ít hơn, chỉ ở cùng một vùng.** Virtio, 8 kết nối, 1 ms: engine +15%, autocommit +13%, batch +6%, txn −1%. Nhóm to lên ít hơn so với engine (4,76 so với 5,45 commit mỗi fsync). Một giao dịch vừa được ACK phải đi một vòng mạng trước khi append lại, nên 1 ms chờ đón được ít người hơn. Với `txn`, nút cổ chai là slot chứ không phải số fsync, nên chờ chẳng giúp gì. Trên RAM disk thì chờ luôn là lỗ (−6% đến −19%), như §11.
+- **Không lần nào `Busy`.** Ngay cả `txn` với 64 kết nối xếp hàng chờ slot, thời gian chờ vẫn dưới mức `writer_wait` 5 giây.
+
+**Giới hạn của phép đo.** Client và server chạy cùng máy ảo, tranh nhau 4 vCPU, và kernel là bản debug (KASAN, lockdep). Nên 0,4 ms là cận trên của chi phí SQL+TCP, và con số cho `txn` phụ thuộc vào cách lập lịch. Khoảng dao động lớn (ví dụ 192–573 commit/s) là do đĩa host, nên chỉ nên so trung vị của các cấu hình đo xen kẽ nhau.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
@@ -398,11 +471,13 @@ Vậy `commit_delay` chỉ có lợi trong một khoảng hẹp: nhiều writer 
 5. Consumer của ring buffer dừng ở bản ghi `BUSY` đầu tiên, dù bản ghi sau đã được nộp. Vì sao không đọc tiếp bản ghi sau rồi quay lại?
 6. Ở §10.3, 8 thread cho 4 commit mỗi fsync. Nếu leader chờ 1 ms trước khi fsync (như `commit_delay` của PostgreSQL), hãy ước lượng commit/fsync, commit/s và p50 cho 1 thread và 8 thread trên đĩa virtio. So với §11.2. Trên RAM disk thì sao?
 7. Lần đo `commit_delay` đầu tiên cho thấy 1 thread "nhanh hơn 74%" với độ trễ 1 ms, dù leader không bao giờ chờ. Giải thích, và nói vì sao đo xen kẽ sửa được lỗi đó mà lặp nhiều lần hơn thì không.
+8. Ở §12.2, `txn` với 64 kết nối cho 12,8 commit mỗi fsync trên đĩa virtio, nhưng `batch` cho 28,9, dù cả hai chạy cùng ba câu lệnh. Dùng thời gian giữ slot để giải thích. Vì sao throughput của `txn` gần như bằng nhau trên virtio và trên RAM disk?
+9. Trên RAM disk, 1 kết nối `autocommit` đạt 1.393 commit/s còn `engine` 2.957, nhưng ở 8 kết nối thì hai bên ngang nhau. Phần nào của 0,4 ms chạy song song được giữa các kết nối, và phần nào không?
 
 ## Bài tập
 
 1. **libbpf và CO-RE.** Viết lại chương trình bằng C (`SEC("tracepoint/syscalls/sys_enter_fsync")`), biên dịch bằng `clang -target bpf -g`, sinh skeleton bằng `bpftool gen skeleton`, nạp bằng libbpf. Kernel cần `CONFIG_DEBUG_INFO_BTF` (và `pahole` khi build). So số lệnh BPF của hai bản (`bpftool prog dump xlated`).
 2. **Tên file.** Thêm một kprobe (hay `fentry`, cần BTF) trên `vfs_fsync_range(struct file *file, ...)`, đọc `file->f_path.dentry->d_name.name` bằng `bpf_probe_read_kernel_str`, và đưa tên file vào sự kiện. Vì sao offset của các trường đó là vấn đề nếu không có CO-RE?
 3. **Chi phí.** Đo 100.000 lần `fdatasync` trên tmpfs (gần như không làm gì) có và không có fsynclat, với JIT và trình thông dịch. Chi phí mỗi lần gọi là bao nhiêu ns? So với `bpf_stats_enabled` (`run_time_ns` trong `bpftool prog show`).
-4. **Group commit của loopdb.** (Đã làm: §10.) Tiếp theo: chạy qua `loopdb-server` và nhiều kết nối PostgreSQL thay vì `loopdb-bench` trong tiến trình. Phần SQL và TCP thêm bao nhiêu vào mỗi commit, và nó có làm nhóm to lên không?
+4. **Group commit của loopdb.** (Đã làm: §10–§12.) Tiếp theo: sửa `txn` ở §12.4 mà không đổi client. Ví dụ server đọc trước message kế tiếp nếu nó đã nằm trong socket. Hoặc thử một tải vòng mở: client gửi theo tốc độ cố định, như `pgbench --rate`. Trên đó `commit_delay` có lợi hơn không?
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?

@@ -117,7 +117,7 @@ cargo run --release --bin loopdb-bench -- ./bench-data 5 1 4 16
 cargo test --release --test group_commit
 ```
 
-Đo lại bên trong kernel bằng eBPF ([kernel 03 §10](../kernel/03-ebpf-fsync-latency.md)): trên một đĩa thật có fsync ~12 ms, 8 thread cho 4 commit mỗi fsync (hai nhóm thay phiên, mỗi commit chờ 2 fsync), 64 thread cho 25,6. Số fsync loopdb tự đếm khớp đúng với số `fdatasync` kernel thấy. `commit_delay`/`commit_siblings` như PostgreSQL (mặc định tắt) được thử ở [kernel 03 §11](../kernel/03-ebpf-fsync-latency.md): chờ 1 ms cho 8 thread nhanh hơn 16% và p50 thấp hơn 26%, chờ 4 ms thì mất hết lợi ích, và trên RAM disk thì chậm đi 30%.
+Đo lại bên trong kernel bằng eBPF ([kernel 03 §10](../kernel/03-ebpf-fsync-latency.md)): trên một đĩa thật có fsync ~12 ms, 8 thread cho 4 commit mỗi fsync (hai nhóm thay phiên, mỗi commit chờ 2 fsync), 64 thread cho 25,6. Số fsync loopdb tự đếm khớp đúng với số `fdatasync` kernel thấy. `commit_delay`/`commit_siblings` như PostgreSQL (mặc định tắt) được thử ở [kernel 03 §11](../kernel/03-ebpf-fsync-latency.md): chờ 1 ms cho 8 thread nhanh hơn 16% và p50 thấp hơn 26%, chờ 4 ms thì mất hết lợi ích, và trên RAM disk thì chậm đi 30%. Qua `loopdb-server` với 1/8/64 kết nối PostgreSQL ([kernel 03 §12](../kernel/03-ebpf-fsync-latency.md)): trên đĩa thật thì SQL và TCP không làm đổi gì, cả throughput lẫn kích thước nhóm. Chi phí thật của chúng là ~0,4 ms mỗi commit (thấy trên RAM disk). Giao dịch gửi `BEGIN`/`INSERT`/`COMMIT` thành ba message thì giữ slot ghi qua một round trip: ở 64 kết nối nó chỉ đạt một nửa throughput và 12,8 commit mỗi fsync (so với 29,9), trên cả đĩa thật lẫn RAM disk.
 
 ## 8. Giới hạn
 

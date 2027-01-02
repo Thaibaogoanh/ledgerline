@@ -23,25 +23,32 @@ FSES=${FSES:-virtio ram}
 THREADS=${THREADS:-1 8 64}
 DELAYS=${DELAYS:-0}
 SIBLINGS=${SIBLINGS:-5}
+# engine: loopdb-bench in one process; server: loopdb-server + loopdb-pgbench.
+BENCH=${BENCH:-engine}
+# With BENCH=server: engine is loopdb-bench, the rest are loopdb-pgbench --mode.
+MODES=${MODES:-engine autocommit batch txn}
 
 make -s -C "$KDIR" headers_install INSTALL_HDR_PATH="$work/hdr"
 gcc -O2 -Wall -Wextra -Werror -static -pthread -I"$work/hdr/include" \
   -o "$work/fsynclat" "$src/main.c" "$src/fsynclat.c"
 # The guest has no libc: link the benchmark statically.
 (cd "$LOOPDB" && RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$work/target" \
-  cargo build --release -q --bin loopdb-bench --target x86_64-unknown-linux-gnu)
+  cargo build --release -q --bin loopdb-bench --bin loopdb-server \
+    --bin loopdb-pgbench --target x86_64-unknown-linux-gnu)
 
 rm -rf "$work/root" && mkdir -p "$work/root"/{bin,proc,sys,dev,tmp,mnt}
 cp "$(command -v busybox)" "$work/root/bin/busybox"
 for app in sh mount mkdir cat printf grep dmesg sleep tail head poweroff echo \
-  timeout mke2fs umount seq kill rm; do
+  timeout mke2fs umount seq kill rm ifconfig; do
   ln -s busybox "$work/root/bin/$app"
 done
-cp "$work/fsynclat" "$work/target/x86_64-unknown-linux-gnu/release/loopdb-bench" "$work/root/"
+rel="$work/target/x86_64-unknown-linux-gnu/release"
+cp "$work/fsynclat" "$rel/loopdb-bench" "$rel/loopdb-server" "$rel/loopdb-pgbench" "$work/root/"
 cp "$here/groupcommit-init.sh" "$work/root/init"
 chmod +x "$work/root/init"
-printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\n' \
-  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" > "$work/root/params"
+printf 'SECONDS_PER_RUN=%s\nREPEAT=%s\nFSES="%s"\nTHREADS="%s"\nDELAYS="%s"\nSIBLINGS=%s\nBENCH=%s\nMODES="%s"\n' \
+  "$SECONDS_PER_RUN" "$REPEAT" "$FSES" "$THREADS" "$DELAYS" "$SIBLINGS" "$BENCH" "$MODES" \
+  > "$work/root/params"
 (cd "$work/root" && find . | cpio -o -H newc --quiet | gzip) > "$work/initramfs.gz"
 
 # ext4 made on the host (busybox has no journal support); cache=none opens
@@ -52,7 +59,7 @@ mkfs.ext4 -q -F "$work/disk.img"
 
 accel=()
 if [ -w /dev/kvm ]; then accel=(-enable-kvm -cpu host); fi
-timeout 1800 qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 4 -nographic -no-reboot \
+timeout 3600 qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 4 -nographic -no-reboot \
   -kernel "$KDIR/arch/x86/boot/bzImage" -initrd "$work/initramfs.gz" \
   -drive file="$work/disk.img",if=virtio,format=raw,cache=none \
   -append "console=ttyS0 panic=-1 oops=panic quiet ramdisk_size=524288" | tee "$work/console.log"

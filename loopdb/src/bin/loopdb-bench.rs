@@ -100,6 +100,10 @@ fn main() {
             st.commits as f64 / st.commit_fsyncs.max(1) as f64,
             st.commit_delays
         );
+        // A reset keeps the WAL file (docs/loopdb/03 §5.1): its size is the
+        // high-water mark, not what is in it now.
+        let wal_len = std::fs::metadata(format!("{path}-wal")).map_or(0, |m| m.len());
+        println!("wal bytes: {wal_len}, resets {}", st.wal_resets);
         drop(db);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}-wal"));

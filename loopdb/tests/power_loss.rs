@@ -336,12 +336,12 @@ fn every_acknowledged_transaction_survives_every_simulated_power_cut() {
         .iter()
         .filter(|o| matches!(o, Op::Sync { path, .. } if *path != wal))
         .count();
-    // Count WAL resets (truncate to 0), not main-file fsyncs: a mutation that
-    // drops the checkpoint fsync must fail the recovery checks below, not this
-    // precondition.
+    // Count WAL resets (a new header, written at offset 0), not main-file
+    // fsyncs: a mutation that drops the checkpoint fsync must fail the
+    // recovery checks below, not this precondition.
     let wal_resets = ops
         .iter()
-        .filter(|o| matches!(o, Op::SetLen { path, len: 0 } if *path == wal))
+        .filter(|o| matches!(o, Op::Write { path, offset: 0, .. } if *path == wal))
         .count();
     assert!(
         wal_resets > 3,

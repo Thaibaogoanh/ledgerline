@@ -34,7 +34,7 @@ if [ "$BENCH" = pwrite ]; then
   for rep in $(seq "$REPEAT"); do
     for fs in $FSES; do
       for mode in append overwrite; do
-        for sync in 0 1; do
+        for sync in 0 1 2; do
           echo "### fs=$fs pwbench=$mode sync=$sync rep=$rep"
           rm -rf "/mnt/$fs/bench" && mkdir -p "/mnt/$fs/bench"
           traced /pwbench "$mode" "$sync" "/mnt/$fs/bench" "$SECONDS_PER_RUN"

@@ -123,3 +123,59 @@ fn reopen_after_clean_checkpoint_keeps_everything() {
     let db = Database::open(&path, Options::default()).unwrap();
     assert!(contents(&db, tree) == history.last().unwrap().1);
 }
+
+/// A WAL reset keeps the file (docs/loopdb/03 §5.1): after the first reset,
+/// no truncate of the WAL, and no frame written past the size the first
+/// generation reached: every later frame overwrites blocks the file has.
+#[test]
+fn wal_resets_overwrite_the_file_instead_of_growing_it() {
+    use loopdb::fileio::trace::{self, Op};
+    let dir = TempDir::new("walkeep");
+    let opts = Options {
+        checkpoint_after_frames: 8,
+        ..Options::default()
+    };
+    trace::start(dir.path());
+    let db = Database::open(dir.path().join("k.db"), opts).unwrap();
+    let tree = BTree::open(loopdb::CATALOG_ROOT);
+    for i in 0..200u32 {
+        let mut tx = db.begin_write().unwrap();
+        tree.insert(&mut tx, format!("k{i:05}").as_bytes(), &[b'x'; 100])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let resets = db.stats().wal_resets;
+    drop(db);
+    let ops = trace::stop();
+    let wal = wal_path_for(&dir.path().join("k.db"));
+    assert!(resets >= 5, "only {resets} WAL resets");
+
+    // Header writes: the first creates the file, each later one is a reset.
+    let headers: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| matches!(o, Op::Write { path, offset: 0, .. } if *path == wal))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        headers.len() as u64 > resets,
+        "{} header writes",
+        headers.len()
+    );
+    let end = |o: &Op| match o {
+        Op::Write { path, offset, data } if *path == wal => offset + data.len() as u64,
+        _ => 0,
+    };
+    let first_reset = headers[1];
+    let high_water = ops[..first_reset].iter().map(end).max().unwrap();
+    for o in &ops[first_reset..] {
+        assert!(
+            !matches!(o, Op::SetLen { path, .. } if *path == wal),
+            "the WAL was truncated after the first reset"
+        );
+        assert!(
+            end(o) <= high_water,
+            "the WAL grew past its first generation"
+        );
+    }
+}

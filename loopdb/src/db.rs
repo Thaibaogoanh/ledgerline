@@ -62,6 +62,12 @@ pub struct Options {
     /// wrote changed since its snapshot (docs/loopdb/26 §2.2). Off: every
     /// commit that others overtook is replayed; for measuring the check.
     pub optimistic_page_check: bool,
+    /// A WAL reset keeps the file, up to this many bytes, and overwrites it
+    /// from the start: writing over blocks the file already has is several
+    /// times cheaper than growing it (docs/kernel/03 §15). A longer WAL (one
+    /// that grew while a reader held checkpoints back) is cut to this size.
+    /// 0: cut to nothing at every reset. SQLite's `journal_size_limit`.
+    pub wal_size_limit: u64,
 }
 
 impl Default for Options {
@@ -73,6 +79,7 @@ impl Default for Options {
             commit_delay: Duration::ZERO,
             commit_siblings: 5, // PostgreSQL's default
             optimistic_page_check: true,
+            wal_size_limit: 64 << 20,
         }
     }
 }
@@ -218,7 +225,7 @@ impl Database {
         }
 
         let wal_path = wal_path_for(&path);
-        let (wal, recovered) = Wal::open(&wal_path)?;
+        let (wal, recovered) = Wal::open(&wal_path, opts.wal_size_limit)?;
         let wal_reader = OpenOptions::new().read(true).open(&wal_path)?;
         // FlushFileBuffers needs a handle with write access.
         let wal_sync = OpenOptions::new().read(true).write(true).open(&wal_path)?;

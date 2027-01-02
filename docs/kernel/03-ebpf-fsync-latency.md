@@ -524,7 +524,7 @@ Lần đo đầu cho kết quả ngược lại: 237 commit/s, và p99 3,4 giây
 
 Với `UPDATE` một tài khoản ngẫu nhiên (`--mode update`, giao dịch TPC-B của pgbench), 64 kết nối: 803 → 1.763 commit/s trên virtio. 93% commit được nhận nhờ kiểm theo trang, không cần chạy lại ([loopdb 26 §5.1](../loopdb/26-optimistic-transactions.md)). Riêng phần kiểm theo trang chỉ thêm 4–11%, vì chạy lại một câu lệnh đã rẻ.
 
-Đo thời gian giữ slot cho thấy chạy lại chỉ chiếm 2,5–7%, còn ghi WAL chiếm 53–79%, chủ yếu là CRC32 trên trang 8 KiB. Vì vậy bước tiếp theo không phải kiểm theo dòng. Thay vào đó, CRC32 đổi sang slicing-by-8, và trang được băm trước khi lấy slot ([loopdb 26 §5.2](../loopdb/26-optimistic-transactions.md)). Kết quả: `update-opt` với 64 kết nối tăng từ 2.569 lên 3.600 commit/s trên RAM disk, và từ 1.565 lên 1.923 trên virtio. Sau đó thêm CRC bằng PCLMULQDQ (nhanh 20 lần), nhưng commit/s gần như không đổi: phần còn lại trong slot là chính `pwrite`, ~100 µs mỗi lần khi fsync đang chạy (bài tập 7).
+Đo thời gian giữ slot cho thấy chạy lại chỉ chiếm 2,5–7%, còn ghi WAL chiếm 53–79%, chủ yếu là CRC32 trên trang 8 KiB. Vì vậy bước tiếp theo không phải kiểm theo dòng. Thay vào đó, CRC32 đổi sang slicing-by-8, và trang được băm trước khi lấy slot ([loopdb 26 §5.2](../loopdb/26-optimistic-transactions.md)). Sau đó thêm CRC bằng PCLMULQDQ (nhanh 20 lần). Số A/B công bố lần đầu cho hai bước này (+40% rồi +2–5%) là sai, vì bản build bị dùng lại (§15.5). Đo lại sạch thì cả hai đều nằm trong mức nhiễu: `update-opt` trên RAM disk 2.904 → 3.323 → 3.384 commit/s, virtio không đổi. Phần còn lại trong slot là chính `pwrite`, ~100 µs mỗi lần (bài tập 7, §15).
 
 ## 15. Độ trễ `pwrite`: vì sao ghi WAL chậm
 
@@ -591,6 +591,32 @@ fsynclat và `pwbench` đồng ý với nhau (84,0 so với 85,1 µs, ...). Kế
 
 Vì vậy `Wal::reset` là chỗ cần sửa: nó cắt WAL về 0 byte (`set_len(0)`), nên thế hệ WAL sau lại phải cấp phát mọi block. SQLite không cắt. Nó giữ file, ghi header với salt mới, rồi ghi đè frame cũ từ đầu. Frame còn sót của thế hệ trước mang salt cũ nên bị bỏ qua khi phục hồi (loopdb cũng kiểm salt ở `check_frame`). Cắt file chỉ xảy ra khi WAL vượt quá `journal_size_limit`. Đó là bước tiếp theo, và nó đụng tới phục hồi sau crash, nên cần test power-loss riêng.
 
+### 15.5. Sửa: reset WAL giữ file
+
+[loopdb 03 §5.1](../loopdb/03-wal-and-recovery.md) làm như SQLite. Reset ghi header với salt mới, fsync header, và để thế hệ sau ghi đè lên frame cũ. File chỉ bị cắt khi dài hơn `wal_size_limit` (mặc định 64 MiB). `pwbench` có thêm chế độ thứ ba, fdatasync ngay sau mỗi bản ghi trên cùng thread (`SYNC=2`, như một writer duy nhất không có group commit). Trung bình `pwrite` (µs):
+
+| | append | append + sync thread | append + sync ngay sau | overwrite | overwrite + sync thread | overwrite + sync ngay sau |
+|---|---|---|---|---|---|---|
+| RAM disk (ext2) | 82,8–85 | 88–90 | 91,8 | 7,3–7,7 | 8,5–9,4 | 15,5 (p50 8,4) |
+| virtio (ext4) | 31–51 | 34–52 | 279 | 7,1–8,2 | 8,7–9,9 | 213,8 |
+
+Cột cuối trên virtio chưa giải thích được: `pwrite` ghi đè ngay sau một `fdatasync` tốn ~214 µs, gấp 30 lần khi không có sync. Bản ghi dài 8.216 byte, nên bản ghi sau luôn dùng chung một trang 4 KiB với bản ghi vừa được sync. Đó là manh mối đầu tiên (bài tập 8).
+
+Đo lại loopdb với `fsynclat -w`, so với `5230aeb`:
+
+| | trước (cắt WAL) | **sau (giữ file)** |
+|---|---|---|
+| engine, RAM disk, 1 thread | 3.133–3.801 commit/s, `pwrite` 101–121 µs, `fdatasync` 125–154 µs | **9.755–9.956** commit/s, `pwrite` **14,5–15,6 µs**, `fdatasync` 72–74 µs |
+| engine, virtio, 64 thread | 1.490–1.535 commit/s, `fdatasync` ~17–18 ms | **4.279–4.463** commit/s, `fdatasync` **4,5–4,6 ms**, `pwrite` 19–24 µs |
+| server, RAM disk, `update-opt` 64 kết nối | 2.892 | **5.036** |
+| server, virtio, `update-opt` 64 kết nối | 1.201, `fdatasync` 21 ms | **3.126**, `fdatasync` 5,1 ms |
+
+Trên RAM disk, kết quả đúng như §15.4 dự đoán: `pwrite` nhanh gấp 7 lần. Trên virtio có một điều §15.4 không đo: **`fdatasync` nhanh gấp 4 lần**. Khi file lớn ra, `fdatasync` phải commit journal của ext4, vì kích thước file và bản đồ block là metadata cần để đọc lại dữ liệu. Khi chỉ ghi đè, những thứ đó không đổi, và `fdatasync` chỉ cần ghi dữ liệu rồi flush cache của đĩa. fdatasync nhanh hơn thì mỗi nhóm commit xong sớm hơn, và đó là phần lớn mức tăng ×2,6.
+
+**Số lần chạy ít, và phải tin tỷ lệ chứ không tin từng số.** Nhiễu giữa các lần chạy nối tiếp nhau khoảng ±30%: `78b6624` và `5230aeb` có code loopdb y hệt, mà `txn-opt` trên RAM disk cho 3.734 và 2.602.
+
+**Bài học: bản build bị dùng lại.** Lần đo đầu của thay đổi này cho thấy bản "mới" vẫn cắt WAL (`wal bytes 2160840, resets 20`). Script A/B (`groupcommit.sh` qua một wrapper) giải nén cây nguồn của các bản vào cùng một thư mục build, và `tar` giữ mtime gốc của file. Cargo chỉ build lại khi mtime của nguồn mới hơn output. Vì vậy một bản có thể chạy binary của bản trước mà không có cảnh báo nào. Lỗi này làm sai các A/B đã công bố cho loopdb 26 §5.2 và §5.3. Giờ mỗi bản có thư mục riêng, giải nén bằng `tar -m` (mtime = lúc giải nén), và in sha256 của `loopdb-server` và `loopdb-bench` trước khi đo. Bảy bản build trong lần đo lại có bảy sha256 khác nhau.
+
 ## Câu hỏi tự kiểm tra
 
 1. Vì sao khóa của map `start` là `pid_tgid` chứ không phải `tgid`? Viết một kịch bản hai thread mà dùng `tgid` cho độ trễ sai.
@@ -606,6 +632,8 @@ Vì vậy `Wal::reset` là chỗ cần sửa: nó cắt WAL về 0 byte (`set_le
 11. Vì sao `fl_sync` phải là `ARRAY` dùng chung với phép cộng nguyên tử, trong khi `stats` là `PERCPU_ARRAY` cộng không nguyên tử? Điều gì hỏng nếu `fl_sync` cũng per-CPU?
 12. Quy tắc "chồng lên sync" có hai nửa: đang chạy lúc bắt đầu, và có sync bắt đầu trong lúc chạy. Cho một ví dụ mà chỉ nửa thứ nhất bắt được, và một ví dụ mà chỉ nửa thứ hai bắt được. Vì sao test `userfaultfd` chỉ kiểm được nửa thứ hai?
 13. Ở §15.3, trên virtio `pwrite_during_sync` chậm gấp 8 `pwrite`. Vì sao đó **không** phải bằng chứng rằng fsync làm `pwrite` chậm đi? Biến nào bị lẫn vào?
+14. Ở §15.5, giữ file WAL làm `fdatasync` trên ext4 nhanh gấp 4 lần. Metadata nào `fdatasync` phải ghi sau một lần ghi nối, mà không phải ghi sau một lần ghi đè? Vì sao `fsync` (không phải `fdatasync`) lại không được lợi như vậy?
+15. Một A/B cho kết quả "không đổi". Kể ba cách để kiểm rằng hai bên thật sự chạy hai binary khác nhau, và một dấu hiệu trong log của loopdb lẽ ra đã lộ ra lỗi ở §15.5.
 
 ## Bài tập
 
@@ -616,3 +644,4 @@ Vì vậy `Wal::reset` là chỗ cần sửa: nó cắt WAL về 0 byte (`set_le
 5. **`SIGKILL` giữa fsync.** Viết một test giết một thread trong lúc nó đang fsync (gợi ý: fsync một file lớn trên thiết bị chậm, hay `dm-delay`), rồi kiểm `fl_inflight() == 0`. Sau đó thay `start` bằng `BPF_MAP_TYPE_TASK_STORAGE`: cần thêm gì vào kernel và vào loader?
 6. **Concurrency lạc quan cho `txn`.** (Đã làm: §14, [loopdb 26](../loopdb/26-optimistic-transactions.md). Kiểm bằng cách chạy lại chứ không theo tập đã đọc, vì mọi `INSERT` đều chạm cùng một lá.)
 7. **Vì sao `pwrite` chậm khi fsync đang chạy.** (Đã làm: §15. Câu trả lời: nó chậm vì file lớn ra, không phải vì fsync.) Sau [loopdb 26 §5.3](../loopdb/26-optimistic-transactions.md), phần lớn thời gian giữ slot là một `pwrite` 8–24 KiB vào WAL: ~130 µs trên RAM disk (ext2), ~90 µs trên virtio (ext4), trong khi fsync chạy song song trên một file handle khác. Viết một chương trình BPF như fsynclat cho `sys_enter_pwrite64`/`sys_exit_pwrite64`, lấy histogram, rồi tách theo "có fsync nào đang chạy trên cùng file không" (dùng `fl_inflight`). Kiểm hai giả thuyết: ext2 giữ `i_rwsem` suốt `__generic_file_fsync`, và ext4 chặn ở `jbd2__journal_start` khi journal đang commit (kprobe trên hàm đó). Nếu đúng, `O_DIRECT` hay `fallocate` trước (để `pwrite` không phải đổi kích thước file) có giúp không?
+8. **`pwrite` ngay sau `fdatasync` trên ext4.** Ở §15.5, ghi đè ngay sau một `fdatasync` tốn ~214 µs, còn khi không sync chỉ ~8 µs. Kiểm giả thuyết "chờ writeback của trang dùng chung": kprobe `folio_wait_writeback`/`folio_wait_stable`, đo thời gian trong đó, rồi thử bản ghi thẳng hàng 8 KiB (`pwbench` với kích thước bản ghi là tham số). Nếu đúng thì nên thẳng hàng frame WAL theo trang không, và tốn gì?

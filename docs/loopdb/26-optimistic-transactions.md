@@ -186,25 +186,23 @@ Có hai thay đổi, và định dạng trên đĩa giữ nguyên:
 
 Có một lỗi suýt lọt ở đây. `unchanged_since_snapshot` kiểm các trang đã ghi qua khóa của `dirty`. Sau khi `seal_pages` dời trang sang `sealed`, `dirty` rỗng, và phép kiểm đó âm thầm thành "không ghi trang nào". Bản sửa là kiểm cả `dirty` lẫn `sealed`. Mutant bỏ phần `sealed` không bị test nào giết, vì trang đã ghi luôn nằm trong tập đã đọc (muốn sửa một dòng phải đọc lá của nó), còn trang cấp phát mới thì điều kiện "cùng cấp phát" đã bắt. Bỏ cả hai điều kiện thì có test chết, giống §2.2.
 
-So A/B với `2fa0cb0` (bản trước đó), chạy trong cùng một phiên QEMU, 2 lượt × 5 giây, hai bản chạy nối tiếp (không xen kẽ):
+**Đo A/B (đã sửa).** Bảng A/B công bố lần đầu ở đây là **sai**. Bản "trước" thật ra là một binary cũ có gắn bộ đếm tạm. Script đo giải nén hai cây nguồn vào cùng một thư mục build và giữ mtime, và cargo, vốn chỉ xét mtime, đã dùng lại binary cũ. Chi tiết ở [loopdb 03 §5.1](03-wal-and-recovery.md). Đo lại sạch: mỗi bản build trong thư mục riêng, in sha256 của binary trước khi đo. QEMU, 64 kết nối, 2 lượt × 5 giây, commit/s (min–max):
 
-| FS | conn | kiểu | trước | **sau** | |
-|---|---|---|---|---|---|
-| RAM disk | 64 | `update-opt` | 2.569 (2.535–2.603) | **3.600** (3.419–3.782) | +40% |
-| RAM disk | 64 | `txn-opt` | 2.929 (2.873–2.985) | **3.431** (2.952–3.910) | +17% |
-| RAM disk | 8 | `update-opt` | 3.011 | 3.318 | +10% |
-| virtio | 64 | `update-opt` | 1.565 (1.006–2.124) | **1.923** (1.477–2.369) | +23% |
-| virtio | 64 | `txn-opt` | 1.423 | 1.497 | +5% |
-| virtio / RAM | 64 | `txn` (một writer) | 1.176 / 1.748 | 1.398 / 1.530 | nhiễu |
+| FS | kiểu | `2fa0cb0` (trước) | `6f74415` (§5.2) | `78b6624` (§5.3) |
+|---|---|---|---|---|
+| RAM disk | `update-opt` | 2.904 (2.610–3.197) | 3.323 (3.171–3.475) | 3.384 (3.025–3.742) |
+| RAM disk | `txn-opt` | 3.169 (3.117–3.221) | 3.364 (3.157–3.572) | 3.734 (3.719–3.748) |
+| RAM disk | `txn` (một writer) | 1.744 | 1.854 | 1.950 |
+| virtio | `update-opt` | 1.327 (1.247–1.407) | 1.284 (1.226–1.343) | 1.306 (1.241–1.372) |
+| virtio | `txn-opt` | 1.478 | 1.405 | 1.386 |
+| virtio | `txn` | 1.364 | 1.198 | 1.302 |
 
-- **Rõ nhất ở RAM disk với 64 kết nối**, khi fsync gần như miễn phí và slot là nút cổ chai duy nhất. Ở đó hai khoảng min–max của `update-opt` không chồng nhau. p50 giảm từ 19,1 xuống 14,6 ms, p99 từ 121 xuống 80 ms.
-- **`txn-opt` được ít hơn** vì 93% giao dịch của nó chạy lại, và bản chạy lại vẫn băm trong slot (chỉ được phần CRC nhanh hơn).
-- **Trên virtio** fsync (~15 ms) vẫn là phần lớn thời gian commit, và khoảng dao động lớn: +23% là có thật, nhưng chỉ nên tin khoảng ±15%.
-- **Một writer (`txn`) không đổi**, vì thời gian giữ slot của nó là một vòng mạng (BEGIN … COMMIT), không phải checksum.
+- **RAM disk:** có xu hướng tăng (`update-opt` +14%), nhưng nhỏ hơn nhiễu. Giữa các lần chạy nối tiếp nhau, nhiễu khoảng ±30%: `78b6624` và `5230aeb` có code loopdb y hệt nhau, mà `txn-opt` cho 3.734 và 2.602. Con số +40% đã công bố là sai.
+- **virtio:** không đổi. `fdatasync` mất 16–19 ms và chiếm gần hết thời gian commit.
+- Vậy §5.2 **không chứng minh được** là tăng throughput. Thứ nó chắc chắn làm được là bớt CPU trong slot (checksum 32 → 11,4 µs mỗi trang, và việc băm chuyển ra ngoài slot). Phần slot còn lại bị `pwrite` và việc WAL lớn dần chiếm chỗ, xem §5.3 và [loopdb 03 §5.1](03-wal-and-recovery.md).
+So với kiểm theo dòng: cả hai hướng đều nhỏ hơn nhiễu khi đo bằng commit/s. Kiểm theo dòng vẫn là một bài tập (xem bài 2), và sẽ đáng khi bản chạy lại đắt, như giao dịch có nhiều câu lệnh hay một lần quét lớn.
 
-So với kiểm theo dòng: với cùng công sức, làm nhỏ phần việc trong slot cho +17–40%, còn kiểm theo dòng cho nhiều nhất 2,5–7%. Kiểm theo dòng vẫn là một bài tập (xem bài 2), và sẽ đáng khi bản chạy lại đắt, như giao dịch có nhiều câu lệnh hay một lần quét lớn.
-
-### 5.3. CRC bằng PCLMULQDQ: nhanh 20 lần, commit/s gần như không đổi
+### 5.3. CRC bằng PCLMULQDQ: nhanh 20 lần, commit/s không đo được khác biệt
 
 Bài tập 5 ở cuối bài, đã làm. CPU x86-64 từ 2010 có lệnh `PCLMULQDQ`: nhân hai số 64 bit **không nhớ**, tức nhân hai đa thức trên GF(2). CRC chính là phần dư của thông điệp (xem như một đa thức) khi chia cho đa thức P. Vì vậy có thể "gấp" (fold) thông điệp:
 
@@ -221,18 +219,9 @@ Các hằng số lấy từ bài báo của Intel (Gopal và cộng sự, 2009),
 |---|---|---|---|
 | µs / 8 KiB | 30–32 | 11,9 | **0,54–0,59** (khoảng 14 GB/s) |
 
-So A/B trong QEMU với `6f74415` (slicing-by-8), cùng cấu hình như §5.2. KVM với `-cpu host`, nên máy ảo có lệnh này:
+A/B công bố lần đầu ở đây (3.593 → 3.769 commit/s) gần như chắc chắn là so một binary với chính nó, do cùng lỗi build ở §5.2. Số đo lại nằm ở bảng §5.2, cột `78b6624`: trên RAM disk 3.323 → 3.384 (`update-opt`) và 3.364 → 3.734 (`txn-opt`), trên virtio không đổi. Tất cả đều trong mức nhiễu.
 
-| FS | conn | kiểu | slicing-by-8 | **PCLMULQDQ** |
-|---|---|---|---|---|
-| RAM disk | 64 | `update-opt` | 3.593 (3.543–3.643) | 3.769 (3.555–3.983) |
-| RAM disk | 64 | `txn-opt` | 3.559 (3.387–3.731) | 3.630 (3.600–3.660) |
-| virtio | 64 | `update-opt` | 2.481 (2.205–2.757) | 2.290 (1.768–2.811) |
-| virtio | 64 | `txn-opt` | 2.654 | 2.755 |
-
-CRC nhanh 20 lần, nhưng throughput chỉ thay đổi trong mức nhiễu (+2–5% trên RAM disk, các khoảng min–max chồng nhau). Số đo virtio của lần này cao hơn §5.2 ở cả hai phiên bản, vì fsync của host lần này ~8–9 ms thay vì ~15 ms. Chỉ nên so sánh các số đo trong cùng một lần chạy.
-
-Lý do: sau §5.2, trên đường nhanh CRC của trang đã nằm **ngoài** slot. Gắn lại bộ đếm tạm (đã gỡ), 64 kết nối, 5 giây, đơn vị ms:
+Lý do: sau §5.2, trên đường nhanh, CRC của trang đã nằm **ngoài** slot. Gắn lại bộ đếm tạm (đã gỡ), 64 kết nối, 5 giây, đơn vị ms. Lần đó không in sha256 của binary, nhưng cột "niêm trang trong slot" chỉ còn 2–20 ms, tức đúng là code sau §5.2:
 
 | | giữ slot | ghi WAL | checkpoint trong slot | chạy lại | niêm trang trong slot | cập nhật index + cache |
 |---|---|---|---|---|---|---|
@@ -240,7 +229,7 @@ Lý do: sau §5.2, trên đường nhanh CRC của trang đã nằm **ngoài** s
 | RAM disk, `txn-opt` | 3.692 | 2.854 | 271 | 306 | 20 | 110 |
 | virtio, `update-opt` | 2.113 | 1.051 | 896 | 9 | 2 | 40 |
 
-Phần "ghi WAL" vẫn lớn nhất, nhưng giờ nó chỉ còn là lệnh `pwrite`. fsync chạy trên file handle riêng (`wal_sync`) và không giữ mutex của WAL. Dù vậy, một `pwrite` 8–24 KiB tốn trung bình ~130 µs trên RAM disk và ~90 µs trên virtio. Việc chép dữ liệu thì chỉ cỡ vài µs. Giả thuyết lúc đó: fsync của ext2 giữ khóa inode mà `write` cũng cần, còn ext4 thì bị chặn ở journal. [kernel 03 §15](../kernel/03-ebpf-fsync-latency.md) đo bằng eBPF và cho thấy giả thuyết này sai. fsync của ext2 trong 6.12 không lấy khóa inode, và một fsync chạy song song chỉ thêm 3–20%. Cái đắt là làm file lớn ra: `pwrite` ghi đè lên block đã có tốn 7–9 µs, còn ghi nối vào cuối tốn 30–90 µs. `Wal::reset` cắt WAL về 0 byte, nên mỗi thế hệ WAL lại phải cấp phát block từ đầu.
+Phần "ghi WAL" vẫn lớn nhất, nhưng giờ nó chỉ còn là lệnh `pwrite`. fsync chạy trên file handle riêng (`wal_sync`) và không giữ mutex của WAL. Dù vậy, một `pwrite` 8–24 KiB tốn trung bình ~130 µs trên RAM disk và ~90 µs trên virtio. Việc chép dữ liệu thì chỉ cỡ vài µs. Giả thuyết lúc đó: fsync của ext2 giữ khóa inode mà `write` cũng cần, còn ext4 thì bị chặn ở journal. [kernel 03 §15](../kernel/03-ebpf-fsync-latency.md) đo bằng eBPF và cho thấy giả thuyết này sai. fsync của ext2 trong 6.12 không lấy khóa inode, và một fsync chạy song song chỉ thêm 3–20%. Cái đắt là làm file lớn ra: `pwrite` ghi đè lên block đã có tốn 7–9 µs, còn ghi nối vào cuối tốn 30–90 µs. `Wal::reset` cắt WAL về 0 byte, nên mỗi thế hệ WAL lại phải cấp phát block từ đầu. Đã sửa ở [loopdb 03 §5.1](03-wal-and-recovery.md): reset giữ file, và commit/s tăng ×1,7 trên RAM disk và ×2,6 trên virtio. Trên virtio, phần lớn mức tăng đến từ `fdatasync` (18 → 5 ms), vì ghi đè không làm ext4 phải commit journal.
 
 Bài học giống §5.2: **tăng tốc đúng phần đang chậm trước, rồi mới tối ưu tiếp.** Sau §5.2, CRC không còn là phần chậm. PCLMULQDQ vẫn được giữ lại: bản chạy lại (7% giao dịch `txn-opt` trên RAM disk có 20 ms niêm trang trong slot), checkpoint, và việc đọc trang từ đĩa (`Page::verify`) đều nhanh hơn, và CPU rảnh hơn cho các kết nối khác.
 
@@ -273,8 +262,8 @@ Bài học giống §5.2: **tăng tốc đúng phần đang chậm trước, r�
 6. Một `SELECT ... LIMIT 1` không `ORDER BY` trong giao dịch lạc quan có thể gây `40001` dù không ai đổi dữ liệu nó đọc. Khi nào? Có sửa được mà vẫn an toàn không?
 
 7. Checksum frame WAL là `crc(header ‖ trang)`. Vì sao tính được `crc(trang)` trước khi lấy slot, còn `crc(header)` thì phải đợi tới lúc có slot? Nếu checksum frame được nối chuỗi (mỗi frame băm cả checksum của frame trước, như WAL của SQLite), thì còn tách được không?
-8. Ở §5.2, vì sao `update-opt` được +40% còn `txn-opt` chỉ +17%, cùng trên RAM disk?
-9. PCLMULQDQ làm CRC nhanh 20 lần (§5.3), nhưng commit/s không đổi. Bảng nào ở §5.2 đã cho đủ thông tin để đoán trước điều đó? Nếu đo lại bảng đó trước khi viết code, bạn có làm §5.3 không, và vì sao vẫn có thể đáng làm?
+8. Bảng A/B đầu tiên của §5.2 sai, vì cargo dùng lại binary cũ. Dấu hiệu nào trong log lẽ ra phải làm bạn nghi ngờ ngay? Cần những bước nào để một phép đo A/B chắc chắn đang so hai binary khác nhau?
+9. PCLMULQDQ làm CRC nhanh 20 lần (§5.3), nhưng commit/s không đổi. Bảng giữ slot nào đã cho đủ thông tin để đoán trước điều đó? Nếu đo lại bảng đó trước khi viết code, bạn có làm §5.3 không, và vì sao vẫn có thể đáng làm?
 
 ## Bài tập
 
@@ -282,4 +271,4 @@ Bài học giống §5.2: **tăng tốc đúng phần đang chậm trước, r�
 2. **Nhận trang riêng cả khi có người commit trước.** (Đã làm: §2.2 và §5.1.) Tiếp theo: kiểm theo **dòng** thay vì theo trang. (Đo ở §5.2: hiện chỉ lấy lại được tối đa 2,5–7% thời gian slot.) Ghi lại khóa đã đọc, đã ghi, và các khoảng đã quét (để bắt dòng ma), rồi so với các khóa mà các commit sau snapshot đã đổi. Cần giữ gì cho mỗi commit, và giữ bao lâu?
 3. **`now()`**: thêm hàm thời gian. Nó nên lấy giá trị lúc BEGIN, lúc câu lệnh chạy, hay lúc COMMIT, để chạy lại cho cùng kết quả?
 4. **Thử lại ở server.** Với giao dịch gửi trọn trong một message (`batch`), server có thể tự chạy lại khi gặp `40001`, vì client chưa thấy gì. Với `txn` thì không. Vì sao?
-5. **CRC bằng PCLMULQDQ.** Viết CRC32 bằng "folding" với lệnh nhân không nhớ (`std::arch::x86_64::_mm_clmulepi64_si128`, có kiểm `is_x86_feature_detected!`), như zlib-ng hay Linux `crc32-pclmul`. Nó thường nhanh hơn slicing-by-8 vài lần. Đo lại §5.2: thời gian slot còn lại nằm ở đâu? (Đã làm: §5.3. Nhanh 20 lần, commit/s gần như không đổi, vì phần còn lại là `pwrite`. Tiếp theo: tìm xem vì sao một `pwrite` 8 KiB tốn ~100 µs khi fsync đang chạy.)
+5. **CRC bằng PCLMULQDQ.** Viết CRC32 bằng "folding" với lệnh nhân không nhớ (`std::arch::x86_64::_mm_clmulepi64_si128`, có kiểm `is_x86_feature_detected!`), như zlib-ng hay Linux `crc32-pclmul`. Nó thường nhanh hơn slicing-by-8 vài lần. Đo lại §5.2: thời gian slot còn lại nằm ở đâu? (Đã làm: §5.3. Nhanh 20 lần, commit/s không đổi, vì phần còn lại là `pwrite`. Nguyên nhân `pwrite` chậm được tìm ra ở kernel 03 §15 và sửa ở loopdb 03 §5.1.)

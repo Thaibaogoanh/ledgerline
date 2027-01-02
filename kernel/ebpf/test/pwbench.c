@@ -13,7 +13,9 @@
  *                   then overwritten in a loop: no block is allocated.
  *   SYNC 1:         a second thread fdatasyncs the file in a loop, on its
  *                   own file descriptor (loopdb: Inner::wal_sync), as the
- *                   group commit leader does; SYNC 0: no sync at all.
+ *                   group commit leader does; SYNC 0: no sync at all;
+ *   SYNC 2:         fdatasync after every record, in the same thread, as a
+ *                   lone committer does (not counted in the latency).
  *
  * Prints "pwbench mode=.. sync=..: N writes, mean .. us, p50 .. p99 .. max
  * .. us, M syncs".
@@ -75,7 +77,7 @@ int main(int argc, char **argv)
 	pthread_t t;
 
 	if (argc != 5 || (strcmp(argv[1], "append") && strcmp(argv[1], "overwrite"))) {
-		fprintf(stderr, "usage: %s append|overwrite 0|1 DIR SECONDS\n", argv[0]);
+		fprintf(stderr, "usage: %s append|overwrite 0|1|2 DIR SECONDS\n", argv[0]);
 		return 2;
 	}
 	overwrite = !strcmp(argv[1], "overwrite");
@@ -101,7 +103,7 @@ int main(int argc, char **argv)
 		}
 		off = 0;
 	}
-	if (sync)
+	if (sync == 1)
 		pthread_create(&t, NULL, sync_loop, &sfd);
 	end = now_ns() + strtoull(argv[4], NULL, 10) * 1000000000ULL;
 	while (n < MAX_SAMPLES) {
@@ -126,9 +128,16 @@ int main(int argc, char **argv)
 		lat[n++] = d;
 		sum += d;
 		off += RECORD;
+		if (sync == 2) {
+			if (fdatasync(sfd) < 0) {
+				perror("fdatasync");
+				return 1;
+			}
+			syncs++;
+		}
 	}
 	__atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
-	if (sync)
+	if (sync == 1)
 		pthread_join(t, NULL);
 	qsort(lat, n, sizeof(*lat), cmp);
 	printf("pwbench mode=%s sync=%d: %ld writes, mean %.1f us, ", argv[1], sync, n,

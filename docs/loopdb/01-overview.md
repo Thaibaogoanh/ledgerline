@@ -142,7 +142,7 @@ checkpoint (giữ slot writer)
   ├─ fsync ledger.db
   ├─ xóa bản cũ (id, 0) khỏi cache
   └─ đã chép hết và không reader nào cần frame cũ?
-       └─ reset WAL (salt mới, cắt file), xóa WAL index
+       └─ reset WAL (salt mới, giữ file, 03 §5.1), xóa WAL index
 ```
 
 Reader chạy lâu sẽ chặn việc reset WAL, nên WAL cứ dài ra. PostgreSQL gặp đúng vấn đề này: một transaction mở lâu làm VACUUM không dọn được và bảng bị "bloat". Xem [04](04-transactions-and-snapshots.md#4-reader-chạy-lâu).
